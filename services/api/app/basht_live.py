@@ -118,6 +118,20 @@ def _link(v: Any) -> dict:
             "last_error": _short(v.get("lastError"), 40)}
 
 
+def _threads_on() -> bool:
+    from .config import get_settings
+    return get_settings().basht_threads
+
+
+def _with_thread(out: dict, src: dict) -> dict:
+    """B4 (flag on only): the conversation an approval or chat event belongs to, as the engine labelled it when it was raised
+    ("legacy", a 32-hex tid, "unknown", or null for a non-app session). Flag off: the shape is exactly the old one."""
+    if _threads_on():
+        from .basht_threads import thread_ref
+        out["thread"] = thread_ref(src.get("thread"))
+    return out
+
+
 def _approval(a: Any) -> dict | None:
     if not isinstance(a, dict) or not isinstance(a.get("id"), str) or not APPROVAL_ID.fullmatch(a["id"]):
         return None
@@ -125,20 +139,20 @@ def _approval(a: Any) -> dict | None:
     if not kind:
         return None
     decisions = [d for d in (a.get("decisions") if isinstance(a.get("decisions"), list) else []) if d in DECISIONS]
-    return {"id": a["id"], "kind": kind, "summary": _short(a.get("summary"), 300), "title": _short(a.get("title"), 120),
+    return _with_thread({"id": a["id"], "kind": kind, "summary": _short(a.get("summary"), 300), "title": _short(a.get("title"), 120),
             "host": _short(a.get("host"), 20), "agent_id": _short(a.get("agentId"), 64), "session": _pick(a.get("session"), SESSIONS) or "unknown",
             "is_app": a.get("isApp") is True, "warning": _short(a.get("warning"), 200),
-            "created_at": _int(a.get("createdAt")), "expires_at": _int(a.get("expiresAt")), "decisions": decisions}
+            "created_at": _int(a.get("createdAt")), "expires_at": _int(a.get("expiresAt")), "decisions": decisions}, a)
 
 
 def _decided(a: Any) -> dict | None:
     if not isinstance(a, dict) or not isinstance(a.get("id"), str) or not APPROVAL_ID.fullmatch(a["id"]):
         return None
-    return {"id": a["id"], "kind": _pick(a.get("kind"), KINDS), "summary": _short(a.get("summary"), 300),
+    return _with_thread({"id": a["id"], "kind": _pick(a.get("kind"), KINDS), "summary": _short(a.get("summary"), 300),
             "status": _short(a.get("status"), 20), "decision": _pick(a.get("decision"), ("allow-once", "allow-always", "deny")),
             "reason": _short(a.get("reason"), 40), "session": _pick(a.get("session"), SESSIONS) or "unknown",
             "by": _pick(a.get("by"), ("app", "system", "other")),
-            "created_at": _int(a.get("createdAt")), "resolved_at": _int(a.get("resolvedAt")), "expires_at": _int(a.get("expiresAt"))}
+            "created_at": _int(a.get("createdAt")), "resolved_at": _int(a.get("resolvedAt")), "expires_at": _int(a.get("expiresAt"))}, a)
 
 
 def _event(e: Any) -> dict | None:
@@ -159,8 +173,10 @@ def _event(e: Any) -> dict | None:
             return None
         out.update(approval_id=e["approvalId"], kind=_pick(e.get("kind"), KINDS), decision=_pick(e.get("decision"), ("allow-once", "allow-always", "deny")),
                    session=_pick(e.get("session"), SESSIONS) or "unknown")
+        _with_thread(out, e)
     elif t in ("chat.final", "chat.error"):
         out.update(session="app", seen=e.get("seen") is True)
+        _with_thread(out, e)
     elif t in ("cron.finished", "cron.failed"):
         out.update(job_id=_short(e.get("jobId"), 100), name=_short(e.get("name"), 80), status=_short(e.get("status"), 20))
     elif t == "gateway.up":
@@ -168,8 +184,27 @@ def _event(e: Any) -> dict | None:
     return out
 
 
+def _titled(rows: list[dict], call: ServiceCall) -> list[dict]:
+    """B4 (flag on): the title of the conversation an approval belongs to, for the owner's OWN visible conversations only; any other
+    tid (another account's, hidden, or not readable) is shown as "unknown". Flag off: untouched."""
+    if not _threads_on():
+        return rows
+    from .basht_threads import titles_for
+    from .config import get_settings
+    wanted = {r["thread"] for r in rows if isinstance(r.get("thread"), str) and r["thread"] != "unknown"}
+    titles = titles_for(get_settings(), call.account_id, wanted) if wanted else {}
+    for r in rows:
+        th = r.get("thread")
+        if isinstance(th, str) and th != "unknown":
+            if th in titles:
+                r["thread_title"] = titles[th]
+            else:
+                r["thread"] = "unknown"
+    return rows
+
+
 @router.get("/approvals")
-def approvals(_: ServiceCall = Depends(require_service_call)):
+def approvals(call: ServiceCall = Depends(require_service_call)):
     """Pending approvals. A link that is down is a state the app shows, not an error: `available: false`."""
     try:
         j = _live("GET", "/approvals")
@@ -178,7 +213,7 @@ def approvals(_: ServiceCall = Depends(require_service_call)):
             return {"available": False, "approvals": [], "link": {"state": "down", "since": None, "last_up_at": None, "last_error": None}}
         raise HTTPException(status_code=e.status, detail={"code": e.code}) from None
     rows = [a for a in (_approval(x) for x in (j.get("approvals") if isinstance(j.get("approvals"), list) else [])) if a]
-    return {"available": True, "approvals": rows[:100], "partial": j.get("partial") is True, "link": _link(j.get("link"))}
+    return {"available": True, "approvals": _titled(rows[:100], call), "partial": j.get("partial") is True, "link": _link(j.get("link"))}
 
 
 class HistoryBody(BaseModel):
@@ -186,7 +221,7 @@ class HistoryBody(BaseModel):
 
 
 @router.post("/approvals/history")
-def approvals_history(body: HistoryBody, _: ServiceCall = Depends(require_service_call)):
+def approvals_history(body: HistoryBody, call: ServiceCall = Depends(require_service_call)):
     try:
         j = _live("GET", f"/approvals/history?limit={body.limit}")
     except LiveError as e:
@@ -194,7 +229,7 @@ def approvals_history(body: HistoryBody, _: ServiceCall = Depends(require_servic
             return {"available": False, "items": []}
         raise HTTPException(status_code=e.status, detail={"code": e.code}) from None
     rows = [a for a in (_decided(x) for x in (j.get("items") if isinstance(j.get("items"), list) else [])) if a]
-    return {"available": True, "items": rows[: body.limit]}
+    return {"available": True, "items": _titled(rows[: body.limit], call)}
 
 
 class DecideBody(BaseModel):

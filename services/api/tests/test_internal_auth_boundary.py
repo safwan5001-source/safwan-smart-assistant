@@ -88,6 +88,28 @@ SIGNED_ROUTES = {
     ("POST", "/internal/v1/basht/memory/item"),
     ("POST", "/internal/v1/basht/memory/file"),
     ("GET", "/internal/v1/basht/capabilities"),
+    # B4 independent conversations (tests/test_basht_threads_*.py): same signature, plus an acting account; 404 unless BASHT_THREADS=on.
+    # /threads/send and /threads/sends/resend are the two whose signed JSON may carry photos (19 MiB, like /send-media).
+    ("POST", "/internal/v1/basht/threads/list"),
+    ("POST", "/internal/v1/basht/threads/get"),
+    ("POST", "/internal/v1/basht/threads/create"),
+    ("POST", "/internal/v1/basht/threads/patch"),
+    ("POST", "/internal/v1/basht/threads/send"),
+    ("POST", "/internal/v1/basht/threads/sends/status"),
+    ("POST", "/internal/v1/basht/threads/sends/resend"),
+    ("POST", "/internal/v1/basht/threads/sends/abandon"),
+    ("POST", "/internal/v1/basht/threads/run"),
+    ("POST", "/internal/v1/basht/threads/stop"),
+    ("POST", "/internal/v1/basht/threads/history"),
+    ("POST", "/internal/v1/basht/threads/media"),
+    ("POST", "/internal/v1/basht/threads/state"),
+    ("POST", "/internal/v1/basht/threads/search"),
+    ("POST", "/internal/v1/basht/threads/model/get"),
+    ("POST", "/internal/v1/basht/threads/model/set"),
+    ("POST", "/internal/v1/basht/threads/thinking"),
+    ("POST", "/internal/v1/basht/threads/fast"),
+    ("POST", "/internal/v1/basht/threads/restore"),
+    ("POST", "/internal/v1/basht/threads/legacy/reset"),
     # A1 one owner session (tests/test_owner_auth.py): same signature; owner code / session secret / passkey proofs in the body
     ("POST", "/internal/v1/auth/config"),
     ("POST", "/internal/v1/auth/login/code"),
@@ -106,10 +128,11 @@ SIGNED_ROUTES = {
 }
 BROWSER_TOKEN_ROUTES = {("POST", "/internal/browser/smoke"), ("POST", "/internal/browser/read")}
 # The signature dependency, and its two larger-body variants (same check; 10 MiB raw audio, 19 MiB photo JSON) — each only on
-# the one route listed here.
+# the routes listed here.
 SIGNATURE_GUARDS = {require_service_call, require_service_call_audio, require_service_call_media}
 AUDIO_BODY_ROUTES = {("POST", "/internal/v1/basht/transcribe")}
-MEDIA_BODY_ROUTES = {("POST", "/internal/v1/basht/send-media")}
+MEDIA_BODY_ROUTES = {("POST", "/internal/v1/basht/send-media"), ("POST", "/internal/v1/basht/threads/send"),
+                     ("POST", "/internal/v1/basht/threads/sends/resend")}
 
 
 @pytest.fixture(autouse=True)

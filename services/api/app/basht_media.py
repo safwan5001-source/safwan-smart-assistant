@@ -198,6 +198,14 @@ def media(body: MediaBody, _: ServiceCall = Depends(require_service_call)):
 # ── «محادثة جديدة» and search ───────────────────────────────────────────────────────────────────────────────────────────────
 @router.post("/new")
 def new_conversation(_: ServiceCall = Depends(require_service_call)):
+    # B4 (F-I9): while independent conversations are on (API flag AND an engine with them), «محادثة جديدة» creates a conversation
+    # and the legacy context is reset only through /threads/legacy/reset (an older cached app gets this refusal, never a silent
+    # reset of the legacy conversation). Flag off: exactly as before (the engine's status is not even read).
+    from .basht_threads import threads_active
+    from .config import get_settings
+    if threads_active(get_settings()):
+        audit_log.record("basht.new", status="use_legacy_reset")
+        raise HTTPException(status_code=409, detail={"code": "use_legacy_reset"})
     try:
         raw, _, _ = _engine("POST", "/new", {}, timeout=RESET_TIMEOUT, refusals={"rejected"})
     except bc.EngineError as e:
