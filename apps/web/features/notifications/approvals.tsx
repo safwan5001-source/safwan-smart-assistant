@@ -91,8 +91,9 @@ export function ApprovalCard({ a, now, onDone, compact = false, focused = false 
       {a.warning && <Notice tone="warn">{a.warning}</Notice>}
       <span className="task-meta">
         <Badge tone={critical ? "danger" : "warn"}>{critical ? "حرج" : KIND_LABEL[a.kind]}</Badge>
-        {SESSION_LABEL[a.session] && <span className="muted" style={{ fontSize: 12 }}>{SESSION_LABEL[a.session]}</span>}
-        {where && <span className="muted approval-thread" style={{ fontSize: 12 }}><bdi>{where}</bdi></span>}
+        {/* B4: the conversation it was raised in replaces «من محادثة التطبيق» */}
+        {where ? <span className="muted approval-thread" style={{ fontSize: 12 }}><bdi>{where}</bdi></span>
+          : SESSION_LABEL[a.session] && <span className="muted" style={{ fontSize: 12 }}>{SESSION_LABEL[a.session]}</span>}
       </span>
       <div className="approval-actions">
         {a.decisions.includes("allow-once") && <button className="btn btn-primary" disabled={!!busy || left.expired} onClick={() => void decide("allow-once")}>

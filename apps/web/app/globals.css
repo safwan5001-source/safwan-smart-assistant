@@ -1070,6 +1070,8 @@ dialog[open].voice-dialog .vs { animation: vs-in var(--t-slow) var(--ease); }
 .thread-list { gap: 10px; }
 .thread-list-head { display: flex; align-items: center; gap: 8px; padding-inline: 4px; }
 .thread-list-head h2 { flex: 1; font-size: 16px; font-weight: 700; }
+.thread-list-head .grow { flex: 1; }
+.chat-main > .thread-banner { margin: 8px 10px 0; }
 .thread-hint { padding-inline: 6px; font-size: 12.5px; line-height: 1.6; }
 .thread-rows { padding: 2px 0; overflow: visible; }
 .thread-rows .thread-item { position: relative; padding-inline-end: 2px; }
@@ -1097,13 +1099,15 @@ dialog[open].voice-dialog .vs { animation: vs-in var(--t-slow) var(--ease); }
 .thread-banner span { flex: 1 1 180px; }
 .thread-busy { display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 12px; border-radius: var(--radius); background: var(--ai-soft); font-size: 13.5px; }
 .resumed-tag { display: inline-flex; align-items: center; gap: 5px; margin-block-end: 4px; padding: 1px 8px; border-radius: 99px; background: var(--ai-soft); color: var(--ai-ink); font-size: 11.5px; font-weight: 700; }
-.bubble.send-pending { background: var(--surface); color: var(--text); border: 1px dashed var(--border-strong); box-shadow: none; display: grid; gap: 8px; }
+.bubble.send-pending { max-width: min(96%, 620px); background: var(--surface); color: var(--text); border: 1px dashed var(--border-strong); box-shadow: none; display: grid; gap: 8px; }
 .bubble.send-pending.interrupted { border-color: var(--warn); }
 .bubble.send-pending .meta time { color: var(--muted); }
 .send-pending-text { white-space: pre-wrap; }
 .send-state { display: flex; gap: 6px; align-items: flex-start; font-size: 13px; color: var(--muted); line-height: 1.6; }
 .send-state svg { flex-shrink: 0; margin-block-start: 3px; color: var(--warn); }
 .send-actions { display: flex; flex-wrap: wrap; gap: 6px; }
-.send-actions .btn { min-height: 40px; }
+.send-actions .btn { min-height: 40px; padding-inline: 12px; font-size: 14px; }
 .send-actions .btn::after { content: ""; position: absolute; inset: -2px; }
 @media (prefers-reduced-motion: reduce) { .thread-live { animation: none; } .thread-menu { animation: none; } }
+.thread-msg { position: sticky; inset-block-start: 0; z-index: 6; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px; align-items: start;
+  padding-block: 4px; background: var(--surface); }

@@ -190,7 +190,7 @@ export function createThreadsClient(fetchImpl: Fetch = (...a) => fetch(...a)) {
       return { messages: Array.isArray(j.messages) ? (j.messages as BashtMessage[]) : [], earlier: str(j.earlier, 210) };
     },
     state: async (tids: string[]): Promise<Record<string, ThreadEngineState>> => {
-      const j = obj(obj(await call("/state", post({ tids }))).threads);
+      const j = obj(obj(await call(`/state?tids=${tids.join(",")}`)).threads);
       return Object.fromEntries(Object.entries(j).filter(([k]) => isTid(k)).map(([k, v]) => [k, parseEngineState(v)]));
     },
     search: async (q: string): Promise<ThreadHit[]> => {

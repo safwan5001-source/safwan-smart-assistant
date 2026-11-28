@@ -538,8 +538,7 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
     if (o.kind === "unknown") {
       if (images.length) mgr.markUncertain(k); // may have reached the engine: the copy is kept
       putPending(slots, { clientMsgId: k, tid: t, text, images, createdAt: at, state: "unknown", send: o.send, reason: o.reason });
-      settle(k, { status: "lost", text: "" });
-      setAgentPhase("reply_failed");
+      settle(k, { status: "lost", text: "" }); // (no «تعذّر» phase: it may well have been delivered)
       return k;
     }
     void load(t, true);

@@ -60,7 +60,7 @@ describe("BFF /api/basht/threads: the session's account on every call, ids refus
     const routes: [string, string, unknown?][] = [["GET", "threads?tab=active"], ["POST", "threads", {}], ["GET", `threads/${T1}`], ["POST", `threads/${T1}`, { pinned: true }],
       ["POST", `threads/${T1}/send`, { message: "مرحبا", clientMsgId: K }], ["GET", `threads/${T1}/sends/${K}`], ["POST", `threads/${T1}/sends/${K}/resend`, { message: "مرحبا" }],
       ["POST", `threads/${T1}/sends/${K}/abandon`, {}], ["GET", `threads/${T1}/runs/${K}`], ["POST", `threads/${T1}/runs/${K}/stop`, {}], ["GET", `threads/${T1}/history`],
-      ["POST", "threads/state", { tids: [T1, "legacy"] }], ["GET", "threads/search?q=تقرير"], ["GET", `threads/${T1}/model`], ["POST", `threads/${T1}/model`, { model: "default" }],
+      ["GET", `threads/state?tids=${T1},legacy`], ["GET", "threads/search?q=تقرير"], ["GET", `threads/${T1}/model`], ["POST", `threads/${T1}/model`, { model: "default" }],
       ["POST", `threads/${T1}/thinking`, { level: "low" }], ["POST", `threads/${T1}/fast`, { mode: "on" }], ["POST", `threads/${T1}/restore`, {}], ["POST", "threads/legacy/reset", {}]];
     for (const [m, p, b] of routes) {
       calls = [];

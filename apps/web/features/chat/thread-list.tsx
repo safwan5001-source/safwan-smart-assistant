@@ -11,7 +11,7 @@ import Icon from "@/components/icon";
 import { useDialogs } from "@/components/dialogs";
 import { Empty, ListSkeleton, Notice } from "@/components/ui";
 import { formatTime } from "@/lib/format";
-import { canSendNow, LEGACY_TID, MAX_PINS, PIN_LIMIT_TEXT, RESUMED_TAG, SEND_BUBBLE_TEXT, threadErrorText, type BashtThread, type PendingSend, type ThreadTab } from "@/lib/basht-threads";
+import { canSendNow, LEGACY_TID, LEGACY_TITLE, MAX_PINS, PIN_LIMIT_TEXT, RESUMED_TAG, SEND_BUBBLE_TEXT, threadErrorText, type BashtThread, type PendingSend, type ThreadTab } from "@/lib/basht-threads";
 import type { ThreadListApi } from "./use-thread-list";
 
 const TABS: { id: ThreadTab; label: string }[] = [{ id: "active", label: "النشطة" }, { id: "archived", label: "المؤرشفة" }, { id: "hidden", label: "المحذوفة مؤخرًا" }];
@@ -49,15 +49,20 @@ type Props = {
   /** The legacy conversation's «إعادة ضبط السياق» (after the owner confirmed). Returns an error text or null. */
   onResetLegacy: () => Promise<string | null>;
   runningIn: string | null; disabled?: boolean;
+  /** false inside the phone's sheet, which has its own «المحادثات» title. */
+  heading?: boolean;
 };
 
-export default function ThreadList({ list, openTid, onOpen, onResetLegacy, runningIn, disabled }: Props) {
+export default function ThreadList({ list, openTid, onOpen, onResetLegacy, runningIn, disabled, heading = true }: Props) {
   const { confirm, prompt, toast } = useDialogs();
   const [menu, setMenu] = useState<string | null>(null);
+  // a refusal is shown IN the list too: on a phone the list is a modal sheet, above the page's toasts
+  const [msg, setMsg] = useState("");
   const rows = list.lists[list.tab];
-  const fail = (e: unknown) => toast(e instanceof Error ? e.message : threadErrorText("unavailable"), "error");
+  const fail = (e: unknown) => { const t = e instanceof Error ? e.message : threadErrorText("unavailable"); setMsg(t); toast(t, "error"); };
 
   const create = async () => {
+    setMsg("");
     try { const t = await list.create(); onOpen(t.tid); toast("بدأت محادثة جديدة"); } catch (e) { fail(e); }
   };
   const rename = async (t: BashtThread) => {
@@ -65,7 +70,7 @@ export default function ThreadList({ list, openTid, onOpen, onResetLegacy, runni
     if (title && title.trim() && title.trim() !== t.title) { try { await list.rename(t, title.trim()); } catch (e) { fail(e); } }
   };
   const pin = async (t: BashtThread) => {
-    if (!t.pinned && list.pinnedCount >= MAX_PINS) { toast(PIN_LIMIT_TEXT, "error"); return; }
+    if (!t.pinned && list.pinnedCount >= MAX_PINS) { setMsg(PIN_LIMIT_TEXT); toast(PIN_LIMIT_TEXT, "error"); return; }
     try { await list.pin(t, !t.pinned); toast(t.pinned ? "أُلغي التثبيت" : "ثُبّتت المحادثة"); } catch (e) { fail(e); }
   };
   const archive = async (t: BashtThread) => {
@@ -87,7 +92,7 @@ export default function ThreadList({ list, openTid, onOpen, onResetLegacy, runni
   return (
     <div className="thread-list stack">
       <div className="thread-list-head">
-        <h2>المحادثات</h2>
+        {heading ? <h2>المحادثات</h2> : <span className="grow" />}
         <button type="button" className="btn btn-sm btn-primary" disabled={disabled || list.busy} onClick={() => void create()}><Icon name="plus" size={16} />{THREAD_TEXT.newThread}</button>
       </div>
       <ThreadIntroCard />
@@ -95,6 +100,12 @@ export default function ThreadList({ list, openTid, onOpen, onResetLegacy, runni
         {TABS.map((t) => <button key={t.id} type="button" aria-pressed={list.tab === t.id} onClick={() => { setMenu(null); list.setTab(t.id); }}>{t.label}</button>)}
       </div>
       {list.error && list.available !== false && <Notice tone="warn" role="status">{list.error}</Notice>}
+      {msg && (
+        <div className="thread-msg" role="alert">
+          <Notice tone="warn">{msg}</Notice>
+          <button type="button" className="icon-btn sm" onClick={() => setMsg("")} aria-label="إخفاء الرسالة"><Icon name="close" size={16} /></button>
+        </div>
+      )}
       {list.tab === "hidden" && <small className="muted thread-hint">{THREAD_TEXT.hiddenHint}</small>}
       {rows === null ? <ListSkeleton rows={3} h={52} /> : rows.length === 0 ? (
         <Empty icon={list.tab === "hidden" ? "trash" : list.tab === "archived" ? "archive" : "chat"} title={list.tab === "hidden" ? THREAD_TEXT.emptyHidden : list.tab === "archived" ? THREAD_TEXT.emptyArchived : "لا محادثات بعد"} />
@@ -111,7 +122,7 @@ export default function ThreadList({ list, openTid, onOpen, onResetLegacy, runni
                   <strong><bdi>{t.title}</bdi></strong>
                   <small className="thread-sub">
                     {t.pinned && <span className="thread-pin" aria-label="مثبّتة"><Icon name="pin" size={13} /></span>}
-                    {t.legacy && <span className="thread-tag">{THREAD_TEXT.legacyTag}</span>}
+                    {t.legacy && t.title !== LEGACY_TITLE && <span className="thread-tag">{THREAD_TEXT.legacyTag}</span>}
                     {running && <span className="thread-live" aria-hidden="true" />}
                     <span className="num">{sub}</span>
                   </small>
@@ -120,7 +131,7 @@ export default function ThreadList({ list, openTid, onOpen, onResetLegacy, runni
                   <button type="button" className="btn btn-sm" onClick={() => void unhide(t)} aria-label={`استعادة ${t.title}`}>{THREAD_TEXT.restore}</button>
                 ) : (
                   <span className="thread-menu-wrap">
-                    <button type="button" className="icon-btn sm" aria-haspopup="menu" aria-expanded={menu === t.tid} aria-label={`خيارات ${t.title}`} onClick={() => setMenu((m) => (m === t.tid ? null : t.tid))}><Icon name="more" size={18} /></button>
+                    <button type="button" className="icon-btn sm" aria-haspopup="menu" aria-expanded={menu === t.tid} aria-label={`خيارات ${t.title}`} onClick={() => { setMsg(""); setMenu((m) => (m === t.tid ? null : t.tid)); }}><Icon name="more" size={18} /></button>
                     {menu === t.tid && (
                       <ThreadMenu onClose={() => setMenu(null)} items={[
                         { label: "إعادة تسمية", icon: "edit", run: () => rename(t) },
@@ -149,10 +160,11 @@ function ThreadMenu({ items, onClose }: { items: MenuItem[]; onClose: () => void
   useEffect(() => {
     box.current?.querySelector<HTMLButtonElement>("button")?.focus();
     const out = (e: PointerEvent) => { if (box.current && !box.current.contains(e.target as Node) && !(e.target as HTMLElement).closest?.("[aria-haspopup=menu]")) onClose(); };
-    const key = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    // Escape closes the menu only (not the sheet around the list)
+    const key = (e: KeyboardEvent) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); onClose(); } };
     document.addEventListener("pointerdown", out);
-    document.addEventListener("keydown", key);
-    return () => { document.removeEventListener("pointerdown", out); document.removeEventListener("keydown", key); };
+    document.addEventListener("keydown", key, true);
+    return () => { document.removeEventListener("pointerdown", out); document.removeEventListener("keydown", key, true); };
   }, [onClose]);
   return (
     <div ref={box} className="thread-menu" role="menu">

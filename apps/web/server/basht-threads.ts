@@ -215,10 +215,11 @@ export async function handleBashtThreads(req: Request, route: string, ctx: Threa
     }
     return err("not_found", 404);
   }
-  if (parts.length === 1 && parts[0] === "state" && write) {
-    const data = await ctx.readJson(req);
-    const tids = Array.isArray(data?.tids) ? data!.tids : null;
-    if (!tids || !tids.length || tids.length > 100 || !tids.every((t) => typeof t === "string" && TID.test(t))) return err("bad_request", 400);
+  if (parts.length === 1 && parts[0] === "state" && req.method === "GET") {
+    // a READ (the door's read budget): the list re-reads it on every focus, and must never use up the owner's send budget
+    const raw = new URL(req.url).searchParams.get("tids") ?? "";
+    const tids = raw ? raw.split(",") : [];
+    if (!tids.length || tids.length > 100 || !tids.every((t) => TID.test(t))) return err("bad_request", 400);
     return api("state", { tids }, (j) => ok({ threads: Object.fromEntries(Object.entries(obj(j.threads)).filter(([k]) => TID.test(k)).map(([k, v]) => [k, stateRow(v)])) }));
   }
   if (parts.length === 1 && parts[0] === "search" && req.method === "GET") {

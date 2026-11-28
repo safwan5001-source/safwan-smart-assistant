@@ -262,7 +262,7 @@ export default function ChatScreen() {
     const next = nextScroll(focusScroll.current, focusKey(basht.focusId ?? null, basht.focusReq), (k) => !!document.getElementById("m-" + focusTarget(k)), stick.current);
     if (next?.to === "focus") { stick.current = false; document.getElementById("m-" + focusTarget(next.id))?.scrollIntoView({ block: "center" }); }
     else if (next?.to === "bottom") toBottom();
-  }, [items.length, archived?.messages.length, basht.messages, basht.live?.text, streaming?.text, view, basht.focusId, basht.focusReq]);
+  }, [items.length, archived?.messages.length, basht.messages, basht.live?.text, streaming?.text, view, basht.focusId, basht.focusReq, threadHook.pending.length]);
   // B1: a picked search hit opens once its conversation is on screen
   useEffect(() => {
     if (!jump || basht.messages === null || engineKey !== jump.key) return;
@@ -347,7 +347,7 @@ export default function ChatScreen() {
             && !(await confirm({ title: "النموذج الحالي لا يقرأ الصور", message: "لن يرى باشت الصور مع هذا النموذج. يمكنك اختيار نموذج يقرأ الصور من زر النموذج، أو الإرسال على أي حال.", confirmLabel: "إرسال على أي حال" }))) return;
           pics.lock(photos.map((p) => p.id)); // until accepted, the sent photos cannot be removed or revoked (ownership in transit)
           try { await basht.send(text, photos); setDraft(""); pics.clear(photos.map((p) => p.id)); } // the draft is cleared only once BASHT accepted the turn
-          catch (e) { pics.unlock(photos.map((p) => p.id)); setAgentPhase("reply_failed");
+          catch (e) { pics.unlock(photos.map((p) => p.id)); if (!(e instanceof ThreadError && e.code === "busy")) setAgentPhase("reply_failed");
             // B4: the busy line names the other conversation itself (BusyElsewhere); an engine archive shows its banner
             if (e instanceof ThreadError && e.code === "archived") void threadList.reload("active");
             setNotice(e instanceof ThreadError && e.code === "busy" ? "" : e instanceof Error ? e.message : "تعذّر الإرسال إلى باشت.");
@@ -584,7 +584,7 @@ export default function ChatScreen() {
       <div className="stack" style={{ padding: sheet && !desktop ? 12 : 0 }}>
         {threadsOn ? (
           <>
-            <ThreadList list={threadList} openTid={view.kind === "main" ? tid : ""} onOpen={goThread} onResetLegacy={threadHook.resetLegacy} runningIn={threadHook.runningIn} disabled={threadHook.gate !== "open"} />
+            <ThreadList list={threadList} openTid={view.kind === "main" ? tid : ""} onOpen={goThread} onResetLegacy={threadHook.resetLegacy} runningIn={threadHook.runningIn} disabled={threadHook.gate !== "open"} heading={desktop} />
             {others.length > 0 && (
               <ul className="threads" aria-label="محادثات للقراءة فقط">
                 {others.map((s) => (
@@ -655,7 +655,6 @@ export default function ChatScreen() {
         <section className="chat-main" aria-label="المحادثة الحالية">
           <div className="chat-head">
             {!desktop && <button className="icon-btn mobile-only" onClick={() => setSheet(true)} aria-label="المحادثات والأرشيف" aria-haspopup="dialog"><Icon name="menu" size={21} /></button>}
-            {!desktop && threadsOn && view.kind === "main" && <button className="icon-btn mobile-only" disabled={threadList.busy} onClick={() => { void threadList.create().then((t) => goThread(t.tid), (e: unknown) => toast(e instanceof Error ? e.message : "تعذّر إنشاء المحادثة", "error")); }} aria-label={THREAD_TEXT.newThread}><Icon name="plus" size={21} /></button>}
             <div className="chat-agent">
               <AgentOrb state={agent} size="sm" />
               <span className="grow"><span className="who-name">{title}</span><small role="status">{sub}</small>
@@ -687,14 +686,14 @@ export default function ChatScreen() {
             <Notice tone="info" role="status">لم يُفعَّل محرك باشت على الخادم بعد. الأوامر السريعة تعمل على جهازك، ولن تُرسل الرسائل الأخرى.</Notice>
           )}
 
+          {view.kind === "main" && (autoArchived || ownerArchived) && (
+            <ArchivedBanner kind={autoArchived ? "auto" : "owner"} busy={threadList.busy} onRestore={() => {
+              const t = openThread;
+              const p = autoArchived ? threadList.restoreEngine(tid) : t ? threadList.archive(t, false) : Promise.resolve(null);
+              void p.then(() => { setNotice(""); toast("استُعيدت المحادثة"); }, (e: unknown) => toast(e instanceof Error ? e.message : "تعذّرت الاستعادة", "error"));
+            }} />
+          )}
           <div className="chat-log" ref={log} onScroll={onLogScroll} role="log" aria-live="polite" aria-label="رسائل المحادثة">
-            {view.kind === "main" && (autoArchived || ownerArchived) && (
-              <ArchivedBanner kind={autoArchived ? "auto" : "owner"} busy={threadList.busy} onRestore={() => {
-                const t = openThread;
-                const p = autoArchived ? threadList.restoreEngine(tid) : t ? threadList.archive(t, false) : Promise.resolve(null);
-                void p.then(() => toast("استُعيدت المحادثة"), (e: unknown) => toast(e instanceof Error ? e.message : "تعذّرت الاستعادة", "error"));
-              }} />
-            )}
             {view.kind !== "archive" && bashtOn && basht.windowed && <WindowBanner onBack={basht.backToLatest} />}
             {view.kind !== "archive" && bashtOn && basht.hasEarlier && basht.messages !== null && <EarlierButton onClick={() => void basht.loadEarlier()} busy={basht.loadingOlder} />}
             {view.kind === "main" && (
