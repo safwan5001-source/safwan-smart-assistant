@@ -208,7 +208,8 @@ def test_full_effect_protocol_with_approval_usage_and_broker_events(hq, owner_sq
 def test_in_flight_rechecks_holds_and_a_paused_send_can_be_failed_definitively(hq):
     seed(hq)
     t, key = _bound_task(hq)
-    eff = ok(hq.broker("mizan", f"{P}/effects/reserve", {"session_key": key, "step": "s1", "payload_digest": DIGEST_A}))["effect"]
+    eff = ok(hq.broker("mizan", f"{P}/effects/reserve", {"session_key": key, "step": "s1", "payload_digest": DIGEST_A,
+                                                       "action": "s1"}))["effect"]
     ok(hq.agent("haseen", f"{P}/oversight/holds", {"scope_kind": "tenant", "tenant_id": "alpha", "reason": "check",
                                                    "evidence_refs": ["ev:1"]}))
     r = hq.broker("mizan", f"{P}/effects/in_flight", {"session_key": key, "effect_id": eff["effect_id"]})

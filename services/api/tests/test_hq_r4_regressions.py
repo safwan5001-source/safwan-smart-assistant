@@ -280,9 +280,11 @@ def test_P8_overseers_cannot_create_work_only_evidence_or_remediation_requests(h
         assert (t["state"], t["kind"], t["created_by"], t["assignee"]) == ("proposed", kind, "agent:haseen", "mimar")
     assert code(hq.agent("haseen", f"{P}/tasks", {**body, "tenant_id": "gamma", "kind": "evidence_request",
                                                   "idempotency_key": "k-" + uuid4().hex})) == "tenant_forbidden"
-    # only the owner or main accepts it; the overseer never moves it
+    # only the OWNER accepts it (R5 L5: not main); the overseer never moves it
     assert hq.agent("haseen", f"{P}/tasks/transition", {"tenant_id": "alpha", "task_id": t["task_id"], "to_state": "assigned"}).status_code == 403
-    assert ok(hq.agent("main", f"{P}/tasks/transition", {"tenant_id": "alpha", "task_id": t["task_id"], "to_state": "assigned"}))["state"] == "assigned"
+    assert code(hq.agent("main", f"{P}/tasks/transition", {"tenant_id": "alpha", "task_id": t["task_id"], "to_state": "assigned"})) \
+        == "oversight_request_needs_owner_decision"
+    assert ok(hq.owner(f"{P}/tasks/transition", {"tenant_id": "alpha", "task_id": t["task_id"], "to_state": "assigned"}))["state"] == "assigned"
     # the database refuses an overseer's 'work' task or a non-proposed request in raw SQL
     for kind, state in (("work", "proposed"), ("evidence_request", "assigned")):
         with as_principal(hq_db.runtime_dsn, agent_principal("haseen")) as conn:

@@ -231,12 +231,15 @@ def create_task(conn: psycopg.Connection, p: Principal, *, tenant: str, title: s
     if p.is_broker:
         raise HQError(403, "broker_route_forbidden", tenant=tenant)
     if p.is_overseer:
-        # R4 L5: oversight proposes evidence / remediation requests (always `proposed`, accepted only by the owner or main),
+        # R4 L5: oversight proposes evidence / remediation requests (always `proposed`, accepted only by the OWNER, R5 L5),
         # never work for TD-A agents; reading the tenant is enough to ask for evidence about it
         if kind not in OVERSIGHT_TASK_KINDS:
             raise HQError(403, "oversight_task_kind_forbidden", tenant=tenant)
         require_tenant(conn, tenant, "read")
     else:
+        if kind != "work" and not p.is_owner:
+            # R5 L5: the request kinds mark oversight-originated (owner-decided) tasks; TD-A agents create work only
+            raise HQError(403, "task_kind_forbidden", tenant=tenant)
         require_tenant(conn, tenant, "draft")
     if assignee is not None and conn.execute("SELECT 1 FROM hq.agents WHERE agent_id = %s", (assignee,)).fetchone() is None:
         raise HQError(422, "unknown_assignee", tenant=tenant)
@@ -298,6 +301,17 @@ def transition_task(conn: psycopg.Connection, p: Principal, *, tenant: str, task
     coordinator = p.is_owner or (p.gateway == "TD-A" and p.agent_id == "main")
     if p.is_overseer:
         raise HQError(403, "oversight_has_no_execution_powers", tenant=tenant, task=task_id)
+    if task["kind"] in OVERSIGHT_TASK_KINDS and not p.is_owner:
+        # R5 L5: an overseer's evidence / remediation request leaves `proposed` only by an OWNER decision, and only the owner
+        # (re)assigns it; main has no coordinator powers over it. Once the owner assigned it, only its assignee moves it on.
+        # migrations_hq/0004 enforces the same in the database (tasks_oversight_guard).
+        if task["state"] == "proposed":
+            raise HQError(403, "oversight_request_needs_owner_decision", tenant=tenant, task=task_id)
+        if assignee is not None and assignee != task["assignee"]:
+            raise HQError(403, "oversight_request_assignment_owner_only", tenant=tenant, task=task_id)
+        if task["assignee"] != p.agent_id:
+            raise HQError(403, "not_assignee", tenant=tenant, task=task_id)
+        coordinator = False
     if not coordinator:
         if task["assignee"] != p.agent_id:
             raise HQError(403, "not_assignee", tenant=tenant, task=task_id)
@@ -466,6 +480,7 @@ _EFFECT_COLS = ("tenant_id, effect_id, idempotency_key, agent_id, task_id, step,
                 " state, attempt, effect_ref, last_error, reconcile_result, reconciled_by, reconciled_at, lease_until, created_at,"
                 " updated_at")
 _CLASS_SUFFIX = re.compile(r"(?:[_.:-][0-9]+)+$")
+_EFFECT_CLASS_LOCK = 72_620_241  # advisory-lock namespace (two-int form) of reserve_effect; the migration runners use the bigint form
 
 
 def action_class_of(step: str, action: str | None) -> str:
@@ -496,19 +511,35 @@ def reserve_effect(conn: psycopg.Connection, p: Principal, *, tenant: str, task_
     broker's pending -> in_flight transition (mark_in_flight), which exactly one caller wins.
 
     R4 H4: while any effect of the same (tenant, task, action class) is pending / in_flight / unknown, a reservation with a
-    different payload or step is refused (409 effect_unresolved); the database enforces the same with a partial unique index."""
+    different payload or step is refused (409 effect_unresolved); the database enforces the same with a partial unique index.
+
+    R5 N1: every reservation of one (tenant, task, class) first takes a transaction-scoped advisory lock, so concurrent identical
+    reservations are serialised: the second one runs its idempotency-key lookup only after the first has committed (READ
+    COMMITTED: a fresh snapshot per statement) and gets the replay, never 409 effect_unresolved. The key is re-checked on every
+    later path too (class pre-check, class-index conflict), belt and braces.
+    R5 N2: the BROKER must name the route-derived `action` (422 action_required); its class never falls back to the step."""
     require_executor(p)
+    if p.is_broker and not action:
+        raise HQError(422, "action_required", tenant=tenant, task=task_id)
     require_tenant(conn, tenant, "write")
     cls = action_class_of(step, action)
     key = effect_key(p.agent_id, task_id, step, payload_digest)
-    existing = _one(conn, f"SELECT {_EFFECT_COLS} FROM hq.effects WHERE tenant_id = %s AND idempotency_key = %s", (tenant, key))
+    conn.execute("SELECT pg_advisory_xact_lock(%s, hashtext(%s))", (_EFFECT_CLASS_LOCK, f"{tenant}|{UUID(str(task_id))}|{cls}"))
+
+    def replay() -> dict | None:
+        found = _one(conn, f"SELECT {_EFFECT_COLS} FROM hq.effects WHERE tenant_id = %s AND idempotency_key = %s", (tenant, key))
+        return None if found is None else {"execute": False, "effect": _expire_lease_if_due(conn, p, found)}
+
+    existing = replay()
     if existing is not None:
-        return {"execute": False, "effect": _expire_lease_if_due(conn, p, existing)}
+        return existing
     task = get_task(conn, p, tenant, task_id)
     if task["assignee"] != p.agent_id or task["state"] not in TDA_EXECUTING_STATES:
         raise HQError(409, "task_not_executable_by_agent", tenant=tenant, task=task_id)
     blocking = _one(conn, f"SELECT {_EFFECT_COLS} FROM hq.effects WHERE tenant_id = %s AND task_id = %s AND action_class = %s"
                           " AND state IN ('pending', 'in_flight', 'unknown') ORDER BY created_at LIMIT 1", (tenant, task_id, cls))
+    if blocking is not None and blocking["idempotency_key"] == key:  # the identical request, committed meanwhile: replay it
+        return {"execute": False, "effect": _expire_lease_if_due(conn, p, blocking)}
     if blocking is not None:
         blocking = _expire_lease_if_due(conn, p, blocking)
         raise HQError(409, "effect_unresolved", tenant=tenant, task=task_id, blocking_effect_id=blocking["effect_id"],
@@ -523,12 +554,17 @@ def reserve_effect(conn: psycopg.Connection, p: Principal, *, tenant: str, task_
                              f" ON CONFLICT (tenant_id, idempotency_key) DO NOTHING RETURNING {_EFFECT_COLS}",
                        (tenant, key, p.agent_id, task_id, step, cls, payload_digest, approval_request_id, float(lease_seconds)))
     except psycopg.errors.UniqueViolation as exc:
-        if _is_class_conflict(exc):  # another effect of the class was reserved concurrently (another agent or payload)
+        if _is_class_conflict(exc):  # another effect of the class was reserved concurrently (another agent or payload)...
+            again = replay()         # ...unless it is this very request (same key): then it is a replay, not a conflict
+            if again is not None:
+                return again
             raise HQError(409, "effect_unresolved", tenant=tenant, task=task_id, action_class=cls) from None
         raise
     if row is None:  # lost a race: someone reserved it between our read and our insert (their row is committed now)
-        return {"execute": False, "effect": _one(conn, f"SELECT {_EFFECT_COLS} FROM hq.effects WHERE tenant_id = %s"
-                                                       " AND idempotency_key = %s", (tenant, key))}
+        again = replay()
+        if again is None:
+            raise HQError(409, "idempotency_conflict", tenant=tenant, task=task_id)
+        return again
     if approval_request_id is not None:  # consumed in the SAME transaction: an approval can never back two effects
         verify_and_consume(conn, p, tenant=tenant, request_id=approval_request_id, task_id=task_id,
                            action=action or step, payload_digest=payload_digest)

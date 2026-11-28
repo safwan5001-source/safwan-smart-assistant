@@ -113,6 +113,9 @@ HQ `0003` (R1.2) adds the BROKER principal (`hq.is_broker()`), the `in_flight` e
 unresolved effect per (tenant, task, class), broker-only outcomes in `effects_guard`, advisory gateway usage, `oversight_scopes`
 (all-tenants oversight, seeded off) with tenant-scoped oversight read policies, `tasks.kind` (overseers: evidence/remediation
 requests only), per-agent audit-export quotas, `broker_event_append`, and `chain_heads()` / `chain_hash_at()` for anchoring.
+HQ `0004` (R1.3) adds `tasks_oversight_guard`: an overseer's evidence/remediation request leaves `proposed` only by an
+**owner** decision, only the owner (re)assigns it, and afterwards only its assignee moves it (main has no coordinator powers over
+it); TD-A agents, main included, insert `work` tasks only.
 API: `/internal/v1/hq/*` (signed: owner = existing BFF HMAC; gateways TD-A/TD-B = `HQ_GATEWAY_TDA_SECRET` /
 `HQ_GATEWAY_TDB_SECRET`; broker = `HQ_BROKER_SECRET`, §7). Tests: `services/api/tests/test_hq_*.py`.
 
@@ -153,7 +156,7 @@ All routes are under `/internal/v1/hq`, `POST`, JSON body, `extra="forbid"` (unk
 |---|---|---|
 | `/sessions/binding` | `{agent_id, session_key}` | `{agent_id, session_key, tenant_id, task_id, bound_at, expires_at, binding_id, gateway}` · 404 `session_not_bound` · 403 `binding_of_another_agent` |
 | `/preflight` | `{agent_id, session_key, tenant_id?, task_id?, operation?}` | `{decision: allow\|deny, reasons: [...], tenant_id, task_id}` (tenant holds and tenant kill switch of the **bound** tenant are always evaluated) |
-| `/effects/reserve` | `{session_key, step, payload_digest, action, approval_request_id?, lease_seconds? (30..3600, default 600), tenant_id?, task_id?}` | `{execute, effect}` · 409 `effect_unresolved {blocking_effect_id, blocking_state}` · 423 `effect_paused {reasons}` · 409 `task_not_executable_by_agent` |
+| `/effects/reserve` | `{session_key, step, payload_digest, action, approval_request_id?, lease_seconds? (30..3600, default 600), tenant_id?, task_id?}` | `{execute, effect}` · 422 `action_required` (broker without `action`, R1.3) · 409 `effect_unresolved {blocking_effect_id, blocking_state}` · 423 `effect_paused {reasons}` · 409 `task_not_executable_by_agent` |
 | `/effects/in_flight` | `{session_key, effect_id, lease_seconds? (30..3600, default 300), tenant_id?}` | effect row (`state: in_flight`) · 409 `effect_not_pending` · 423 `effect_paused` |
 | `/effects/confirm` | `{session_key, effect_id, effect_ref, tenant_id?}` | effect row (`confirmed`); idempotent for the same `effect_ref` |
 | `/effects/unknown` | `{session_key, effect_id, error, tenant_id?}` | effect row (`unknown`) |
@@ -184,7 +187,10 @@ Grammars: `session_key` `^[A-Za-z0-9:_.-]{1,200}$` (in practice `hook:hq:<id>` o
 ### 7.5 Effect protocol (H4) — what the broker MUST do
 
 1. `reserve` (idempotent; `execute:true` only for the creator). `action` = the action class **derived from the broker route**
-   (e.g. `daftra.invoice.create`), never from model text; if omitted the CP uses `step` with a trailing `[_.:-]<digits>` removed.
+   (e.g. `daftra.invoice.create`), never from model text. It is **required** for the broker (R1.3, R5 N2: 422 `action_required`;
+   the broker's class never falls back to the step). Only a gateway (plugin) reserve may omit it; the CP then uses `step` with a
+   trailing `[_.:-]<digits>` removed. Concurrent **identical** reserves (same key) all get the replay `{execute:false}`, one
+   executes, never 409 (R5 N1: reserves of one `(tenant, task, action)` are serialised on an advisory lock).
    While any effect of the same `(tenant, task, action)` is `pending`, `in_flight` or `unknown`, a reserve with a **different**
    payload or step is refused (409 `effect_unresolved`); the database enforces it with a partial unique index.
 2. `in_flight` **immediately before sending**. This is the execute permission: exactly one caller wins `pending → in_flight`
