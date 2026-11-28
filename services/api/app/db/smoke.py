@@ -43,18 +43,28 @@ EXPECTED_TABLE_PRIVILEGES: dict[str, set[str]] = {
     "ai_usage": {"SELECT", "INSERT", "UPDATE"},      # CHAT-AI-1: hard spend ledger (reserve / settle); never deleted
     "ai_rate": {"SELECT", "INSERT", "UPDATE"},       # CHAT-AI-1: per-minute request counter
     "passkeys": {"SELECT", "INSERT", "DELETE"},      # A1 (0005): counters move only through auth_passkey_used()
+    "basht_threads": {"SELECT", "INSERT"},           # B4 (0007): + column-level UPDATE; no DELETE (hide with restore)
+    "basht_sends": {"SELECT", "INSERT"},             # B4 (0007): + column-level UPDATE (the state machine); never deleted
     "service_nonces": set(),                         # reachable only through a SECURITY DEFINER function
     "schema_migrations": set(),                      # the migration runner's bookkeeping is invisible to the application
 }
 EXPECTED_UPDATABLE_SESSION_COLUMNS = {"revoked_at", "last_seen_at"}
+# Tables whose runtime UPDATE is column-level: exactly these columns, nothing else (an id, account or legacy flag never moves).
+EXPECTED_UPDATABLE_COLUMNS: dict[str, set[str]] = {
+    "sessions": EXPECTED_UPDATABLE_SESSION_COLUMNS,
+    "basht_threads": {"title", "title_source", "pinned_at", "archived_at", "hidden_at", "last_activity_at", "last_read_at", "version"},
+    "basht_sends": {"state", "run_id", "engine_boot", "refusal", "engine_session_sha256", "updated_at"},
+}
 # (row-level security enabled, FORCEd). FORCE is deliberately absent on accounts/sessions: their only cross-scope reader is the
 # SECURITY DEFINER session lookup, which runs as the owner and would be filtered to nothing under FORCE.
 EXPECTED_RLS_FLAGS: dict[str, tuple[bool, bool]] = {
     "accounts": (True, False), "sessions": (True, False), "sync_records": (True, True), "audit_log": (True, True),
     "ai_settings": (True, True), "ai_usage": (True, True), "ai_rate": (True, True), "passkeys": (True, False),
+    "basht_threads": (True, True), "basht_sends": (True, True),
     "service_nonces": (False, False), "schema_migrations": (False, False),
 }
-TENANT_TABLES = ("accounts", "sessions", "sync_records", "audit_log", "ai_settings", "ai_usage", "ai_rate", "passkeys")
+TENANT_TABLES = ("accounts", "sessions", "sync_records", "audit_log", "ai_settings", "ai_usage", "ai_rate", "passkeys",
+                 "basht_threads", "basht_sends")
 ALL_PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")
 
 
@@ -93,10 +103,13 @@ def _privilege_matrix(conn: psycopg.Connection) -> bool:
                if conn.execute("SELECT has_table_privilege(current_user, %s, %s)", (f"public.{table}", p)).fetchone()[0]}
         if got != wanted:
             return False
-    updatable = {c for (c,) in conn.execute(
-        "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'sessions'").fetchall()
-        if conn.execute("SELECT has_column_privilege(current_user, 'public.sessions', %s, 'UPDATE')", (c,)).fetchone()[0]}
-    return updatable == EXPECTED_UPDATABLE_SESSION_COLUMNS
+    for table, wanted_cols in EXPECTED_UPDATABLE_COLUMNS.items():
+        updatable = {c for (c,) in conn.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = %s", (table,)).fetchall()
+            if conn.execute("SELECT has_column_privilege(current_user, %s, %s, 'UPDATE')", (f"public.{table}", c)).fetchone()[0]}
+        if updatable != wanted_cols:
+            return False
+    return True
 
 
 def _rls_flags(conn: psycopg.Connection) -> bool:
