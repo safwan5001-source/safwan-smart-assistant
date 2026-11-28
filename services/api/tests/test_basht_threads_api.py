@@ -850,3 +850,30 @@ def test_the_scoped_transactions_are_read_committed(engine, pg_owner, monkeypatc
     t = new_thread(c)
     send(c, t["tid"], K(1))
     assert seen and set(seen) == {"read committed"}
+
+
+def test_a_late_accept_of_the_original_call_is_not_written_over_the_resend_attempt(client, engine, pg_owner):
+    """Review I-3, the accepted branch: while attempt 2 is reserved, attempt 1's late 202 writes nothing; the row follows attempt 2
+    (here: no answer -> unknown), and the read-only reconciliation settles it later."""
+    import threading
+    t = new_thread(client)
+    gate, out = threading.Event(), {}
+    engine.on("POST", SEND_RE, lambda c: (gate.wait(10), engine.accept(c))[1])
+    th = threading.Thread(target=lambda: out.setdefault("r", send(TestClient(app), t["tid"], K(4)).json()))
+    th.start()
+    for _ in range(100):
+        if row(pg_owner, K(4)):
+            break
+        __import__("time").sleep(0.02)
+    age_send(pg_owner, K(4))
+    seen = {}
+
+    def resend_answer(c):
+        gate.set()
+        th.join(10)
+        seen["row"] = row(pg_owner, K(4))  # after the original's late 202 was processed
+        return no_answer(c)
+    engine.on("POST", r"/threads/(?P<tid>[^/]+)/sends/(?P<k>[^/]+)/resend", resend_answer)
+    r = resend(client, t["tid"], K(4)).json()
+    assert seen["row"]["state"] == "reserved" and seen["row"]["run_id"] is None
+    assert r["send"]["state"] == "unknown"
