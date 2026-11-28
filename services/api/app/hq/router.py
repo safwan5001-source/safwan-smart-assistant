@@ -544,3 +544,73 @@ class KnowledgeSearchIn(_M):
 def hq_knowledge_search(body: KnowledgeSearchIn, p: Principal = Depends(require_hq_principal)) -> dict:
     return {"records": _run(p, lambda c, pp: store.search_knowledge(c, pp, query=body.query, tenant=body.tenant_id,
                                                                      domain=body.domain))}
+
+
+# ── R1.1: task <-> session binding (E-16) ──────────────────────────────────────────────────────────────────────────────
+HOST_SESSION_KEY = r"^[A-Za-z0-9:_.-]{1,200}$"   # what the gateway's tool context carries (same rule as the engine's contract mock)
+RUN_ID = r"^[A-Za-z0-9][A-Za-z0-9_.:|-]{0,127}$"
+
+
+class BindIn(_M):
+    agent_id: str = Field(pattern=AGENT)
+    session_key: str = Field(pattern=HOST_SESSION_KEY)   # must be hook:hq:<id> or agent:<agent_id>:hook:hq:<id> (checked in SQL)
+    tenant_id: str = Field(pattern=TENANT)
+    task_id: UUID
+    ttl_seconds: int | None = Field(default=None, ge=60, le=86400)
+    gateway: Literal["TD-A", "TD-B"] | None = None        # optional; must equal the agent's registry trust domain
+
+
+@router.post("/sessions/bind")
+def hq_session_bind(body: BindIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: store.bind_session(c, pp, agent_id=body.agent_id, session_key=body.session_key,
+                                                     tenant=body.tenant_id, task_id=body.task_id, ttl_seconds=body.ttl_seconds,
+                                                     gateway=body.gateway))
+
+
+class BindingIn(_M):
+    agent_id: str = Field(pattern=AGENT)
+    session_key: str = Field(pattern=HOST_SESSION_KEY)
+
+
+@router.post("/sessions/binding")
+def hq_session_binding(body: BindingIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: store.get_session_binding(c, pp, agent_id=body.agent_id, session_key=body.session_key))
+
+
+class UnbindIn(_M):
+    binding_id: UUID
+
+
+@router.post("/sessions/unbind")
+def hq_session_unbind(body: UnbindIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: store.unbind_session(c, pp, binding_id=body.binding_id))
+
+
+# ── R1.1: gateway tool-call audit export ───────────────────────────────────────────────────────────────────────────────
+class ToolEventIn(_M):
+    """The plugin's after_tool_call record (plugins/basht-hq/lib/audit-export.mjs) plus optional session_key / tenant_id.
+    Metadata only: there is no free-text field."""
+    tool: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9_.:-]{0,99}$")
+    risk: str = Field(pattern=r"^[a-z][a-z0-9_()-]{0,39}$")
+    params_digest: str = Field(pattern=HEX64)
+    outcome: Literal["ok", "error", "unknown"]
+    agent_id: str | None = Field(default=None, pattern=AGENT)
+    gateway: Literal["TD-A", "TD-B"] | None = None
+    run_id: str | None = Field(default=None, pattern=RUN_ID)
+    tool_call_id: str | None = Field(default=None, pattern=RUN_ID)
+    session_key: str | None = Field(default=None, pattern=HOST_SESSION_KEY)
+    session_key_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    tenant_id: str | None = Field(default=None, pattern=TENANT)
+    task_id: UUID | None = None
+    duration_ms: int | None = Field(default=None, ge=0, le=86_400_000)
+    at: datetime | None = None
+
+
+@router.post("/gateway/tool-events")
+def hq_gateway_tool_event(body: ToolEventIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: store.append_gateway_event(c, pp, event=body.model_dump()))
+
+
+@router.post("/audit/gateway-events")
+def hq_gateway_events_list(body: AuditListIn, p: Principal = Depends(_no_td_a)) -> dict:
+    return {"events": _run(p, lambda c, pp: store.list_gateway_events(c, pp, limit=body.limit))}

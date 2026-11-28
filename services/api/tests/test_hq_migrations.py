@@ -17,6 +17,7 @@ from app.hq.migrate import HQ_MIGRATIONS_DIR, applied_hq, migrate_hq, rollback_h
 from tests import pg_support
 from tests.hq_support import *  # noqa: F403
 
+HQ_VERSIONS = [m.version for m in discover(HQ_MIGRATIONS_DIR)]  # 0001, 0002, ... (its own contiguous sequence)
 B4_SQL = """-- simulated P2-B4 (B02 independent conversations): additive app-track migration
 CREATE TABLE app_threads (
   account_id uuid NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
@@ -51,7 +52,7 @@ def test_hq_files_never_enter_the_app_track():
     assert app_versions == [f"{i:04d}" for i in range(1, len(app_versions) + 1)]
     assert not any("hq" in m.filename for m in discover())
     assert HQ_MIGRATIONS_DIR != MIGRATIONS_DIR and HQ_MIGRATIONS_DIR.parent == MIGRATIONS_DIR.parent
-    assert [m.version for m in discover(HQ_MIGRATIONS_DIR)][0] == "0001"  # its own contiguous sequence
+    assert HQ_VERSIONS[:2] == ["0001", "0002"]  # its own contiguous sequence; R1.1 added 0002 without touching 0001
     for m in discover(HQ_MIGRATIONS_DIR):  # HQ never references a public object (no cross-track dependency in either direction)
         code_only = re.sub(r"--[^\n]*", "", m.sql)
         assert "public." not in code_only.lower()
@@ -61,16 +62,16 @@ def test_hq_files_never_enter_the_app_track():
 def test_b4_0007_before_hq_then_hq(fresh_db, app_dir_with_b4):
     with psycopg.connect(fresh_db, autocommit=True) as conn:
         assert migrate(conn, app_dir_with_b4)[-1] == "0007"
-        assert migrate_hq(conn) == ["0001"]
+        assert migrate_hq(conn) == HQ_VERSIONS
         assert migrate(conn, app_dir_with_b4) == [] and migrate_hq(conn) == []
         app = [r[0] for r in conn.execute("SELECT version FROM public.schema_migrations ORDER BY 1")]
-        assert app[-1] == "0007" and applied_hq(conn) == ["0001"]
+        assert app[-1] == "0007" and applied_hq(conn) == HQ_VERSIONS
 
 
 def test_hq_before_b4_then_b4_lands(fresh_db, app_dir_with_b4):
     with psycopg.connect(fresh_db, autocommit=True) as conn:
         migrate(conn)                           # today's app track (0001..0006)
-        assert migrate_hq(conn) == ["0001"]
+        assert migrate_hq(conn) == HQ_VERSIONS
         assert migrate(conn, app_dir_with_b4) == ["0007"]  # B4 ships later: no renumbering, no conflict
         assert migrate_hq(conn) == []
         assert conn.execute("SELECT to_regclass('public.app_threads') IS NOT NULL AND to_regclass('hq.tasks') IS NOT NULL").fetchone()[0]
@@ -93,7 +94,7 @@ def test_independent_rollback_drops_only_hq(fresh_db, app_dir_with_b4):
         assert conn.execute("SELECT to_regnamespace('hq')").fetchone()[0] is None
         assert conn.execute("SELECT count(*) FROM accounts").fetchone()[0] == 1
         assert migrate(conn, app_dir_with_b4) == []  # app track untouched and still up to date
-        assert migrate_hq(conn) == ["0001"]          # and HQ can be re-applied from scratch
+        assert migrate_hq(conn) == HQ_VERSIONS          # and HQ can be re-applied from scratch
 
 
 def test_hq_checksum_and_ahead_of_build_are_refused(fresh_db, tmp_path):

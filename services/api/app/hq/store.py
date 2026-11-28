@@ -742,7 +742,8 @@ def verify_chains(conn: psycopg.Connection, p: Principal) -> dict:
     require_oversight_reader(p)
     a = _one(conn, "SELECT * FROM hq.audit_verify()")
     o = _one(conn, "SELECT * FROM hq.alerts_verify()")
-    return {"audit_events": a, "oversight_alerts": o, "ok": bool(a["ok"] and o["ok"])}
+    g = _one(conn, "SELECT * FROM hq.gateway_events_verify()")
+    return {"audit_events": a, "oversight_alerts": o, "gateway_tool_events": g, "ok": bool(a["ok"] and o["ok"] and g["ok"])}
 
 
 def list_audit(conn: psycopg.Connection, p: Principal, *, limit: int) -> list[dict]:
@@ -792,3 +793,144 @@ def search_knowledge(conn: psycopg.Connection, p: Principal, *, query: str, tena
                       "   AND (%(d)s::text IS NULL OR k.domain = %(d)s)"
                       "   AND (k.title ILIKE %(q)s OR k.body ILIKE %(q)s)"
                       " ORDER BY k.scope_kind DESC, k.created_at DESC LIMIT 50", {"t": tenant, "d": domain, "q": like})
+
+
+# ── R1.1: task <-> session binding (lab finding E-16) ──────────────────────────────────────────────────────────────────
+BINDING_TTL_DEFAULT = 3600
+_SQLSTATE_MAP = {"HQ403": (403, "tenant_forbidden"), "HQ404": (404, "task_not_found"), "HQ409": (409, None),
+                 "HQ422": (422, None), "HQ429": (429, None)}
+
+
+def bind_session(conn: psycopg.Connection, p: Principal, *, agent_id: str, session_key: str, tenant: str, task_id: UUID,
+                 ttl_seconds: int | None, gateway: str | None = None) -> dict:
+    """Owner / control-plane only: written when the CP wakes `agent_id` for `task_id` through the gateway's /hooks with the
+    session key it chose (`hook:hq:<id>`). Idempotent for the same task; a live binding to another task is a 409."""
+    require_owner(p)
+    td = conn.execute("SELECT trust_domain FROM hq.agents WHERE agent_id = %s", (agent_id,)).fetchone()
+    if td is None or td[0] is None:
+        raise HQError(422, "agent_has_no_gateway", tenant=tenant)
+    if gateway is not None and gateway != td[0]:
+        raise HQError(422, "gateway_mismatch", tenant=tenant)
+    try:
+        with conn.transaction():
+            r = conn.execute("SELECT * FROM hq.bind_session(%s, %s, %s, %s, %s)",
+                             (agent_id, session_key, tenant, task_id, ttl_seconds or BINDING_TTL_DEFAULT)).fetchone()
+    except psycopg.Error as exc:
+        state = getattr(exc, "sqlstate", None)
+        if state in _SQLSTATE_MAP:
+            status, code = _SQLSTATE_MAP[state]
+            if state == "HQ409" and "not assigned" in str(exc):
+                code = "task_not_assigned_to_agent"
+            elif state == "HQ409":
+                code = "session_already_bound"
+            elif state == "HQ422" and "session key" in str(exc):
+                code = "session_key_not_hook_hq"
+            elif state == "HQ422" and "ttl" in str(exc):
+                code = "binding_ttl_out_of_range"
+            elif state == "HQ422":
+                code = "binding_invalid"
+            raise HQError(status, code, tenant=tenant, task=task_id) from None
+        raise
+    row = _one(conn, "SELECT binding_id, agent_id, gateway, session_key, tenant_id, task_id, bound_by, bound_at, expires_at"
+                     " FROM hq.session_bindings WHERE binding_id = %s", (r[0],))
+    if r[1]:
+        audit(conn, p, "session.bind", "bound", tenant=tenant, task=task_id,
+              detail={"binding": row["binding_id"], "agent": agent_id, "gateway": row["gateway"]})
+    return {"created": bool(r[1]), "binding": row}
+
+
+def unbind_session(conn: psycopg.Connection, p: Principal, *, binding_id: UUID) -> dict:
+    require_owner(p)
+    if not conn.execute("SELECT hq.unbind_session(%s)", (binding_id,)).fetchone()[0]:
+        raise HQError(404, "binding_not_live")
+    audit(conn, p, "session.unbind", "revoked", detail={"binding": str(binding_id)})
+    return {"binding_id": str(binding_id), "revoked": True}
+
+
+_LIVE_BINDING = ("SELECT b.binding_id, b.agent_id, b.gateway, b.session_key, b.tenant_id, b.task_id, b.bound_at, b.expires_at"
+                 " FROM hq.session_bindings b JOIN hq.tasks t ON t.tenant_id = b.tenant_id AND t.task_id = b.task_id"
+                 " WHERE b.agent_id = %(a)s AND b.superseded_at IS NULL AND b.revoked_at IS NULL AND b.expires_at > now()"
+                 "   AND t.state NOT IN ('done', 'failed', 'cancelled') AND t.assignee = b.agent_id"
+                 "   AND (hq.is_owner() OR (b.agent_id = hq.current_agent() AND b.gateway = hq.current_gateway()"
+                 "                          AND hq.agent_can_access(b.tenant_id, 'read')))")
+
+
+def get_session_binding(conn: psycopg.Connection, p: Principal, *, agent_id: str, session_key: str) -> dict:
+    """Gateway lookup by (agent, host session key). The reply echoes the session key exactly as asked (the plugin checks it).
+    Not bound / expired / task finished / tenant access gone / another gateway's binding -> 404 session_not_bound."""
+    if p.is_owner:
+        raise HQError(403, "gateway_principals_only")
+    if p.agent_id != agent_id:
+        raise HQError(403, "binding_of_another_agent")
+    row = _one(conn, _LIVE_BINDING + " AND b.session_key = hq.logical_hook_key(%(a)s, %(k)s)", {"a": agent_id, "k": session_key})
+    if row is None:
+        raise HQError(404, "session_not_bound")
+    return {"agent_id": agent_id, "session_key": session_key, "tenant_id": row["tenant_id"], "task_id": row["task_id"],
+            "bound_at": row["bound_at"], "expires_at": row["expires_at"], "binding_id": row["binding_id"], "gateway": row["gateway"]}
+
+
+# ── R1.1: gateway tool-call audit export ───────────────────────────────────────────────────────────────────────────────
+def _skd(session_key: str) -> str:
+    return hashlib.sha256(session_key.encode()).hexdigest()[:32]
+
+
+def append_gateway_event(conn: psycopg.Connection, p: Principal, *, event: dict) -> dict:
+    """after_tool_call metadata from a gateway (plugin exporter). Agent and gateway come from the signature; a reported
+    agent_id / gateway must match it. Tenant/task come from the agent's live session binding when the event's session key
+    (raw or digest) resolves to one; otherwise a reported tenant_id is access-checked and FK-checked."""
+    if p.is_owner:
+        raise HQError(403, "gateway_principals_only")
+    if event.get("agent_id") not in (None, p.agent_id):
+        raise HQError(403, "event_of_another_agent")
+    if event.get("gateway") not in (None, p.gateway):
+        raise HQError(403, "event_of_another_gateway")
+    tool = event["tool"]
+    if p.agent_id == "main" and not tool.startswith(("hq__", "broker__")):
+        raise HQError(403, "main_exports_governed_tools_only")
+    skd = event.get("session_key_digest")
+    if event.get("session_key") is not None:
+        computed = _skd(event["session_key"])
+        if skd is not None and skd != computed:
+            raise HQError(422, "session_key_digest_mismatch")
+        skd = computed
+    binding = None
+    if skd is not None:
+        for b in _all(conn, _LIVE_BINDING, {"a": p.agent_id}):
+            if skd in (_skd(b["session_key"]), _skd(f"agent:{p.agent_id}:{b['session_key']}")):
+                binding = b
+                break
+    tenant, task = event.get("tenant_id"), (str(event["task_id"]).lower() if event.get("task_id") else None)
+    claimed = None
+    if binding is not None:
+        if tenant is not None and tenant != binding["tenant_id"]:
+            raise HQError(409, "tenant_not_bound", tenant=tenant)
+        if task is not None and task != binding["task_id"]:
+            claimed = task               # evidence of a call about another task: recorded, never attributed to it
+        tenant, task = binding["tenant_id"], binding["task_id"]
+    elif task is not None and tenant is None:
+        claimed, task = task, None       # cannot be verified without a tenant: kept as an unverified claim only
+    if tenant is not None and not _tenant_access(conn, tenant, "read"):
+        raise HQError(403, "tenant_forbidden", tenant=tenant)
+    if task is not None and _one(conn, "SELECT 1 AS x FROM hq.tasks WHERE tenant_id = %s AND task_id = %s", (tenant, task)) is None:
+        claimed, task = task, None
+    try:
+        with conn.transaction():
+            r = conn.execute("SELECT * FROM hq.gateway_event_append(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                             (tool, event["risk"], event["params_digest"], event["outcome"], event.get("run_id"),
+                              event.get("tool_call_id"), skd, binding["binding_id"] if binding else None, tenant, task, claimed,
+                              event.get("duration_ms"), event.get("at"))).fetchone()
+    except psycopg.Error as exc:
+        if getattr(exc, "sqlstate", None) == "HQ429":
+            raise HQError(429, "gateway_audit_rate_limited") from None
+        if isinstance(exc, psycopg.errors.InsufficientPrivilege):
+            raise HQError(403, "tenant_forbidden", tenant=tenant) from None
+        raise
+    return {"seq": r[0], "duplicate": bool(r[1]), "bound": binding is not None, "tenant_id": tenant, "task_id": task,
+            "claimed_task_id": claimed}
+
+
+def list_gateway_events(conn: psycopg.Connection, p: Principal, *, limit: int) -> list[dict]:
+    require_oversight_reader(p)
+    return _all(conn, "SELECT seq, at, client_at, gateway, agent_id, tool, risk, params_digest, outcome, run_id, tool_call_id,"
+                      " session_key_digest, binding_id, tenant_id, task_id, claimed_task_id, duration_ms, encode(hash, 'hex') AS hash"
+                      " FROM hq.gateway_tool_events WHERE (hq.is_owner() OR hq.is_overseer()) ORDER BY seq DESC LIMIT %s", (limit,))

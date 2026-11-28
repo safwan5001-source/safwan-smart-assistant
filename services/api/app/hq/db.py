@@ -28,12 +28,14 @@ def hq_transaction(conn: psycopg.Connection, principal: Principal, *, statement_
     with conn.transaction():
         if principal.is_owner:
             conn.execute("SELECT set_config('hq.principal', 'owner', true), set_config('hq.agent_id', '', true),"
-                         " set_config('hq.gateway', '', true)")
+                         " set_config('hq.gateway', '', true), set_config('hq.owner_ref', %s, true)",
+                         (str(principal.account_id) if principal.account_id else "",))
         else:
             if principal.gateway is None or principal.agent_id is None or not assertion_allowed(principal.gateway, principal.agent_id):
                 raise ScopeRefused("agent_not_in_gateway_domain")
             conn.execute("SELECT set_config('hq.principal', 'agent', true), set_config('hq.agent_id', %s, true),"
-                         " set_config('hq.gateway', %s, true)", (principal.agent_id, principal.gateway))
+                         " set_config('hq.gateway', %s, true), set_config('hq.owner_ref', '', true)",
+                         (principal.agent_id, principal.gateway))
             row = conn.execute("SELECT trust_domain FROM hq.agents WHERE agent_id = %s", (principal.agent_id,)).fetchone()
             if row is None or row[0] != principal.gateway:
                 raise ScopeRefused("agent_not_in_gateway_domain")
