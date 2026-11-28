@@ -25,6 +25,7 @@ from .basht_media import router as basht_media_router
 from .basht_control import router as basht_control_router
 from .basht_threads import router as basht_threads_router
 from .auth.owner import router as owner_auth_router
+from . import hq as _hq
 from .permissions import PermissionMode, Risk, policy_matrix
 from .security import require_auth
 from .status import health_payload, integration_summary
@@ -55,6 +56,12 @@ app.include_router(basht_media_router)
 app.include_router(basht_control_router)
 app.include_router(basht_threads_router)  # B4: 404 for every route unless BASHT_THREADS=on
 app.include_router(owner_auth_router)
+# BASHT HQ control plane (LOCAL PROTOTYPE, docs/hq/HQ-CONTROL-PLANE-COORDINATION.md): mounted only when HQ_CONTROL_PLANE_ENABLED is
+# set at startup; with the flag off (the default) the module is not even imported and the route table is exactly as before.
+if _hq.enabled():
+    from .hq.router import router as hq_router
+
+    app.include_router(hq_router)
 # Ceilings applied BEFORE any body is buffered (independent review IR-A1). The browser routes take a ~100-byte JSON; the signed
 # prefix matches service_auth.MAX_BODY_BYTES. This layer only rejects; each route keeps its own authentication.
 # Two signed routes take more, each matching its own service_auth variant: the voice-note route (raw audio,

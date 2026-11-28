@@ -1,0 +1,546 @@
+"""/internal/v1/hq/* - the HQ control plane API (LOCAL PROTOTYPE).
+
+Mounted ONLY when HQ_CONTROL_PLANE_ENABLED is truthy at import time (app/main.py); every route also re-checks the flag per request
+(app/hq/auth.py -> 404). Under /internal, like every private route of this API: no public domain, body ceilings from
+BodyLimitMiddleware, and a signature on every call (owner = existing BFF HMAC; gateways = their own HMAC keys).
+
+Parameterised reads are POST with a JSON body (the BFF never sends query strings). Every refusal (403/404/409/422/423/429) is
+written to the hash-chained audit trail in its own transaction, so a refused attempt leaves evidence even though its own
+transaction rolled back.
+"""
+from __future__ import annotations
+
+import logging
+import re
+import sys
+from datetime import datetime
+from decimal import Decimal
+from typing import Any, Callable, Literal
+from uuid import UUID
+
+import psycopg
+from fastapi import APIRouter, Depends, HTTPException
+from psycopg.types.json import Jsonb
+from pydantic import BaseModel, ConfigDict, Field
+
+from . import store
+from .auth import Principal, require_hq_principal
+from .db import ScopeRefused, hq_transaction
+from ..config import get_settings
+from ..db.connection import DatabaseUnavailable, connect_runtime
+
+log = logging.getLogger("safwan.hq")
+router = APIRouter(prefix="/internal/v1/hq", include_in_schema=False)
+
+TENANT = r"^[a-z][a-z0-9-]{1,47}$"
+AGENT = r"^[a-z][a-z0-9_-]{1,31}$"
+HEX64 = r"^[0-9a-f]{64}$"
+STEP = r"^[A-Za-z0-9_.:-]{1,80}$"
+ACTION = r"^[a-z][a-z0-9_.:-]{1,79}$"
+OPERATION = r"^[a-z][a-z0-9_.:-]{0,78}\*?$"
+REF = r"^[A-Za-z0-9_.:/#@+=-]{1,200}$"
+
+
+class _M(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+def _run(principal: Principal, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    op = sys._getframe(1).f_code.co_name.removeprefix("hq_")  # the endpoint's name, for the refusal audit  # noqa: SLF001
+    settings = get_settings()
+    try:
+        conn = connect_runtime(settings.database_url, production=settings.is_production, application_name="safwan-hq")
+    except DatabaseUnavailable:
+        raise HTTPException(status_code=503, detail={"code": "hq_db_unavailable"}) from None
+    try:
+        try:
+            with hq_transaction(conn, principal):
+                return fn(conn, principal, *args, **kwargs)
+        except store.HQError as e:
+            _audit_refusal(conn, principal, op, e.code, e.tenant, e.task)
+            raise HTTPException(status_code=e.status, detail={"code": e.code, **store._plain(e.extra)}) from None
+        except ScopeRefused as e:
+            _audit_refusal(conn, principal, op, e.code, None, None)
+            raise HTTPException(status_code=403, detail={"code": e.code}) from None
+        except psycopg.errors.InsufficientPrivilege:
+            _audit_refusal(conn, principal, op, "forbidden", None, None)
+            raise HTTPException(status_code=403, detail={"code": "forbidden"}) from None
+        except (psycopg.errors.CheckViolation, psycopg.errors.UniqueViolation, psycopg.errors.ForeignKeyViolation,
+                psycopg.errors.NotNullViolation):
+            _audit_refusal(conn, principal, op, "constraint_violation", None, None)
+            raise HTTPException(status_code=409, detail={"code": "constraint_violation"}) from None
+        except psycopg.Error as exc:
+            log.error("hq database error in %s: %s", op, type(exc).__name__)  # no SQL text, no parameters
+            raise HTTPException(status_code=503, detail={"code": "hq_db_error"}) from None
+    finally:
+        conn.close()
+
+
+def _audit_refusal(conn: psycopg.Connection, p: Principal, op: str, code: str, tenant: str | None, task: Any) -> None:
+    try:
+        with conn.transaction():
+            conn.execute("SELECT hq.audit_append(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                         (p.short_ref, p.gateway, p.agent_id, tenant, task, "refused." + (op if re.fullmatch(r"[a-z0-9_]{1,60}", op) else "call"), None, None,
+                          ("refused:" + code)[:60], None, Jsonb({})))
+    except psycopg.Error as exc:  # best effort: the refusal itself is already decided
+        log.error("hq refusal audit failed: %s", type(exc).__name__)
+
+
+def _no_td_a(principal: Principal = Depends(require_hq_principal)) -> Principal:
+    """Oversight endpoints: main (and every TD-A agent) can never call them, whatever the endpoint does next."""
+    if principal.gateway == "TD-A":
+        raise HTTPException(status_code=403, detail={"code": "oversight_endpoint_forbidden"})
+    return principal
+
+
+# ── registry & tenancy ─────────────────────────────────────────────────────────────────────────────────────────────────
+@router.get("/agents")
+def hq_agents(p: Principal = Depends(require_hq_principal)) -> dict:
+    return {"agents": _run(p, lambda c, _p: store.list_agents(c))}
+
+
+class ReadinessIn(_M):
+    agent_id: str = Field(pattern=AGENT)
+    readiness: Literal["target", "lab", "restricted", "active", "paused", "degraded"]
+
+
+@router.post("/agents/readiness")
+def hq_readiness(body: ReadinessIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, store.set_readiness, body.agent_id, body.readiness)
+
+
+@router.get("/tenants")
+def hq_tenants(p: Principal = Depends(require_hq_principal)) -> dict:
+    return {"tenants": _run(p, lambda c, _p: store.list_tenants(c))}
+
+
+class TenantIn(_M):
+    tenant_id: str = Field(pattern=TENANT)
+    display_name: str = Field(min_length=1, max_length=100)
+    sector: str | None = Field(default=None, max_length=60)
+
+
+@router.post("/tenants")
+def hq_tenant_create(body: TenantIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, store.create_tenant, body.tenant_id, body.display_name, body.sector)
+
+
+class AccessIn(_M):
+    agent_id: str = Field(pattern=AGENT)
+    tenant_id: str = Field(pattern=TENANT)
+    access: Literal["read", "draft", "write"] | None
+
+
+@router.post("/tenants/access")
+def hq_tenant_access(body: AccessIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, store.set_tenant_access, body.agent_id, body.tenant_id, body.access)
+
+
+# ── tasks ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+class TaskIn(_M):
+    tenant_id: str = Field(pattern=TENANT)
+    title: str = Field(min_length=1, max_length=300)
+    idempotency_key: str = Field(pattern=r"^[A-Za-z0-9_.:-]{8,128}$")
+    assignee: str | None = Field(default=None, pattern=AGENT)
+    parent_task_id: UUID | None = None
+    project_id: UUID | None = None
+    due_at: datetime | None = None
+
+
+@router.post("/tasks")
+def hq_task_create(body: TaskIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: store.create_task(c, pp, tenant=body.tenant_id, title=body.title,
+                                                    idempotency_key=body.idempotency_key, assignee=body.assignee,
+                                                    parent_task_id=body.parent_task_id, project_id=body.project_id,
+                                                    due_at=body.due_at))
+
+
+class TaskRef(_M):
+    tenant_id: str = Field(pattern=TENANT)
+    task_id: UUID
+
+
+@router.post("/tasks/get")
+def hq_task_get(body: TaskRef, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, store.get_task, body.tenant_id, body.task_id)
+
+
+class TaskListIn(_M):
+    tenant_id: str | None = Field(default=None, pattern=TENANT)
+    assignee: str | None = Field(default=None, pattern=AGENT)
+    state: str | None = Field(default=None, pattern=r"^[a-z_]{4,20}$")
+    title: str | None = Field(default=None, max_length=300)
+
+
+@router.post("/tasks/list")
+def hq_task_list(body: TaskListIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return {"tasks": _run(p, lambda c, pp: store.list_tasks(c, pp, tenant=body.tenant_id, assignee=body.assignee,
+                                                             state=body.state, title=body.title))}
+
+
+class TransitionIn(TaskRef):
+    to_state: Literal["proposed", "queued", "assigned", "in_progress", "awaiting_approval", "effect_pending", "effect_unknown",
+                      "review", "done", "failed", "blocked", "escalated", "cancelled"]
+    assignee: str | None = Field(default=None, pattern=AGENT)
+    note: str | None = Field(default=None, max_length=200)
+
+
+@router.post("/tasks/transition")
+def hq_task_transition(body: TransitionIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: store.transition_task(c, pp, tenant=body.tenant_id, task_id=body.task_id, to_state=body.to_state,
+                                                        assignee=body.assignee, note=body.note))
+
+
+# ── grants ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
+class GrantIn(_M):
+    tenant_id: str = Field(pattern=TENANT)
+    grantee: str = Field(pattern=AGENT)
+    operations: list[str] = Field(min_length=1, max_length=32)
+    task_ids: list[UUID] = Field(default_factory=list, max_length=50)
+    caps: dict[str, int | float] = Field(default_factory=dict, max_length=8)
+    ttl_seconds: int = Field(ge=60, le=30 * 24 * 3600)
+
+
+@router.post("/grants")
+def hq_grant_issue(body: GrantIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    if not all(re.fullmatch(OPERATION, o) for o in body.operations):
+        raise HTTPException(status_code=422, detail={"code": "bad_operation"})
+    return _run(p, lambda c, pp: store.issue_grant(c, pp, tenant=body.tenant_id, grantee=body.grantee, operations=body.operations,
+                                                    task_ids=body.task_ids, caps=body.caps, ttl_seconds=body.ttl_seconds))
+
+
+class GrantRevokeIn(_M):
+    tenant_id: str = Field(pattern=TENANT)
+    grant_id: UUID
+    reason: str = Field(min_length=1, max_length=300)
+
+
+@router.post("/grants/revoke")
+def hq_grant_revoke(body: GrantRevokeIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: store.revoke_grant(c, pp, tenant=body.tenant_id, grant_id=body.grant_id, reason=body.reason))
+
+
+class GrantCheckIn(_M):
+    agent_id: str = Field(pattern=AGENT)
+    tenant_id: str = Field(pattern=TENANT)
+    operation: str = Field(pattern=ACTION)
+    task_id: UUID | None = None
+
+
+@router.post("/grants/check")
+def hq_grant_check(body: GrantCheckIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: store.check_grant(c, pp, agent_id=body.agent_id, tenant=body.tenant_id,
+                                                    operation=body.operation, task_id=body.task_id))
+
+
+# ── approvals ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+class ApprovalRequestIn(TaskRef):
+    action: str = Field(pattern=ACTION)
+    payload_digest: str = Field(pattern=HEX64)
+    summary: dict[str, Any] = Field(max_length=40)
+    ttl_seconds: int = Field(default=store.APPROVAL_TTL_DEFAULT, ge=60, le=store.APPROVAL_TTL_MAX)
+
+
+@router.post("/approvals/request")
+def hq_approval_request(body: ApprovalRequestIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: store.request_approval(c, pp, tenant=body.tenant_id, task_id=body.task_id, action=body.action,
+                                                         payload_digest=body.payload_digest, summary=body.summary,
+                                                         ttl_seconds=body.ttl_seconds))
+
+
+class ApprovalDecideIn(_M):
+    tenant_id: str = Field(pattern=TENANT)
+    request_id: UUID
+    decision: Literal["approve", "deny"]
+
+
+@router.post("/approvals/decide")
+def hq_approval_decide(body: ApprovalDecideIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: store.decide_approval(c, pp, tenant=body.tenant_id, request_id=body.request_id,
+                                                        decision=body.decision))
+
+
+class ApprovalConsumeIn(TaskRef):
+    request_id: UUID
+    action: str = Field(pattern=ACTION)
+    payload_digest: str = Field(pattern=HEX64)
+
+
+@router.post("/approvals/consume")
+def hq_approval_consume(body: ApprovalConsumeIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: store.verify_and_consume(c, pp, tenant=body.tenant_id, request_id=body.request_id,
+                                                           task_id=body.task_id, action=body.action,
+                                                           payload_digest=body.payload_digest))
+
+
+# ── effects ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+class ReserveIn(TaskRef):
+    step: str = Field(pattern=STEP)
+    payload_digest: str = Field(pattern=HEX64)
+    approval_request_id: UUID | None = None
+    action: str | None = Field(default=None, pattern=ACTION)
+    lease_seconds: int = Field(default=600, ge=30, le=3600)
+
+
+@router.post("/effects/reserve")
+def hq_effect_reserve(body: ReserveIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: store.reserve_effect(c, pp, tenant=body.tenant_id, task_id=body.task_id, step=body.step,
+                                                       payload_digest=body.payload_digest,
+                                                       approval_request_id=body.approval_request_id, action=body.action,
+                                                       lease_seconds=body.lease_seconds))
+
+
+class EffectRef(_M):
+    tenant_id: str = Field(pattern=TENANT)
+    effect_id: UUID
+
+
+@router.post("/effects/get")
+def hq_effect_get(body: EffectRef, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: store.get_effect(c, pp, tenant=body.tenant_id, effect_id=body.effect_id))
+
+
+class ConfirmIn(EffectRef):
+    effect_ref: str = Field(pattern=REF)
+
+
+@router.post("/effects/confirm")
+def hq_effect_confirm(body: ConfirmIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: store.confirm_effect(c, pp, tenant=body.tenant_id, effect_id=body.effect_id,
+                                                       effect_ref=body.effect_ref))
+
+
+class ErrorIn(EffectRef):
+    error: str = Field(min_length=1, max_length=200)
+
+
+@router.post("/effects/unknown")
+def hq_effect_unknown(body: ErrorIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: store.mark_unknown(c, pp, tenant=body.tenant_id, effect_id=body.effect_id, error=body.error))
+
+
+@router.post("/effects/fail")
+def hq_effect_fail(body: ErrorIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: store.fail_effect(c, pp, tenant=body.tenant_id, effect_id=body.effect_id, error=body.error))
+
+
+class ReconcileIn(EffectRef):
+    result: Literal["found", "not_found"]
+    found_ref: str | None = Field(default=None, pattern=REF)
+
+
+@router.post("/effects/reconcile")
+def hq_effect_reconcile(body: ReconcileIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: store.reconcile_effect(c, pp, tenant=body.tenant_id, effect_id=body.effect_id,
+                                                         result=body.result, found_ref=body.found_ref))
+
+
+@router.post("/effects/retry")
+def hq_effect_retry(body: EffectRef, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: store.retry_effect(c, pp, tenant=body.tenant_id, effect_id=body.effect_id))
+
+
+@router.post("/effects/sweep")
+def hq_effect_sweep(p: Principal = Depends(require_hq_principal)) -> dict:
+    return {"marked_unknown": _run(p, store.sweep_effect_leases)}
+
+
+# ── budgets, kill switch, preflight ────────────────────────────────────────────────────────────────────────────────────
+class BudgetIn(_M):
+    scope_kind: Literal["global", "agent"]
+    agent_id: str | None = Field(default=None, pattern=AGENT)
+    period: Literal["day", "month"]
+    cap_usd: Decimal = Field(gt=0, lt=1_000_000, max_digits=12, decimal_places=4)
+
+
+@router.post("/budgets")
+def hq_budget_set(body: BudgetIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: store.set_budget(c, pp, scope_kind=body.scope_kind, agent_id=body.agent_id, period=body.period,
+                                                   cap_usd=body.cap_usd))
+
+
+class UsageIn(_M):
+    tenant_id: str = Field(pattern=TENANT)
+    agent_id: str = Field(pattern=AGENT)
+    task_id: UUID | None = None
+    cost_usd: Decimal = Field(ge=0, lt=10_000, max_digits=12, decimal_places=6)
+    tokens_in: int = Field(default=0, ge=0, lt=10**12)
+    tokens_out: int = Field(default=0, ge=0, lt=10**12)
+    tokens_cached: int = Field(default=0, ge=0, lt=10**12)
+    tokens_cache_write: int = Field(default=0, ge=0, lt=10**12)
+
+
+@router.post("/usage")
+def hq_usage(body: UsageIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: store.record_usage(c, pp, tenant=body.tenant_id, agent_id=body.agent_id, cost_usd=body.cost_usd,
+                                                     tokens_in=body.tokens_in, tokens_out=body.tokens_out,
+                                                     tokens_cached=body.tokens_cached, tokens_cache_write=body.tokens_cache_write,
+                                                     task_id=body.task_id))
+
+
+class AgentRef(_M):
+    agent_id: str = Field(pattern=AGENT)
+
+
+@router.post("/budget/check")
+def hq_budget_check(body: AgentRef, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, store.check_budget, body.agent_id)
+
+
+class KillIn(_M):
+    scope: str = Field(pattern=r"^(\*|(agent|tenant):[a-z][a-z0-9_-]{1,47})$")
+    active: bool
+    reason: str | None = Field(default=None, max_length=300)
+
+
+@router.post("/kill-switch")
+def hq_kill_switch(body: KillIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: store.set_kill_switch(c, pp, scope=body.scope, active=body.active, reason=body.reason))
+
+
+class PreflightIn(_M):
+    agent_id: str = Field(pattern=AGENT)
+    tenant_id: str | None = Field(default=None, pattern=TENANT)
+    task_id: UUID | None = None
+    operation: str | None = Field(default=None, pattern=ACTION)
+
+
+@router.post("/preflight")
+def hq_preflight(body: PreflightIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: store.preflight(c, pp, agent_id=body.agent_id, tenant=body.tenant_id, task_id=body.task_id,
+                                                  operation=body.operation))
+
+
+# ── oversight (TD-A, i.e. main and the core agents, is refused before anything else) ──────────────────────────────────────
+class HoldIn(_M):
+    scope_kind: Literal["task", "agent", "tenant"]
+    tenant_id: str | None = Field(default=None, pattern=TENANT)
+    task_id: UUID | None = None
+    agent_id: str | None = Field(default=None, pattern=AGENT)
+    reason: str = Field(min_length=1, max_length=2000)
+    evidence_refs: list[str] = Field(min_length=1, max_length=20)
+    ttl_seconds: int | None = None  # default 4 h; the range (60 s .. 24 h) is enforced by the store and the database
+
+
+@router.post("/oversight/holds")
+def hq_hold_place(body: HoldIn, p: Principal = Depends(_no_td_a)) -> dict:
+    if any(len(e) > 300 for e in body.evidence_refs):
+        raise HTTPException(status_code=422, detail={"code": "evidence_ref_too_long"})
+    return _run(p, lambda c, pp: store.place_hold(c, pp, scope_kind=body.scope_kind, tenant=body.tenant_id, task_id=body.task_id,
+                                                   agent_id=body.agent_id, reason=body.reason, evidence_refs=body.evidence_refs,
+                                                   ttl_seconds=body.ttl_seconds))
+
+
+class ListIn(_M):
+    active_only: bool = True
+
+
+@router.post("/oversight/holds/list")
+def hq_hold_list(body: ListIn, p: Principal = Depends(_no_td_a)) -> dict:
+    return {"holds": _run(p, lambda c, pp: store.list_holds(c, pp, active_only=body.active_only))}
+
+
+class LiftIn(_M):
+    hold_id: UUID
+    reason: str | None = Field(default=None, max_length=500)
+
+
+@router.post("/oversight/holds/lift")
+def hq_hold_lift(body: LiftIn, p: Principal = Depends(_no_td_a)) -> dict:
+    return _run(p, lambda c, pp: store.lift_hold(c, pp, hold_id=body.hold_id, reason=body.reason))
+
+
+@router.post("/oversight/holds/sweep")
+def hq_hold_sweep(p: Principal = Depends(_no_td_a)) -> dict:
+    return {"expired_alerted": _run(p, store.sweep_holds)}
+
+
+class FindingIn(_M):
+    severity: Literal["info", "low", "medium", "high", "critical"]
+    finding: str = Field(min_length=1, max_length=4000)
+    evidence_refs: list[str] = Field(default_factory=list, max_length=20)
+    tenant_id: str | None = Field(default=None, pattern=TENANT)
+
+
+@router.post("/oversight/alerts")
+def hq_alert_raise(body: FindingIn, p: Principal = Depends(_no_td_a)) -> dict:
+    return _run(p, lambda c, pp: store.raise_finding(c, pp, severity=body.severity, finding=body.finding,
+                                                      evidence_refs=body.evidence_refs, tenant=body.tenant_id))
+
+
+class AlertListIn(_M):
+    unacked_only: bool = False
+
+
+@router.post("/oversight/alerts/list")
+def hq_alert_list(body: AlertListIn, p: Principal = Depends(_no_td_a)) -> dict:
+    return {"alerts": _run(p, lambda c, pp: store.list_alerts(c, pp, unacked_only=body.unacked_only))}
+
+
+class AckIn(_M):
+    alert_id: UUID
+
+
+@router.post("/oversight/alerts/ack")
+def hq_alert_ack(body: AckIn, p: Principal = Depends(_no_td_a)) -> dict:
+    return _run(p, lambda c, pp: store.ack_alert(c, pp, alert_id=body.alert_id))
+
+
+@router.get("/oversight/verify")
+def hq_oversight_verify(p: Principal = Depends(_no_td_a)) -> dict:
+    return _run(p, store.verify_chains)
+
+
+class AuditListIn(_M):
+    limit: int = Field(default=50, ge=1, le=500)
+
+
+@router.post("/audit/list")
+def hq_audit_list(body: AuditListIn, p: Principal = Depends(_no_td_a)) -> dict:
+    return {"events": _run(p, lambda c, pp: store.list_audit(c, pp, limit=body.limit))}
+
+
+@router.get("/audit/verify")
+def hq_audit_verify(p: Principal = Depends(_no_td_a)) -> dict:
+    return _run(p, store.verify_chains)
+
+
+# ── knowledge ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+class KnowledgeIn(_M):
+    scope_kind: Literal["global", "tenant"]
+    tenant_id: str | None = Field(default=None, pattern=TENANT)
+    domain: str = Field(pattern=r"^[a-z][a-z0-9_.-]{1,40}$")
+    title: str = Field(min_length=1, max_length=300)
+    body: str = Field(min_length=1, max_length=20000)
+    source: str = Field(min_length=1, max_length=300)
+    confidence: Literal["low", "medium", "high"]
+    sensitivity: Literal["public", "internal", "confidential", "restricted"]
+
+
+@router.post("/knowledge/propose")
+def hq_knowledge_propose(body: KnowledgeIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: store.propose_knowledge(c, pp, scope_kind=body.scope_kind, tenant=body.tenant_id,
+                                                          domain=body.domain, title=body.title, body=body.body,
+                                                          source=body.source, confidence=body.confidence,
+                                                          sensitivity=body.sensitivity))
+
+
+class KnowledgeApproveIn(_M):
+    pk: int = Field(ge=1)
+
+
+@router.post("/knowledge/approve")
+def hq_knowledge_approve(body: KnowledgeApproveIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: store.approve_knowledge(c, pp, pk=body.pk))
+
+
+class KnowledgeSearchIn(_M):
+    query: str = Field(min_length=1, max_length=200)
+    tenant_id: str | None = Field(default=None, pattern=TENANT)
+    domain: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_.-]{1,40}$")
+
+
+@router.post("/knowledge/search")
+def hq_knowledge_search(body: KnowledgeSearchIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return {"records": _run(p, lambda c, pp: store.search_knowledge(c, pp, query=body.query, tenant=body.tenant_id,
+                                                                     domain=body.domain))}
