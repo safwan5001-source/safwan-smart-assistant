@@ -940,9 +940,13 @@ def resend(body: SendBody, settings: Settings = Depends(get_settings), call: Ser
                 raise not_allowed("refusal_final")
             if datetime.now(timezone.utc) - s.created_at > RESEND_WINDOW:
                 raise not_allowed("window")
+            if t.archived_at is not None:  # Codex P2 (80bc2ae): an owner-archived conversation refuses a resend as it refuses a send
+                raise _no(409, "thread_archived")
             bt = _in_flight(conn, k)
             if bt is not None:
                 raise _no(409, "busy", busy_thread=bt)
+            if not bc._allow_send(time.monotonic()):  # noqa: SLF001 - Codex P2 (80bc2ae): a resend spends the same shared 20/min
+                raise _no(429, "rate_limited")
             prev_state, prev_refusal = s.state, s.refusal
             conn.execute("UPDATE basht_sends SET state = 'reserved', refusal = NULL, updated_at = now() WHERE client_msg_id = %s", (k,))
         _hook("after_reserve")

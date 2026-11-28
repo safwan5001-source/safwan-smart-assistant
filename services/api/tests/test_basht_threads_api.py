@@ -560,3 +560,39 @@ def test_archive_and_hide_in_one_patch(client, engine):
     assert r.status_code == 200, r.text
     v = r.json()["thread"]
     assert (v["archived"], v["hidden"], v["pinned"], v["title"]) == (True, True, False, "اسم")
+
+
+def test_resend_to_an_owner_archived_conversation_is_refused(client, engine, pg_owner):
+    """Codex P2 (WIP 80bc2ae): /sends/resend ignored the owner's archive (kept only in Postgres): refuse it like /send does."""
+    t = new_thread(client)
+    engine.on("POST", SEND_RE, lambda c: (409, {"ok": False, "error": "busy"}))
+    send(client, t["tid"], K(1))
+    engine.on("POST", SEND_RE, no_answer)
+    send(client, t["tid"], K(2))
+    v = call(client, "/get", {"tid": t["tid"]}).json()["thread"]["version"]
+    call(client, "/patch", {"tid": t["tid"], "archived": True, "version": v})
+    before = (row(pg_owner, K(1)), row(pg_owner, K(2)))
+    for k in (K(1), K(2)):
+        r = resend(client, t["tid"], k)
+        assert r.status_code == 409 and r.json()["detail"] == {"code": "thread_archived"}
+    assert (row(pg_owner, K(1)), row(pg_owner, K(2))) == before
+    assert engine.count("POST", r"/threads/[^/]+/sends/[^/]+/resend") == 0
+
+
+def test_resend_spends_the_shared_send_budget(client, engine, pg_owner):
+    """Codex P2 (WIP 80bc2ae): a resend must consume the same 20/min as /send, and be refused the same way when it is spent."""
+    from app import basht_chat as bc
+    t = new_thread(client)
+    engine.on("POST", SEND_RE, no_answer)
+    send(client, t["tid"], K(1))
+    before = row(pg_owner, K(1))
+    while bc._allow_send(__import__("time").monotonic()):
+        pass
+    r = resend(client, t["tid"], K(1))
+    blocked = send(client, t["tid"], K(2))
+    assert r.status_code == blocked.status_code == 429 and r.json()["detail"] == blocked.json()["detail"] == {"code": "rate_limited"}
+    assert row(pg_owner, K(1)) == before and engine.count("POST", r"/threads/[^/]+/sends/[^/]+/resend") == 0
+    bc.reset_limits()
+    n = len(bc._sends)
+    assert resend(client, t["tid"], K(1)).json()["send"]["state"] == "accepted"
+    assert len(bc._sends) == n + 1  # the resend took one slot
