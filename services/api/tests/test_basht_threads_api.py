@@ -596,3 +596,106 @@ def test_resend_spends_the_shared_send_budget(client, engine, pg_owner):
     n = len(bc._sends)
     assert resend(client, t["tid"], K(1)).json()["send"]["state"] == "accepted"
     assert len(bc._sends) == n + 1  # the resend took one slot
+
+
+# ── Codex P2 (c404dcb) ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+def _fill_visible(pg_owner, n: int) -> None:
+    pg_owner.execute("INSERT INTO basht_threads (account_id, id, title, created_at) SELECT %s, gen_random_uuid(), 't', now() - interval '2 hours' "
+                     "FROM generate_series(1, %s)", (OWNER, n))
+
+
+def test_unhide_respects_the_visible_limit(client, engine, pg_owner):
+    """Unhiding makes a conversation visible again: at the limit it is refused like /create (409 thread_limit), the row unchanged."""
+    h = new_thread(client)
+    v = call(client, "/patch", {"tid": h["tid"], "hidden": True, "version": h["version"]}).json()["thread"]
+    _fill_visible(pg_owner, 500)
+    before = pg_owner.execute("SELECT hidden_at, version FROM basht_threads WHERE id = %s", (UUID(hex=h["tid"]),)).fetchone()
+    r = call(client, "/patch", {"tid": h["tid"], "hidden": False, "version": v["version"]})
+    assert r.status_code == 409 and r.json()["detail"] == {"code": "thread_limit"}
+    assert pg_owner.execute("SELECT hidden_at, version FROM basht_threads WHERE id = %s", (UUID(hex=h["tid"]),)).fetchone() == before
+    assert call(client, "/create", {}).json()["detail"] == {"code": "thread_limit"}  # the same answer as /create
+    pg_owner.execute("UPDATE basht_threads SET hidden_at = now() WHERE id = (SELECT id FROM basht_threads WHERE account_id = %s AND hidden_at IS NULL "
+                     "AND NOT legacy LIMIT 1)", (OWNER,))
+    r = call(client, "/patch", {"tid": h["tid"], "hidden": False, "version": v["version"]})
+    assert r.status_code == 200 and r.json()["thread"]["hidden"] is False
+
+
+def test_concurrent_create_and_unhide_at_the_last_slot(client, engine, pg_owner):
+    import threading
+    h = new_thread(client)
+    v = call(client, "/patch", {"tid": h["tid"], "hidden": True, "version": h["version"]}).json()["thread"]
+    _fill_visible(pg_owner, 499)
+    start, out = threading.Barrier(2), {}
+
+    def go(name, path, body):
+        c = TestClient(app)
+        start.wait(10)
+        out[name] = call(c, path, body)
+    ts = [threading.Thread(target=go, args=("create", "/create", {})),
+          threading.Thread(target=go, args=("unhide", "/patch", {"tid": h["tid"], "hidden": False, "version": v["version"]}))]
+    [t.start() for t in ts]
+    [t.join(30) for t in ts]
+    assert sorted(r.status_code for r in out.values()) == [200, 409], {k: r.text for k, r in out.items()}
+    assert all(r.json()["detail"] == {"code": "thread_limit"} for r in out.values() if r.status_code == 409)
+    assert pg_owner.execute("SELECT count(*) FROM basht_threads WHERE account_id = %s AND NOT legacy AND hidden_at IS NULL", (OWNER,)).fetchone()[0] == 500
+
+
+def test_a_legacy_send_during_a_legacy_reset_is_busy_and_reserves_nothing(client, engine, pg_owner, monkeypatch):
+    """Codex P2 (c404dcb): the reset's check and its engine call are one critical section against legacy reservations (other
+    workers included): a send arriving while the engine resets is 409 busy (legacy), at once, with no row; after it, it works."""
+    import threading
+    call(client, "/list", {})
+    seen = {}
+
+    def engine_reset(c):
+        def other_worker():
+            seen["send"] = send(TestClient(app), "legacy", K(1))
+            seen["row"] = row(pg_owner, K(1))
+        t = threading.Thread(target=other_worker)
+        t.start()
+        t.join(20)
+        return 200, {"ok": True, "at": 5, "earlier": False}
+    engine.on("POST", r"/threads/legacy/reset", engine_reset)
+    started = __import__("time").monotonic()
+    assert call(client, "/legacy/reset", {}).json() == {"at": 5, "earlier": False}
+    assert __import__("time").monotonic() - started < 10  # the blocked send did not wait for a lock
+    assert seen["send"].status_code == 409 and seen["send"].json()["detail"] == {"code": "busy", "busy_thread": "legacy"}
+    assert seen["row"] is None and engine.count("POST", SEND_RE) == 0
+    assert send(client, "legacy", K(1)).json()["send"]["state"] == "accepted"  # the reset is over: the same id goes through
+
+
+def test_a_committed_legacy_reservation_refuses_the_reset(client, engine, pg_owner):
+    call(client, "/list", {})
+    pg_owner.execute("INSERT INTO basht_sends (account_id, client_msg_id, thread_id, body_sha256) VALUES (%s, %s, %s, %s)",
+                     (OWNER, UUID(K(9)), LEGACY_ID, b"\x01" * 32))  # another worker's reservation, its engine call in flight
+    engine.on("POST", r"/threads/legacy/reset", lambda c: (200, {"ok": True, "at": 5, "earlier": False}))
+    assert call(client, "/legacy/reset", {}).json()["detail"] == {"code": "unresolved_sends"}
+    assert engine.count("POST", r"/threads/legacy/reset") == 0
+
+
+def test_a_reset_waits_for_a_reservation_in_progress_and_then_sees_it(client, engine, pg_owner, monkeypatch):
+    """The reverse interleaving: a legacy send is inside its reservation transaction when the reset starts. The reset waits for its
+    commit (bounded) and then refuses with unresolved_sends; the engine is never asked to reset."""
+    import threading
+    call(client, "/list", {})
+    inside, release = threading.Event(), threading.Event()
+
+    def hold():
+        inside.set()
+        release.wait(10)
+    monkeypatch.setitem(bt._hooks, "before_reserve", hold)
+    engine.on("POST", SEND_RE, no_answer)
+    t = threading.Thread(target=lambda: send(TestClient(app), "legacy", K(3)))
+    t.start()
+    assert inside.wait(10)
+    monkeypatch.delitem(bt._hooks, "before_reserve")
+    engine.on("POST", r"/threads/legacy/reset", lambda c: (200, {"ok": True, "at": 5, "earlier": False}))
+    out = {}
+    r = threading.Thread(target=lambda: out.setdefault("r", call(TestClient(app), "/legacy/reset", {})))
+    r.start()
+    __import__("time").sleep(0.5)
+    release.set()
+    t.join(20)
+    r.join(20)
+    assert out["r"].json()["detail"] == {"code": "unresolved_sends"}
+    assert engine.count("POST", r"/threads/legacy/reset") == 0

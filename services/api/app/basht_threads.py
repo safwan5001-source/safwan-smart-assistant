@@ -110,7 +110,11 @@ AUTO_TITLES_VAR = "BASHT_THREAD_AUTO_TITLES"  # D-B4-8: excerpt titles only when
 _MONTHS = ("يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر")
 _RIYADH = timezone(timedelta(hours=3))  # the owner's clock (no DST)
 # advisory-lock namespaces (pg_advisory_xact_lock(ns, hashtext(account))); 7710071 is the pin trigger's (0007)
-LOCK_SEND, LOCK_CREATE = 7710072, 7710073
+LOCK_SEND, LOCK_CREATE = 7710072, 7710073  # 7710073 is also taken by the visible-limit trigger (0007)
+# the legacy reset holds this one EXCLUSIVELY (session-level, across its engine call); a legacy send or resend takes it SHARED in
+# its reservation transaction, without waiting: a reset in progress = 409 busy (legacy); a committed reservation = no reset
+LOCK_LEGACY_RESET = 7710074
+RESET_LOCK_WAIT = "5s"     # how long a reset waits for reservation transactions in progress (they last milliseconds)
 
 router = APIRouter(prefix="/internal/v1/basht/threads", include_in_schema=False)
 
@@ -539,6 +543,13 @@ def _in_flight(conn: psycopg.Connection, k: UUID) -> str | None:
     return LEGACY_TID if r[0] else ("other" if r[2] else r[1].hex)
 
 
+def _no_reset_running(conn: psycopg.Connection, account: UUID, t: Thread) -> None:
+    """Inside a reservation transaction of the LEGACY conversation: a legacy reset in progress (it holds LOCK_LEGACY_RESET) makes
+    this send busy at once, never a wait; holding the lock SHARED until commit makes the reset wait for (and then see) this row."""
+    if t.legacy and conn.execute("SELECT pg_try_advisory_xact_lock_shared(%s, hashtext(%s))", (LOCK_LEGACY_RESET, str(account))).fetchone()[0] is not True:
+        raise _no(409, "busy", busy_thread=LEGACY_TID)
+
+
 def _record(conn: psycopg.Connection, account: UUID, k: UUID, o: Outcome, *, from_states: tuple[str, ...]) -> None:
     """The outcome of ONE engine call, in its own transaction. Conditional on the state the call started from."""
     with _scoped(conn, account):
@@ -722,8 +733,14 @@ def create_thread(body: CreateBody, settings: Settings = Depends(get_settings), 
             raise _no(409, "thread_limit")
         if n_hour >= CREATES_PER_HOUR:
             raise _no(429, "rate_limited")
-        r = conn.execute(f"INSERT INTO basht_threads (account_id, id, title, title_source) VALUES (%s, %s, %s, %s) "
-                         f"ON CONFLICT DO NOTHING RETURNING {_COLS}", (account, tid, title, source)).fetchone()
+        try:
+            with conn.transaction():
+                r = conn.execute(f"INSERT INTO basht_threads (account_id, id, title, title_source) VALUES (%s, %s, %s, %s) "
+                                 f"ON CONFLICT DO NOTHING RETURNING {_COLS}", (account, tid, title, source)).fetchone()
+        except psycopg.errors.CheckViolation as e:
+            if e.diag.constraint_name == "basht_threads_visible_limit":
+                raise _no(409, "thread_limit") from None
+            raise
         if r is None:  # the id exists: this account's (a retried create) or another's (never shown)
             t = find_thread(conn, account, tid.hex, settings, include_hidden=True)
             if t is None:
@@ -774,6 +791,12 @@ def patch_thread(body: PatchBody, settings: Settings = Depends(get_settings), ca
             raise _not_found()
         if body.hidden is True and t.legacy:
             raise _no(409, "legacy_not_hideable")
+        if body.hidden is False and t.hidden_at is not None and not t.legacy:
+            # Codex P2 (c404dcb): unhiding makes a conversation visible again: the same limit and lock as /create (and the trigger)
+            _lock(conn, LOCK_CREATE, account)
+            n_visible = conn.execute("SELECT count(*) FROM basht_threads WHERE NOT legacy AND hidden_at IS NULL").fetchone()[0]
+            if n_visible >= MAX_THREADS:
+                raise _no(409, "thread_limit")
         if body.pinned is True and body.archived is not True and body.hidden is not True:
             archived = t.archived_at is not None if body.archived is None else False
             hidden = t.hidden_at is not None if body.hidden is None else False
@@ -795,6 +818,8 @@ def patch_thread(body: PatchBody, settings: Settings = Depends(get_settings), ca
             except psycopg.errors.CheckViolation as e:
                 if e.diag.constraint_name == "basht_threads_pin_limit":
                     raise _no(409, "pin_limit", message=PIN_LIMIT_TEXT) from None
+                if e.diag.constraint_name == "basht_threads_visible_limit":
+                    raise _no(409, "thread_limit") from None
                 if e.diag.constraint_name == "basht_threads_legacy_not_hidden":
                     raise _no(409, "legacy_not_hideable") from None
                 raise
@@ -843,6 +868,7 @@ def send(body: SendBody, settings: Settings = Depends(get_settings), call: Servi
                 return _existing_answer(s, tid, digest, t.id)
             if t.archived_at is not None:
                 raise _no(409, "thread_archived")
+            _no_reset_running(conn, account, t)
             bt = _in_flight(conn, k)
             if bt is not None:
                 _audit("send", t.kind, status="busy")
@@ -940,6 +966,7 @@ def resend(body: SendBody, settings: Settings = Depends(get_settings), call: Ser
                 raise not_allowed("refusal_final")
             if datetime.now(timezone.utc) - s.created_at > RESEND_WINDOW:
                 raise not_allowed("window")
+            _no_reset_running(conn, account, t)
             if t.archived_at is not None:  # Codex P2 (80bc2ae): an owner-archived conversation refuses a resend as it refuses a send
                 raise _no(409, "thread_archived")
             bt = _in_flight(conn, k)
@@ -1279,12 +1306,26 @@ def legacy_reset(settings: Settings = Depends(get_settings), call: ServiceCall =
     """The explicit reset of the legacy conversation (replaces legacy /new while threads are on). Refused while a legacy send is
     unresolved (reserved, unknown or interrupted): a reset would make its reconciliation impossible (plan §4.3 rule 4)."""
     account, _tid, t = _owned_read(settings, call, LEGACY_TID)
-    with _db(settings) as conn, _scoped(conn, account):
-        n = conn.execute("SELECT count(*) FROM basht_sends WHERE thread_id = %s AND state IN ('reserved', 'unknown', 'interrupted')",
-                         (t.id,)).fetchone()[0]
-    if n:
-        raise _no(409, "unresolved_sends")
-    a = engine_json("POST", "/threads/legacy/reset", {}, timeout=RESET_TIMEOUT)
+    # Codex P2 (c404dcb): the check and the engine reset are ONE critical section against legacy reservations, across workers.
+    # A session-level advisory lock (not a transaction: no transaction stays open across the engine call) held from before the
+    # check until the engine answered (RESET_TIMEOUT at most); its wait is bounded by lock_timeout. Released in `finally`, and by
+    # PostgreSQL if this connection dies.
+    with _db(settings) as conn:
+        conn.execute("SELECT set_config('lock_timeout', %s, false)", (RESET_LOCK_WAIT,))
+        try:
+            conn.execute("SELECT pg_advisory_lock(%s, hashtext(%s))", (LOCK_LEGACY_RESET, str(account)))
+        except psycopg.errors.LockNotAvailable:
+            raise _no(409, "busy", busy_thread=LEGACY_TID) from None
+        try:
+            with _scoped(conn, account):
+                n = conn.execute("SELECT count(*) FROM basht_sends WHERE thread_id = %s AND state IN ('reserved', 'unknown', 'interrupted')",
+                                 (t.id,)).fetchone()[0]
+            if n:
+                raise _no(409, "unresolved_sends")
+            _hook("reset_locked")
+            a = engine_json("POST", "/threads/legacy/reset", {}, timeout=RESET_TIMEOUT)
+        finally:
+            conn.execute("SELECT pg_advisory_unlock(%s, hashtext(%s))", (LOCK_LEGACY_RESET, str(account)))
     if a.status != 200 or not isinstance(a.body, dict):
         e = _engine_fail(a, ("rejected",))
         _audit("legacy_reset", "legacy", status=e.detail["code"])

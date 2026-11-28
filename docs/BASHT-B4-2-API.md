@@ -130,6 +130,7 @@ column, policy, grant or function changes; no backfill (the legacy row is claime
 | Globally unique thread id | `UNIQUE (id)` (the engine key carries no account) |
 | One send per (account, client_msg_id), and across accounts | `PRIMARY KEY (account_id, client_msg_id)` + `UNIQUE (client_msg_id)` (the engine runId is K, global to the engine) |
 | A single legacy row, the approved owner's only | fixed id `6c656761-6379-4000-8000-000000000000` with `CHECK (legacy = (id = …))`, global `UNIQUE INDEX … ((true)) WHERE legacy`, and a RESTRICTIVE INSERT policy `NOT legacy OR (account_id = app_account_id() AND basht_is_owner(account_id))`. `basht_is_owner()` is the same rule as `auth_ensure_owner()` (0005): the oldest non-disabled account (every owner login yields it). The API additionally requires owner login to be configured (`OWNER_ACCESS_CODE`). No owner ⇒ nobody (fail closed). |
+| At most 500 visible conversations (create AND unhide) | the API under `pg_advisory_xact_lock(7710073, …)` and trigger `basht_threads_visible_limit` under the same lock |
 | Pins: at most 5, legacy counts | trigger `basht_threads_pin_limit` under `pg_advisory_xact_lock(7710071, hashtext(account))`; `CHECK` pinned ⇒ not archived, not hidden |
 | Hide with restore, no hard delete | `hidden_at`; no `DELETE` grant on either table; the legacy row `CHECK (NOT legacy OR hidden_at IS NULL)` |
 | Column-level updates | `UPDATE (title, title_source, pinned_at, archived_at, hidden_at, last_activity_at, last_read_at, version)` on threads; `UPDATE (state, run_id, engine_boot, refusal, engine_session_sha256, updated_at)` on sends; `smoke.EXPECTED_UPDATABLE_COLUMNS` |
@@ -197,6 +198,13 @@ quieter moment.
 8. **An owner-archived thread refuses sends** (409 `thread_archived`) until unarchived; engine archive is `restore`.
 9. **Two Codex P2 findings on WIP 2b012ed fixed**: abandoning an `interrupted` send failed the run CHECK (now allowed, keeping its
    run); archive + hide in one patch assigned `pinned_at` twice (assignments are now unique per column). Each has a regression test.
+11. **Two Codex P2 findings on c404dcb fixed**: (a) unhiding a conversation now takes the create lock and enforces the 500-visible
+   limit (409 `thread_limit`), and the database enforces it too for INSERT and unhide (trigger `basht_threads_visible_limit`, under
+   the same per-account lock 7710073, like the pin limit); (b) the legacy reset's check and its engine call are one critical
+   section: it holds a session-level advisory lock (7710074, wait bounded by `lock_timeout` 5 s, held at most `RESET_TIMEOUT`,
+   no transaction open across the engine call) while a legacy send/resend takes it SHARED with a non-blocking try inside its
+   reservation transaction: a send during a reset is 409 `busy` (legacy) at once with no row; a committed reservation makes the
+   reset refuse `unresolved_sends`; a reservation in progress makes the reset wait (milliseconds) and then refuse.
 10. **Two Codex P2 findings on WIP 80bc2ae fixed**: a resend now refuses an owner-archived conversation (409 `thread_archived`,
    before reserving) and spends the shared 20/min send budget (429 `rate_limited`, before the reservation commits).
 

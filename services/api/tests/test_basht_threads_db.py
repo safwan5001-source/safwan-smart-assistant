@@ -459,3 +459,50 @@ def test_a_table_with_an_extra_column_is_refused_by_the_shape_check():
             assert c.execute("SELECT max(version) FROM schema_migrations").fetchone()[0] == "0006"
     finally:
         next(gen, None)
+
+
+def test_the_visible_limit_is_enforced_by_the_database_for_create_and_unhide(pg_app, accounts):
+    """Codex P2 (c404dcb): 500 visible conversations per account (the legacy one not counted), for an INSERT and for an unhide."""
+    hidden = thread(pg_app, OWNER, hidden_at="2026-01-01T00:00:00Z")
+    accounts.execute("INSERT INTO basht_threads (account_id, id, title) SELECT %s, gen_random_uuid(), 't' FROM generate_series(1, 500)", (OWNER,))
+    claim(pg_app, OWNER)  # the legacy row is not counted
+    for sql, args in (("INSERT INTO basht_threads (account_id, id, title) VALUES (%s, gen_random_uuid(), 'x')", (OWNER,)),
+                      ("UPDATE basht_threads SET hidden_at = NULL WHERE id = %s", (hidden,))):
+        with pytest.raises(psycopg.errors.CheckViolation) as e, owner_transaction(pg_app, OWNER):
+            pg_app.execute(sql, args)
+        assert e.value.diag.constraint_name == "basht_threads_visible_limit"
+    thread(pg_app, OTHER)  # per account
+    with owner_transaction(pg_app, OWNER):  # hiding one frees a slot; a hidden insert is always allowed
+        pg_app.execute("UPDATE basht_threads SET hidden_at = now() WHERE id = (SELECT id FROM basht_threads WHERE NOT legacy AND hidden_at IS NULL LIMIT 1)")
+        pg_app.execute("UPDATE basht_threads SET hidden_at = NULL WHERE id = %s", (hidden,))
+        pg_app.execute("INSERT INTO basht_threads (account_id, id, title, hidden_at) VALUES (%s, gen_random_uuid(), 'h', now())", (OWNER,))
+
+
+def test_concurrent_unhide_and_insert_at_the_last_slot_never_exceed_the_limit(pg_dsn, accounts, pg_app):
+    """The trigger's own lock (no API involved): an uncommitted insert into the last slot makes a concurrent unhide wait and fail."""
+    hidden = thread(pg_app, OWNER, hidden_at="2026-01-01T00:00:00Z")
+    accounts.execute("INSERT INTO basht_threads (account_id, id, title) SELECT %s, gen_random_uuid(), 't' FROM generate_series(1, 499)", (OWNER,))
+    c1, c2 = pg_support.runtime_connection(pg_dsn), pg_support.runtime_connection(pg_dsn)
+    out = {}
+    try:
+        c1.execute("BEGIN")
+        c1.execute("SELECT set_config('app.account_id', %s, true)", (str(OWNER),))
+        c1.execute("INSERT INTO basht_threads (account_id, id, title) VALUES (%s, gen_random_uuid(), 'last')", (OWNER,))  # uncommitted 500th
+
+        def second():
+            try:
+                with owner_transaction(c2, OWNER):
+                    c2.execute("UPDATE basht_threads SET hidden_at = NULL WHERE id = %s", (hidden,))
+                out["2"] = "unhidden"
+            except psycopg.errors.CheckViolation:
+                out["2"] = "limit"
+        t = threading.Thread(target=second)
+        t.start()
+        time.sleep(0.5)
+        c1.execute("COMMIT")
+        t.join(10)
+    finally:
+        c1.close()
+        c2.close()
+    assert out["2"] == "limit"
+    assert accounts.execute("SELECT count(*) FROM basht_threads WHERE NOT legacy AND hidden_at IS NULL").fetchone()[0] == 500

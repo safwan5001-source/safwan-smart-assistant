@@ -101,6 +101,30 @@ CREATE OR REPLACE TRIGGER basht_threads_pin_limit
   BEFORE INSERT OR UPDATE OF pinned_at ON basht_threads
   FOR EACH ROW EXECUTE FUNCTION basht_threads_pin_limit();
 
+-- At most 500 VISIBLE (not hidden) conversations per account, the legacy one not counted: enforced HERE too, for a create and for an
+-- unhide alike, under the same per-account lock as the API's create (7710073), so neither path nor two workers can exceed it.
+CREATE OR REPLACE FUNCTION basht_threads_visible_limit() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+  visible integer;
+BEGIN
+  IF NOT NEW.legacy AND NEW.hidden_at IS NULL AND (TG_OP = 'INSERT' OR OLD.hidden_at IS NOT NULL) THEN
+    PERFORM pg_catalog.pg_advisory_xact_lock(7710073, pg_catalog.hashtext(NEW.account_id::text));
+    SELECT pg_catalog.count(*) INTO visible FROM public.basht_threads t
+     WHERE t.account_id = NEW.account_id AND NOT t.legacy AND t.hidden_at IS NULL AND t.id <> NEW.id;
+    IF visible >= 500 THEN
+      RAISE EXCEPTION 'at most 500 visible conversations' USING ERRCODE = 'check_violation', CONSTRAINT = 'basht_threads_visible_limit';
+    END IF;
+  END IF;
+  RETURN NEW;
+END
+$$;
+REVOKE ALL ON FUNCTION basht_threads_visible_limit() FROM PUBLIC;
+CREATE OR REPLACE TRIGGER basht_threads_visible_limit
+  BEFORE INSERT OR UPDATE OF hidden_at ON basht_threads
+  FOR EACH ROW EXECUTE FUNCTION basht_threads_visible_limit();
+
 -- The durable record of every thread send (plan §4, the A1 state machine). The API is the only writer. `reserved` is committed in
 -- its own transaction BEFORE the engine is called; the outcome is written in a second one. A client_msg_id is used once, ever:
 -- unique per account (the primary key) AND across accounts (the engine's runId is the client_msg_id, global to the engine).
