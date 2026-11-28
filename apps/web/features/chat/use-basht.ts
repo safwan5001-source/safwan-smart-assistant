@@ -6,13 +6,15 @@
  * - A turn runs on the server: this hook polls its text, survives leaving the screen (module-scope run) and never runs two pollers.
  * - Nothing here ever pretends a message reached BASHT: `send` resolves only after the engine accepted the turn.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { bashtClient, BashtError, bashtErrorText, isDefiniteRefusal, type BashtMessage, type BashtSession, type BashtStep } from "@/lib/basht-client";
 import type { PreparedImage } from "@/lib/image-prep";
 import { turnPreviews } from "@/lib/composer-photos";
 import { localAttachments, sendWithLocalCopy, toStoredImage } from "@/lib/local-attachments";
 import { turnOutcome } from "@/lib/turn-outcome";
 import { refreshInto } from "@/lib/history-reload";
+import { dropPending, LEGACY_TID, neverReserved, newClientMsgId, outcomeOf, putPending, retryFor, sendWithRetry, stopTargetFor, stripWebchatMarkup, threadErrorText,
+  ThreadError, threadSlots, threadsClient, type PendingSend, type SendOutcome, type ThreadActiveRun, type ThreadSlots, type ThreadsClient } from "@/lib/basht-threads";
 
 const urlsOf = (t: { images: PreparedImage[] } | null) => (t ? t.images.map((i) => i.previewUrl) : []);
 import { setAgentPhase } from "@/lib/agent-activity";
@@ -330,4 +332,342 @@ export function useBashtConversation(enabled: boolean, key: string | null) {
   const shown = useMemo(() => (messages === null ? null : olderRows.length ? mergeRows(olderRows, messages) : messages), [olderRows, messages]);
   return { gate, sessions, messages: shown, live, error, unlock, recheck, send, waitRun, stop, refresh,
     retry, failedTurn, newConversation, resetting, loadEarlier, hasEarlier: older !== null, loadingOlder, jumpTo, focusId, focusReq, setFocusId, windowed, backToLatest, refreshMedia };
+}
+
+// ══ B4 (P2-B4-3): an independent conversation ("thread") ═══════════════════════════════════════════════════════════════════════
+// Used ONLY when the engine offers the thread capabilities (chat-screen decides). Everything above (the legacy conversation hook,
+// its module-scope run and retry) is untouched and is what the app runs with the flag off.
+//
+// Per-conversation state lives in lib/basht-threads `threadSlots` (Map<tid, {activeRun, lastTurn, failedTurn, pendingSends}>):
+// a failure in A never offers «إعادة المحاولة» in B, «إيقاف» stops the open conversation's own run only, and an unknown send stays
+// with the conversation it was sent in.
+let threadPollGen = 0;
+/** Status checks of an unknown send: read-only, every 10 s while its conversation is open, for its first 3 minutes. */
+const CHECK_MS = 10_000, CHECK_FOR_MS = 3 * 60_000;
+const UNKNOWN_POLLS_MAX = 8; // a run the engine cannot place, ~10 s: stop polling and show the history
+
+/** Assistant rows on the thread path may carry the engine's webchat markup («[embed …]», «<details>»): never shown as such. */
+export const threadRows = (rows: BashtMessage[]): BashtMessage[] =>
+  rows.map((m) => (m.role === "assistant" && m.text && /\[embed|<\/?(?:details|summary)/i.test(m.text) ? { ...m, text: stripWebchatMarkup(m.text) } : m));
+
+export function useBashtThread(enabled: boolean, tid: string | null, deps: { slots?: ThreadSlots; client?: ThreadsClient } = {}) {
+  const slots = deps.slots ?? threadSlots;
+  const client = deps.client ?? threadsClient;
+  useSyncExternalStore(slots.subscribe, slots.version, slots.version); // re-render on every slot change
+  const slot = tid ? slots.get(tid) : null;
+  const [gate, setGate] = useState<BashtGate>("checking");
+  const [sessions, setSessions] = useState<BashtSession[]>([]);
+  const [messages, setMessages] = useState<BashtMessage[] | null>(null);
+  const [olderRows, setOlderRows] = useState<BashtMessage[]>([]);
+  const [earlier, setEarlier] = useState<string | null>(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [live, setLive] = useState<BashtLive | null>(null);
+  const [error, setError] = useState("");
+  /** «باشت يرد الآن في …»: the conversation the engine said it is busy in (a tid, "legacy", or "other"), until the next send. */
+  const [busyIn, setBusyIn] = useState<string | null>(null);
+  const [resetting, setResetting] = useState(false);
+  const [focusId, setFocusId] = useState<string | null>(null);
+  const [focusReq, setFocusReq] = useState(0);
+  const requestFocus = useCallback((id: string) => { setFocusId(id); setFocusReq((n) => n + 1); }, []);
+  const tidRef = useRef(tid);
+  tidRef.current = tid;
+  const loadGen = useRef(0);
+  const messagesRef = useRef<BashtMessage[] | null>(null);
+  messagesRef.current = messages;
+  const olderRowsRef = useRef<BashtMessage[]>([]);
+  olderRowsRef.current = olderRows;
+
+  const load = useCallback(async (t: string, keepError = false) => {
+    const gen = ++loadGen.current;
+    const current = () => gen === loadGen.current && tidRef.current === t;
+    try {
+      const [list, page] = await Promise.all([bashtClient.sessions().catch(() => null), client.history(t)]);
+      if (!current()) return;
+      const rows = threadRows(page.messages);
+      const older = reconcileOlder(olderRowsRef.current, messagesRef.current, rows);
+      if (older !== olderRowsRef.current) { olderRowsRef.current = older; setOlderRows(older); }
+      if (list) setSessions(list);
+      setMessages(rows);
+      if (!olderRowsRef.current.length) setEarlier(page.earlier);
+      if (!keepError) setError("");
+    } catch (e) {
+      if (!current()) return;
+      if (e instanceof BashtError && e.code === "unauthorized") setGate("locked");
+      setMessages((m) => m ?? []); setError(errText(e));
+    }
+  }, [client]);
+
+  /** The ONE poller: follows the run in flight (at most one, the engine's global cap), whichever conversation it belongs to; the live
+   *  bubble shows only in its own conversation. Leaving the screen stops it; the run keeps going on the server. */
+  const poll = useCallback(async (run: ThreadActiveRun) => {
+    const gen = ++threadPollGen;
+    const mine = () => gen === threadPollGen && slots.get(run.tid).activeRun?.id === run.id;
+    const show = (b: BashtLive | null) => { if (tidRef.current === run.tid) setLive(b); };
+    show({ prompt: run.prompt, text: "", at: run.at, images: run.images, runId: run.id });
+    let first = true, unknowns = 0;
+    const end = async (status: "done" | "error" | "stopped" | "lost" | "interrupted", r: { text: string; errorCode?: string } = { text: "" }) => {
+      const s = slots.get(run.tid);
+      if (status === "interrupted") {
+        // terminal for this id (plan §4.2): the engine may continue on its own under another run; nothing is re-sent
+        putPending(slots, { clientMsgId: run.id, tid: run.tid, text: run.prompt, images: s.lastTurn?.clientMsgId === run.id ? s.lastTurn.images : [], createdAt: run.at,
+          state: "interrupted", send: null, reason: null });
+        slots.update(run.tid, () => ({ activeRun: null, failedTurn: null }));
+        settle(run.id, { status: "lost", text: "" });
+        setAgentPhase("reply_failed");
+      } else if (status === "lost") {
+        slots.update(run.tid, () => ({ activeRun: null }));
+        settle(run.id, { status: "lost", text: "" });
+      } else {
+        const out = turnOutcome({ status, text: r.text, errorCode: r.errorCode }, s.lastTurn);
+        slots.update(run.tid, () => ({ activeRun: null, lastTurn: out.nextLastTurn, failedTurn: out.failed ? { text: out.failed.text, images: out.failed.images.length } : null }));
+        localAttachments().markDone(run.id, status);
+        settle(run.id, { status, text: out.endText });
+        setAgentPhase(status === "done" ? "replied" : status === "stopped" ? "stopped" : "reply_failed");
+        if (out.error && tidRef.current === run.tid) setError(out.error);
+        if (out.finished) turnPreviews.release(urlsOf(out.finished));
+      }
+      if (tidRef.current === run.tid) await load(run.tid, true);
+      show(null);
+    };
+    while (mine()) {
+      try {
+        const r = await client.run(run.tid, run.id);
+        if (!mine()) return;
+        const text = stripWebchatMarkup(r.text);
+        if (first && text) { first = false; setAgentPhase("responding"); }
+        show({ prompt: run.prompt, text, at: run.at, images: run.images, steps: r.steps, runId: run.id });
+        if (r.status === "done" || r.status === "error" || r.status === "stopped") { await end(r.status, r); return; }
+        if (r.interrupted || r.state === "interrupted") { await end("interrupted"); return; }
+        if (r.status === "unknown") { if (++unknowns >= UNKNOWN_POLLS_MAX) { await end("lost"); return; } } else unknowns = 0;
+      } catch (e) {
+        if (!mine()) return;
+        if (e instanceof BashtError && e.code === "not_found") { await end("lost"); return; }
+        if (e instanceof BashtError && e.code === "unauthorized") { show(null); setGate("locked"); return; }
+        if (tidRef.current === run.tid) setError(errText(e));
+      }
+      await new Promise((res) => setTimeout(res, POLL_MS));
+    }
+  }, [client, load, slots]);
+
+  useEffect(() => {
+    if (!enabled) { setGate("disabled"); return; }
+    let alive = true;
+    void bashtClient.status().then((s) => { if (alive) setGate(!s.enabled ? "disabled" : s.authenticated ? "open" : "locked"); });
+    return () => { alive = false; };
+  }, [enabled]);
+
+  useEffect(() => {
+    if (gate !== "open" || !tid) return;
+    messagesRef.current = null; olderRowsRef.current = [];
+    setMessages(null); setOlderRows([]); setEarlier(null); setFocusId(null); setLive(null); setError(""); setBusyIn(null);
+    void load(tid);
+    const running = slots.runningIn();
+    const run = running ? slots.get(running).activeRun : null;
+    if (run) void poll(run);
+    return () => { threadPollGen++; };
+  }, [gate, tid, load, poll, slots]);
+
+  /** Read-only status check of one pending send (never sends anything). */
+  const check = useCallback(async (p: PendingSend) => {
+    try {
+      const { send: s } = await client.sendStatus(p.tid, p.clientMsgId);
+      const o = outcomeOf(s);
+      if (o.kind === "accepted") {
+        dropPending(slots, p.tid, p.clientMsgId);
+        if (!slots.runningIn() && s.runId) {
+          const run: ThreadActiveRun = { id: s.runId, tid: p.tid, prompt: p.text, at: p.createdAt };
+          slots.update(p.tid, () => ({ activeRun: run, lastTurn: { text: p.text, images: p.images, clientMsgId: p.clientMsgId } }));
+          void poll(run);
+        } else if (tidRef.current === p.tid) void load(p.tid, true);
+      } else if (o.kind === "final") {
+        dropPending(slots, p.tid, p.clientMsgId);
+        if (tidRef.current === p.tid) void load(p.tid, true);
+      } else if (o.kind === "refused") putPending(slots, { ...p, state: "rejected", send: s, reason: s.refusal });
+      else if (o.kind === "unknown") putPending(slots, { ...p, state: s.state === "interrupted" ? "interrupted" : "unknown", send: s, reason: o.reason });
+    } catch (e) {
+      // no record of this id at all: nothing was reserved, so nothing was sent (the same id may go again, by the owner's choice)
+      if (neverReserved(e)) putPending(slots, { ...p, state: "rejected", send: null, reason: "never_reserved" });
+    }
+  }, [client, load, poll, slots]);
+
+  // unknown sends of the open conversation are re-checked (read-only) for a few minutes, so a late answer settles them by itself
+  const pendingHere = slot?.pendingSends ?? [];
+  const pendingKey = pendingHere.map((p) => p.clientMsgId + p.state).join(",");
+  useEffect(() => {
+    if (gate !== "open" || !tid) return;
+    const due = () => slots.get(tid).pendingSends.filter((p) => p.state === "unknown" && Date.now() - p.createdAt < CHECK_FOR_MS);
+    if (!due().length) return;
+    const t = setInterval(() => { for (const p of due()) void check(p); }, CHECK_MS);
+    return () => clearInterval(t);
+  }, [gate, tid, pendingKey, check, slots]);
+
+  const recheck = useCallback(async () => {
+    const s = await bashtClient.status();
+    setGate(!s.enabled ? "disabled" : s.authenticated ? "open" : "locked");
+    if (s.authenticated) setError("");
+  }, []);
+  const unlock = useCallback(async (code: string) => {
+    const ok = await bashtClient.unlock(code);
+    if (ok) { setError(""); setGate("open"); }
+    return ok;
+  }, []);
+
+  /** What an answer of the send state machine means here. Returns the client message id, or throws (the draft stays). */
+  const settleSend = useCallback((t: string, k: string, text: string, images: PreparedImage[], stored: ReturnType<typeof toStoredImage>[], o: SendOutcome, at: number, supersedes?: string | null): string => {
+    const mgr = localAttachments();
+    if (o.kind === "accepted" || o.kind === "pending") {
+      if (images.length) { mgr.attachRun(k, o.send.runId ?? k); if (supersedes) mgr.supersede(supersedes); }
+      setError(""); setFocusId(null); setBusyIn(null);
+      setAgentPhase("thinking");
+      const prev = slots.get(t).lastTurn;
+      const turn = { text, images, clientMsgId: k };
+      turnPreviews.adopt(urlsOf(turn));
+      if (prev) turnPreviews.release(urlsOf(prev), urlsOf(turn));
+      const run: ThreadActiveRun = { id: o.send.runId ?? o.send.clientMsgId, tid: t, prompt: text, at, images: images.map((i, n) => ({ name: i.name, previewUrl: i.previewUrl, blob: stored[n]?.blob })) };
+      slots.update(t, () => ({ lastTurn: turn, failedTurn: null, activeRun: o.kind === "accepted" ? run : null }));
+      if (o.kind === "accepted") void poll(run);
+      else putPending(slots, { clientMsgId: k, tid: t, text, images, createdAt: at, state: "unknown", send: o.send, reason: "reserved" });
+      return k;
+    }
+    if (o.kind === "refused") {
+      if (images.length) mgr.discard(k); // a definite refusal: nothing was sent, no copy is kept
+      if (o.code === "busy") setBusyIn(o.busyThread ?? "other");
+      if (o.code === "unauthorized") setGate("locked");
+      throw new ThreadError(o.code, o.busyThread ? { busyThread: o.busyThread } : {});
+    }
+    if (o.kind === "unknown") {
+      if (images.length) mgr.markUncertain(k); // may have reached the engine: the copy is kept
+      putPending(slots, { clientMsgId: k, tid: t, text, images, createdAt: at, state: "unknown", send: o.send, reason: o.reason });
+      settle(k, { status: "lost", text: "" });
+      setAgentPhase("reply_failed");
+      return k;
+    }
+    void load(t, true);
+    return k;
+  }, [load, poll, slots]);
+
+  /** One owner message into the OPEN conversation (the client state machine: lib/basht-threads sendWithRetry). Throws ThreadError on a
+   *  definite refusal (the caller keeps the draft); an unknown outcome returns normally and leaves an «غير مؤكدة» bubble. */
+  const send = useCallback(async (text: string, images: PreparedImage[] = [], opts: { supersedes?: string | null } = {}) => {
+    const t = tidRef.current;
+    if (!t) throw new ThreadError("not_found");
+    const k = newClientMsgId();
+    const at = Date.now();
+    const stored = images.map(toStoredImage);
+    if (images.length) localAttachments().register({ clientMsgId: k, text, sentAt: at, images: stored, threadId: t });
+    const o = await sendWithRetry(client, t, { message: text, clientMsgId: k, ...(images.length ? { images: images.map((i) => ({ mime: i.mime, data: i.data })) } : {}) });
+    return settleSend(t, k, text, images, stored, o, at, opts.supersedes);
+  }, [client, settleSend]);
+
+  /** «أرسل الآن» on an unknown / refused bubble: the API's resend route (its own rules), or — when the API never recorded the id —
+   *  the same id through the ordinary send route (nothing was sent, so the same id is safe). Never automatic. */
+  const sendNow = useCallback(async (k: string) => {
+    const t = tidRef.current;
+    const p = t ? slots.get(t).pendingSends.find((x) => x.clientMsgId === k) : undefined;
+    if (!t || !p) return;
+    const body = { message: p.text, ...(p.images.length ? { images: p.images.map((i) => ({ mime: i.mime, data: i.data })) } : {}) };
+    try {
+      if (p.reason === "never_reserved") {
+        dropPending(slots, t, k);
+        const o = await sendWithRetry(client, t, { ...body, clientMsgId: k });
+        settleSend(t, k, p.text, p.images, p.images.map(toStoredImage), o, p.createdAt);
+        return;
+      }
+      const { send: s } = await client.resend(t, k, body);
+      const o = outcomeOf(s);
+      if (o.kind === "accepted" || o.kind === "pending") {
+        dropPending(slots, t, k);
+        settleSend(t, s.clientMsgId, p.text, p.images, p.images.map(toStoredImage), o, p.createdAt);
+      } else if (o.kind === "refused") {
+        // a successor (the resend of a refused send) refused again: it stands in for the original from now on
+        dropPending(slots, t, k);
+        putPending(slots, { ...p, clientMsgId: s.clientMsgId, state: "rejected", send: s, reason: s.refusal });
+        if (s.refusal === "busy") setBusyIn(s.busyThread ?? "other");
+        setError(threadErrorText(s.refusal ?? "unavailable"));
+      } else if (o.kind === "unknown") {
+        putPending(slots, { ...p, state: "unknown", send: s, reason: o.reason });
+        setError(threadErrorText("outcome_unknown"));
+      } else { dropPending(slots, t, k); void load(t, true); }
+    } catch (e) {
+      if (e instanceof ThreadError && e.code === "resend_not_allowed") {
+        // closed for good (or the window ended): only «انسخ النص إلى المسودة» stays
+        putPending(slots, { ...p, send: p.send ? { ...p.send, resendUntil: null, resendClosed: e.extra.reason ?? "closed" } : null, reason: e.extra.reason ?? "closed" });
+      }
+      if (e instanceof ThreadError && e.code === "busy") setBusyIn(e.extra.busyThread ?? "other");
+      setError(errText(e));
+    }
+  }, [client, load, settleSend, slots]);
+
+  /** «تجاهل»: the owner gives up on this message (final; nothing is sent). */
+  const ignore = useCallback(async (k: string) => {
+    const t = tidRef.current;
+    if (!t) return;
+    const p = slots.get(t).pendingSends.find((x) => x.clientMsgId === k);
+    try { if (p?.reason !== "never_reserved") await client.abandon(t, k); }
+    catch (e) { if (!(e instanceof ThreadError && (e.code === "not_found" || e.code === "not_abandonable"))) { setError(errText(e)); return; } }
+    dropPending(slots, t, k);
+  }, [client, slots]);
+
+  const waitRun = useCallback((id: string) => new Promise<RunEnd>((resolve) => {
+    const done = ended.get(id);
+    if (done) { ended.delete(id); resolve(done); return; }
+    const timer = setTimeout(() => settle(id, { status: "lost", text: "" }), 15 * 60_000);
+    waiters.set(id, (r) => { clearTimeout(timer); resolve(r); });
+  }), []);
+
+  /** «إيقاف»: the OPEN conversation's own run only. */
+  const stop = useCallback(async () => {
+    const t = tidRef.current;
+    const run = t ? stopTargetFor(slots, t) : null;
+    if (run) { try { await client.stop(run.tid, run.id); } catch (e) { setError(errText(e)); } }
+  }, [client, slots]);
+  /** «إعادة المحاولة»: the OPEN conversation's own failed turn only (a new message with a new id: the earlier run really ended). */
+  const retry = useCallback(async () => {
+    const t = tidRef.current;
+    const turn = t ? retryFor(slots, t) : null;
+    if (!turn) return;
+    try { await send(turn.text, turn.images, { supersedes: turn.clientMsgId }); } catch (e) { setError(errText(e)); }
+  }, [send, slots]);
+  const refresh = useCallback(() => { const t = tidRef.current; if (t) { olderRowsRef.current = []; setOlderRows([]); setFocusId(null); void load(t); for (const p of slots.get(t).pendingSends) void check(p); } }, [load, check, slots]);
+  const loadEarlier = useCallback(async () => {
+    const t = tidRef.current;
+    if (!t || !earlier || loadingOlder) return;
+    const cursor = earlier;
+    setLoadingOlder(true);
+    try {
+      const page = await client.history(t, cursor);
+      if (tidRef.current !== t) return;
+      const firstRow = [...olderRowsRef.current, ...(messagesRef.current ?? [])].find((m) => m.id && m.kind !== "reset")?.id ?? null;
+      setOlderRows((o) => mergeRows(threadRows(page.messages), o));
+      setEarlier(page.earlier);
+      if (firstRow) requestFocus(firstRow);
+    } catch (e) { setError(errText(e)); } finally { setLoadingOlder(false); }
+  }, [client, earlier, loadingOlder, requestFocus]);
+  /** A search hit: the message if it is on screen; thread history has no window around a message, so otherwise say where it is. */
+  const jumpTo = useCallback(async (hitId: string) => {
+    if ([...olderRowsRef.current, ...(messagesRef.current ?? [])].some((m) => m.id === hitId)) { requestFocus(hitId); return; }
+    setError("الرسالة في جزء أقدم من المحادثة؛ اعرض الرسائل السابقة للوصول إليها.");
+  }, [requestFocus]);
+  const refreshMedia = useCallback(async () => { const t = tidRef.current; if (t) await load(t, true); }, [load]);
+  /** «إعادة ضبط السياق» of the legacy conversation (its menu only, after a confirmation). Returns an error text or null. */
+  const resetLegacy = useCallback(async (): Promise<string | null> => {
+    if (slots.get(LEGACY_TID).activeRun) return bashtErrorText("busy");
+    setResetting(true);
+    try {
+      await client.legacyReset();
+      slots.update(LEGACY_TID, () => ({ lastTurn: null, failedTurn: null }));
+      if (tidRef.current === LEGACY_TID) { olderRowsRef.current = []; setOlderRows([]); await load(LEGACY_TID); }
+      return null;
+    } catch (e) {
+      if (e instanceof BashtError && e.code === "unauthorized") setGate("locked");
+      return errText(e);
+    } finally { setResetting(false); }
+  }, [client, load, slots]);
+
+  const shown = useMemo(() => (messages === null ? null : olderRows.length ? mergeRows(olderRows, messages) : messages), [olderRows, messages]);
+  return { gate, sessions, messages: shown, live,
+    error, unlock, recheck, send, waitRun, stop, refresh, retry, failedTurn: slot && !slot.activeRun ? slot.failedTurn : null,
+    newConversation: async () => null as string | null, resetting, loadEarlier, hasEarlier: earlier !== null, loadingOlder, jumpTo, focusId, focusReq, setFocusId,
+    windowed: false, backToLatest: refresh, refreshMedia, pending: pendingHere, sendNow, ignore, busyIn, clearBusy: () => setBusyIn(null), resetLegacy,
+    runningIn: slots.runningIn() };
 }

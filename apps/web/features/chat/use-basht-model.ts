@@ -5,29 +5,38 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { bashtClient, BashtError, type BashtModel, type BashtModelState } from "@/lib/basht-client";
+import { threadsClient } from "@/lib/basht-threads";
 
 export type ModelChange = { kind: "model"; value: string } | { kind: "thinking"; value: string } | { kind: "fast"; value: "on" | "off" | "default" };
 
-export function useBashtModel(open: boolean, replying: boolean) {
+/**
+ * `tid` (B4, independent conversations on): the conversation the panel reads and changes — `/threads/:tid/model|thinking|fast`
+ * (a new conversation reads «افتراضي»: the engine's default, nothing pinned). Absent = the legacy app conversation, as before.
+ */
+export function useBashtModel(open: boolean, replying: boolean, tid?: string | null) {
   const [supported, setSupported] = useState<boolean | null>(null);
   const [models, setModels] = useState<BashtModel[] | null>(null);
   const [state, setState] = useState<BashtModelState | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const gen = useRef(0);
+  // one conversation's settings never show in another: a different conversation starts from nothing and is read afresh
+  const shownTid = useRef(tid);
+  if (shownTid.current !== tid) { shownTid.current = tid; gen.current++; if (state !== null) setState(null); }
+  const read = useCallback(() => (tid ? threadsClient.modelState(tid) : bashtClient.modelState()), [tid]);
 
   /** Reads the engine. With `settled`, re-reads (≤ ~2 s) until the requested change shows. Returns true only when the state was
    * read AND (if asked) shows the change; `keepError` leaves an error on screen (a refusal must stay visible after the refresh). */
   const load = useCallback(async (withCatalog: boolean, settled?: (s: BashtModelState) => boolean, keepError = false): Promise<boolean> => {
     const my = ++gen.current;
     try {
-      const [first, m] = await Promise.all([bashtClient.modelState(), withCatalog ? bashtClient.models() : Promise.resolve(null)]);
+      const [first, m] = await Promise.all([read(), withCatalog ? bashtClient.models() : Promise.resolve(null)]);
       let s = first;
       // the engine applies a session change a moment after acknowledging it: re-read until it shows, never assume it
       for (let i = 0; settled && !settled(s) && i < 4; i++) {
         await new Promise((r) => setTimeout(r, 500));
         if (my !== gen.current) return false;
-        s = await bashtClient.modelState();
+        s = await read();
       }
       if (my !== gen.current) return false;
       setState(s); if (m) setModels(m); setSupported(true);
@@ -39,7 +48,7 @@ export function useBashtModel(open: boolean, replying: boolean) {
       if (!keepError) setError(e instanceof BashtError ? e.message : "تعذّر قراءة إعدادات النموذج.");
       return false;
     }
-  }, []);
+  }, [read]);
 
   useEffect(() => { if (open) void load(true); }, [open, load]);
   // a reply just finished: which model answered (and any fallback) is now known
@@ -55,7 +64,11 @@ export function useBashtModel(open: boolean, replying: boolean) {
     setBusy(true); setError("");
     try {
       try {
-        if (c.kind === "model") await bashtClient.setModel(c.value);
+        if (tid) {
+          if (c.kind === "model") await threadsClient.setModel(tid, c.value);
+          else if (c.kind === "thinking") await threadsClient.setThinking(tid, c.value);
+          else await threadsClient.setFast(tid, c.value);
+        } else if (c.kind === "model") await bashtClient.setModel(c.value);
         else if (c.kind === "thinking") await bashtClient.setThinking(c.value);
         else await bashtClient.setFast(c.value);
       } catch (e) {
@@ -73,7 +86,7 @@ export function useBashtModel(open: boolean, replying: boolean) {
       setError(msg);
       return msg;
     } finally { setBusy(false); }
-  }, [load]);
+  }, [load, tid]);
 
   return { supported, models, state, busy, error, apply, reload: () => load(true) };
 }
