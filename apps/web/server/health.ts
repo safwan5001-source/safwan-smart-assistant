@@ -9,7 +9,11 @@ export type HealthBody = {
   version?: string;
   /** `assistant` and `connected_integrations` are LEGACY (R11): a configured direct-provider key and a count of the old catalogue.
    *  Neither is a readiness signal and no badge is drawn from them; BASHT's readiness is `basht` plus the engine's own /status. */
-  features?: { assistant: boolean; connected_integrations: number; task_execution: boolean; basht?: CoreState; basht_chat?: boolean };
+  features?: { assistant: boolean; connected_integrations: number; task_execution: boolean; basht?: CoreState; basht_chat?: boolean;
+    /** B4 (plan v1 §P2-B4-3): the API's BASHT_THREADS switch, ONLY when an API reports it as a boolean (additive; the API at
+     *  P2-B4-2 does not, so it is simply absent). Never a readiness signal by itself: the app shows independent conversations only
+     *  when the engine's own capabilities say so (/api/basht/engine-status `sessions.multi.v1` + `send.ws.v1`). */
+    basht_threads?: boolean };
 };
 
 /** Rebuilds the features from known fields only, so nothing unexpected from the backend is ever echoed publicly. */
@@ -20,6 +24,7 @@ function readFeatures(v: unknown): HealthBody["features"] | null {
   const out: NonNullable<HealthBody["features"]> = { assistant: f.assistant, connected_integrations: f.connected_integrations, task_execution: f.task_execution };
   // BASHT engine state (C1): optional for older APIs; an unknown value reads as offline (fail closed)
   if (typeof f.basht_chat === "boolean") out.basht_chat = f.basht_chat; // C2/C4: the app can chat with BASHT
+  if (typeof f.basht_threads === "boolean") out.basht_threads = f.basht_threads; // B4: additive, a boolean or nothing
   if (f.basht !== undefined) out.basht = (CORE_STATES as readonly unknown[]).includes(f.basht) ? (f.basht as CoreState) : "offline";
   return out;
 }

@@ -33,13 +33,27 @@ const n = (v: unknown) => (typeof v === "number" && Number.isSafeInteger(v) && v
 export type PendingApproval = {
   id: string; kind: string; summary: string | null; title: string | null; session: string; isApp: boolean; warning: string | null;
   createdAt: number | null; expiresAt: number | null; decisions: string[];
+  /** B4 (API flag on only; absent otherwise): the conversation it was raised in ("legacy", a tid or "unknown"), its title, and for a
+   *  plugin approval its severity / tool when the API passes them. */
+  thread?: string; threadTitle?: string; severity?: string; toolName?: string;
+};
+/** B4: "legacy", a 32-hex tid, or "unknown". Anything else (or nothing) is dropped. */
+const THREAD = /^(?:legacy|unknown|[0-9a-f]{32})$/;
+const threadFields = (r: Record<string, unknown>) => {
+  if (r.thread === undefined || r.thread === null) return {}; // flag off, or not an app conversation (WhatsApp, cron, main)
+  const thread = typeof r.thread === "string" && THREAD.test(r.thread) ? r.thread : "unknown";
+  const title = thread !== "unknown" ? s(r.thread_title, 200) : null;
+  return { thread, ...(title ? { threadTitle: title } : {}) };
 };
 export function pendingView(a: unknown): PendingApproval | null {
   const r = a as Record<string, unknown> | null;
   if (!r || typeof r.id !== "string" || !APPROVAL_ID.test(r.id) || !KINDS.has(String(r.kind))) return null;
+  const severity = typeof r.severity === "string" && /^[a-z]{1,20}$/.test(r.severity) ? r.severity : null;
+  const tool = typeof r.tool_name === "string" && /^[A-Za-z0-9_.:-]{1,64}$/.test(r.tool_name) ? r.tool_name : null;
   return { id: r.id, kind: String(r.kind), summary: s(r.summary, 300), title: s(r.title, 120), session: SESSIONS.has(String(r.session)) ? String(r.session) : "unknown",
     isApp: r.is_app === true, warning: s(r.warning, 200), createdAt: n(r.created_at), expiresAt: n(r.expires_at),
-    decisions: (Array.isArray(r.decisions) ? r.decisions : []).filter((d): d is string => (DECISIONS as readonly string[]).includes(d as string)) };
+    decisions: (Array.isArray(r.decisions) ? r.decisions : []).filter((d): d is string => (DECISIONS as readonly string[]).includes(d as string)),
+    ...threadFields(r), ...(severity ? { severity } : {}), ...(tool ? { toolName: tool } : {}) };
 }
 export function decidedView(a: unknown) {
   const r = a as Record<string, unknown> | null;
@@ -47,7 +61,7 @@ export function decidedView(a: unknown) {
   return { id: r.id, kind: KINDS.has(String(r.kind)) ? String(r.kind) : null, summary: s(r.summary, 300), status: s(r.status, 20),
     decision: ["allow-once", "allow-always", "deny"].includes(String(r.decision)) ? String(r.decision) : null, reason: s(r.reason, 40),
     session: SESSIONS.has(String(r.session)) ? String(r.session) : "unknown", by: ["app", "system", "other"].includes(String(r.by)) ? String(r.by) : null,
-    createdAt: n(r.created_at), resolvedAt: n(r.resolved_at) };
+    createdAt: n(r.created_at), resolvedAt: n(r.resolved_at), ...threadFields(r) };
 }
 
 /** Returns a Response for the routes it owns, or null to let the door answer 404. */

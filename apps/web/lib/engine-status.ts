@@ -15,7 +15,13 @@ export const SIGNING_MODES = ["off", "optional", "required"] as const;
 export type SigningMode = (typeof SIGNING_MODES)[number] | "unknown";
 /** Capability ids the app knows; any other id is dropped (the app cannot act on it, and free text must not travel). */
 export const KNOWN_FEATURES = ["voice.speak.v2", "voice.transcribe.v1", "voice.status.v1", "signing.v1",
-  "history.images.v1", "media.inline.v1", "media.guard.v1", "runs.runId.v1", "errorCode.rate_limited.v1"] as const;
+  "history.images.v1", "media.inline.v1", "media.guard.v1", "runs.runId.v1", "errorCode.rate_limited.v1",
+  // B4 (independent conversations): passed on by the API ONLY while its BASHT_THREADS flag is on and the engine has them
+  "sessions.multi.v1", "send.ws.v1", "events.thread.v1"] as const;
+/** B4: the app shows independent conversations only when the engine (through the API) offers BOTH of these; otherwise the legacy UI. */
+export const THREAD_FEATURES = ["sessions.multi.v1", "send.ws.v1"] as const;
+export const threadsSupported = (s: { reachable: boolean; features: readonly string[] } | null | undefined): boolean =>
+  !!s && s.reachable && THREAD_FEATURES.every((f) => s.features.includes(f));
 export const ATTACHMENT_KEYS = ["maxImages", "maxImageBytes", "maxTotalImageBytes", "maxFileBytes", "maxInlineBytes"] as const;
 export type AttachmentKey = (typeof ATTACHMENT_KEYS)[number];
 /** Spoken-voice failure tokens (the shared voice contract; lib/basht-client.ts VOICE_REASONS must equal this list, a test checks it). */

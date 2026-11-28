@@ -20,7 +20,8 @@ import { createFailureLimiter, sameOrigin } from "./browser-chat/api";
 import { doorAccess, ownerAuthOn } from "./owner-session";
 import { handleAuth } from "./owner-auth";
 import { DECIDE_CODES, handleBashtLive } from "./basht-live";
-import { MEDIA_CODES, handleBashtExtras } from "./basht-extras";
+import { MEDIA_CODES, handleBashtExtras, readJsonCapped } from "./basht-extras";
+import { handleBashtThreads } from "./basht-threads";
 import { handleBashtControl } from "./basht-control";
 import { MIN_CODE_CHARS, MIN_DISTINCT_CHARS, COOKIE_TTL_S, codeMatches, issueCookieValue, readCookie, verifyCookieValue, type Env, type Gate } from "./assistant-chat-gate";
 import { clientIp } from "./client-ip";
@@ -173,9 +174,10 @@ export async function handleBashtChat(req: Request, path: string[], deps: Deps =
   const voice = route === "speak" || route === "transcribe";
   if (!(voice ? limiters.voice : write ? limiters.write : limiters.read)("owner", now)) return err("rate_limited", 429);
 
-  const relay = async (apiPath: string, method: "GET" | "POST", body?: unknown, pick?: (j: Record<string, unknown>) => unknown, timeoutMs = 15_000) => {
+  const relay = async (apiPath: string, method: "GET" | "POST", body?: unknown, pick?: (j: Record<string, unknown>) => unknown, timeoutMs = 15_000, account: string | null = null) => {
     // 512 KiB is callBackend's hard ceiling; history pages are kept well under it (the engine also caps one page at 80 KiB)
-    const r = await deps.callBackend({ path: apiPath, method, body, env: deps.env, timeoutMs, maxBytes: 512 * 1024 });
+    // `account` only where the API filters by it (B4: approvals carry their conversation for the session's own account only)
+    const r = await deps.callBackend({ path: apiPath, method, body, env: deps.env, timeoutMs, maxBytes: 512 * 1024, ...(account ? { account } : {}) });
     if (r.kind !== "ok") return err("unavailable", 503);
     if (r.status !== 200) {
       const code = (r.json as { detail?: { code?: unknown } } | null)?.detail?.code;
@@ -189,6 +191,10 @@ export async function handleBashtChat(req: Request, path: string[], deps: Deps =
   // B1/B2: photos on a turn, files out, «محادثة جديدة», search (server/basht-extras.ts)
   const extra = await handleBashtExtras(req, route, { relay, deps });
   if (extra) return extra;
+  // B4 (P2-B4-3): independent conversations, with the session's account on every call (server/basht-threads.ts). The browser
+  // calls these only when the engine offers the thread capabilities; otherwise the API answers 404 and nothing else changes.
+  const threads = await handleBashtThreads(req, route, { deps, account: access.account, readJson, readJsonCapped });
+  if (threads) return threads;
   if (req.method === "GET" && route === "voice-status") {
     // can BASHT speak right now? Same owner session as every read; any failure on the way reads as "unknown", never as an error
     const r = await deps.callBackend({ path: "/internal/v1/basht/voice-status", method: "GET", env: deps.env, timeoutMs: 8_000 });
@@ -277,7 +283,7 @@ export async function handleBashtChat(req: Request, path: string[], deps: Deps =
     if (req.method === "POST" && run[2]) return relay(`/internal/v1/basht/runs/${run[1]}/stop`, "POST", {});
   }
   // B3/B4: approvals and the push link (server/basht-live.ts), behind the same gate, origin check and limiters as above
-  const live = await handleBashtLive(req, route, { relay, readJson });
+  const live = await handleBashtLive(req, route, { relay: (p, m, b, pick, t) => relay(p, m, b, pick, t, access.account), readJson });
   if (live) return live;
   return err("not_found", 404);
 }

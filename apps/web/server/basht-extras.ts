@@ -39,7 +39,7 @@ const HEADERS = { "Cache-Control": "no-store", "Content-Type": "application/json
 const err = (code: string, status: number) => new Response(JSON.stringify({ error: code }), { status, headers: HEADERS });
 
 /** Reads a JSON body of at most `max` bytes (cut off while streaming, never buffered whole). */
-async function readJsonCapped(req: Request, max: number): Promise<Record<string, unknown> | undefined> {
+export async function readJsonCapped(req: Request, max: number): Promise<Record<string, unknown> | undefined> {
   if ((req.headers.get("content-type") ?? "").split(";")[0].trim() !== "application/json") return undefined;
   const declared = Number(req.headers.get("content-length"));
   if (Number.isFinite(declared) && declared > max) return undefined;
