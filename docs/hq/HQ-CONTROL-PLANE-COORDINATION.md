@@ -29,7 +29,7 @@ B4 will very likely add `0007` (thread table, additive). HQ's draft (annex C7 §
 | | App track (unchanged) | HQ track (new) |
 |---|---|---|
 | Files | `services/api/migrations/NNNN_*.sql` | `services/api/migrations_hq/NNNN_*.sql` |
-| Numbering | `0001..` — **owned by app batches** (B4 takes `0007`, then `0008`…) | `0001..` in its own sequence (today: `0001_hq_control_plane.sql`) |
+| Numbering | `0001..` — **owned by app batches** (B4 takes `0007`, then `0008`…) | `0001..` in its own sequence (today: `0001_hq_control_plane.sql`, `0002_hq_session_bindings_gateway_audit.sql`) |
 | Version table | `public.schema_migrations` | `hq.schema_migrations` |
 | Objects | schema `public` | schema `hq` only |
 | Runner | `python -m app.db.migrate` (not modified) | `python -m app.hq.migrate` (reuses `discover()`; same filename, contiguity and checksum rules) |
@@ -87,6 +87,14 @@ Rules:
   are not altered.
 * Recommended for B4: import `app.hq.session_keys` (it is flag-independent) or mirror its grammar with the same tests.
 
+### 4.1 Hook sessions (HQ wake-ups) are a separate namespace
+
+When the control plane wakes an agent for a task through the gateway's `/hooks`, it chooses the session key
+`hook:hq:<id>` (gateway config: `hooks.allowRequestSessionKey: true` restricted by `hooks.allowedSessionKeyPrefixes:
+["hook:hq:"]`, still to be verified in the lab) and records the task binding (`POST /internal/v1/hq/sessions/bind`, HQ track
+`0002`). Lookups accept the logical key and the agent-scoped stored form `agent:<agentId>:hook:hq:<id>`. These keys never use the
+`:app:` segment, so they cannot collide with B4 threads, and B4 never writes or reads `hook:hq:` keys.
+
 ## 5. Checklist for the P2-B4 implementer
 
 - [ ] Your migration is `services/api/migrations/0007_<name>.sql` (or the next free number); nothing under `migrations_hq/`.
@@ -99,6 +107,7 @@ Rules:
 Schema `hq`: `tenants`, `agents` (15 roles; readiness `target|lab|restricted|active|paused|degraded`), `agent_tenant_access`,
 `tasks` (13 states, per-tenant idempotency key, delegation depth ≤ 2), `task_events`, `grants`, `approvals`
 (digest-bound, single use), `effects` (at-most-once ledger), `budgets`, `usage_samples`, `kill_switch`, `knowledge_records`
-(`global|tenant`), `oversight_holds`, `oversight_alerts` + `oversight_alert_acks` and `audit_events` (append-only hash chains).
+(`global|tenant`), `oversight_holds`, `oversight_alerts` + `oversight_alert_acks` and `audit_events` (append-only hash chains);
+HQ `0002` adds `session_bindings` (task ↔ hook session), `gateway_tool_events` (third append-only hash chain) and `limits`.
 API: `/internal/v1/hq/*` (signed: owner = existing BFF HMAC; gateways TD-A/TD-B = `HQ_GATEWAY_TDA_SECRET` /
 `HQ_GATEWAY_TDB_SECRET`). Tests: `services/api/tests/test_hq_*.py`.
