@@ -441,3 +441,21 @@ def test_an_interrupted_send_can_be_abandoned_keeping_its_run(accounts):
     assert accounts.execute("SELECT state, run_id FROM basht_sends WHERE client_msg_id = %s", (k,)).fetchone() == ("abandoned", str(k))
     with pytest.raises(psycopg.errors.CheckViolation):  # a run id without its boot (or the reverse) is never valid
         send_row(accounts, OWNER, tid, state="abandoned", engine_boot="a1b2c3d4e5f6")
+
+
+def test_a_table_with_an_extra_column_is_refused_by_the_shape_check():
+    """Every statement of 0007 would succeed on this table (IF NOT EXISTS skips it, its columns exist): only the final shape check
+    can notice that it is not the table 0007 defines."""
+    gen = pg_support.fresh_database(pg_support.admin_url())
+    dsn = next(gen)
+    try:
+        with psycopg.connect(dsn, autocommit=True) as c:
+            _migrate_until(c, "0006")
+            with c.transaction():
+                c.execute((MIGRATIONS_DIR / "0007_basht_threads.sql").read_bytes())  # applied by hand, NOT recorded
+                c.execute("ALTER TABLE basht_sends ADD COLUMN note text")
+            with pytest.raises(psycopg.errors.RaiseException, match="unexpected shape"):
+                migrate(c)
+            assert c.execute("SELECT max(version) FROM schema_migrations").fetchone()[0] == "0006"
+    finally:
+        next(gen, None)
