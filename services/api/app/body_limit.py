@@ -24,7 +24,8 @@ _HEADERS = [(b"content-type", b"application/json"), (b"content-length", str(len(
 class BodyLimitMiddleware:
     """Pure ASGI (no BaseHTTPMiddleware: it would buffer streamed bodies itself).
 
-    `limits` is a list of (path prefix, max bytes); the longest matching prefix wins. Paths with no match are untouched."""
+    `limits` is a list of (path prefix, max bytes or a no-argument callable returning them); the longest matching prefix wins.
+    Paths with no match are untouched."""
 
     def __init__(self, app, limits: list[tuple[str, int]]) -> None:
         self.app = app
@@ -33,7 +34,7 @@ class BodyLimitMiddleware:
     def _limit_for(self, path: str) -> int | None:
         for prefix, cap in self.limits:
             if path.startswith(prefix):
-                return cap
+                return cap() if callable(cap) else cap  # a callable cap is read per request (e.g. a feature flag)
         return None
 
     def _cap_for(self, scope) -> int | None:

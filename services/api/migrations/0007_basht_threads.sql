@@ -6,9 +6,10 @@
 -- Locks: the new tables reference `accounts`, so creating them takes a brief SHARE ROW EXCLUSIVE lock on `accounts` (it blocks
 -- account INSERT/UPDATE/DELETE, never reads, for the length of this transaction: milliseconds). lock_timeout makes the migration
 -- FAIL instead of queueing behind a long transaction (and making every later account write queue behind it). Re-running it takes
--- no lock on an existing table at all (every step is IF NOT EXISTS / OR REPLACE / guarded).
+-- no lock on any PRE-EXISTING table (every step is IF NOT EXISTS / OR REPLACE / guarded); it does take brief locks on its own two
+-- tables (ALTER TABLE … ENABLE/FORCE ROW LEVEL SECURITY and CREATE OR REPLACE TRIGGER lock basht_threads / basht_sends).
 --
--- Idempotent: the runner applies it once (checksum, schema_migrations). Run again by hand, every statement is a no-op, and the last
+-- Idempotent: the runner applies it once (checksum, schema_migrations). Run again by hand, every statement changes nothing, and the last
 -- block refuses (rolling the whole file back) if a table of the same name exists with a different shape.
 SET LOCAL lock_timeout = '5s';
 
@@ -133,14 +134,20 @@ CREATE TABLE IF NOT EXISTS basht_sends (
   client_msg_id uuid NOT NULL,
   thread_id     uuid NOT NULL,
   state         text NOT NULL DEFAULT 'reserved' CONSTRAINT basht_sends_state_check
-                  CHECK (state IN ('reserved', 'accepted', 'done', 'failed', 'stopped', 'interrupted', 'unknown', 'rejected', 'abandoned')),
+                  CHECK (state IN ('reserved', 'accepted', 'done', 'failed', 'stopped', 'interrupted', 'unknown', 'rejected', 'abandoned',
+                                   'superseded')),
   body_sha256   bytea NOT NULL CONSTRAINT basht_sends_body_check CHECK (octet_length(body_sha256) = 32),  -- sha256(tid, text, image hashes); never the text
   run_id        text CONSTRAINT basht_sends_run_check CHECK (run_id IS NULL OR run_id = client_msg_id::text),
   engine_boot   text CONSTRAINT basht_sends_boot_check CHECK (engine_boot ~ '^[0-9a-f]{12}$'),
   refusal       text CONSTRAINT basht_sends_refusal_check CHECK (refusal ~ '^[a-z][a-z0-9_]{0,31}$'),
   engine_session_sha256 bytea CONSTRAINT basht_sends_session_check
                   CHECK (engine_session_sha256 IS NULL OR octet_length(engine_session_sha256) = 32),
-  supersedes    uuid,
+  supersedes    uuid,          -- the refused send this one REPLACES (the owner's resend of a definite refusal is a new send, new id)
+  -- the dispatch attempt of THIS id: 1 at the reservation, +1 for each same-id resend (of an unknown send). An outcome is written
+  -- only for the attempt that produced it, so a late answer of an earlier call can never overwrite a newer reservation.
+  attempt       integer NOT NULL DEFAULT 1 CONSTRAINT basht_sends_attempt_check CHECK (attempt BETWEEN 1 AND 1000),
+  -- set when the engine says this unknown send can never be resent with its id (session_changed, window, …): final for the app
+  resend_closed text CONSTRAINT basht_sends_resend_closed_check CHECK (resend_closed ~ '^[a-z][a-z0-9_]{0,31}$'),
   created_at    timestamptz NOT NULL DEFAULT now(),
   updated_at    timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT basht_sends_pkey PRIMARY KEY (account_id, client_msg_id),
@@ -154,11 +161,12 @@ CREATE TABLE IF NOT EXISTS basht_sends (
   -- or has none (abandoned from unknown / rejected). run_id and engine_boot always go together.
   CONSTRAINT basht_sends_run_state CHECK ((run_id IS NULL) = (engine_boot IS NULL) AND (state = 'abandoned'
     OR (state IN ('accepted', 'done', 'failed', 'stopped', 'interrupted')) = (run_id IS NOT NULL))),
-  -- a refusal code exactly on a rejected send
-  CONSTRAINT basht_sends_refusal_state CHECK ((state = 'rejected') = (refusal IS NOT NULL))
+  -- a refusal code exactly on a rejected send (and on the refused send a resend superseded)
+  CONSTRAINT basht_sends_refusal_state CHECK ((state IN ('rejected', 'superseded')) = (refusal IS NOT NULL))
 );
 CREATE UNIQUE INDEX IF NOT EXISTS basht_sends_run ON basht_sends (account_id, run_id) WHERE run_id IS NOT NULL;  -- run ownership
 CREATE INDEX IF NOT EXISTS basht_sends_thread ON basht_sends (account_id, thread_id, created_at DESC);           -- FK + per-thread unknowns
+CREATE UNIQUE INDEX IF NOT EXISTS basht_sends_successor ON basht_sends (account_id, supersedes) WHERE supersedes IS NOT NULL;  -- one successor
 CREATE INDEX IF NOT EXISTS basht_sends_open ON basht_sends (account_id, updated_at) WHERE state IN ('reserved', 'unknown', 'interrupted');
 ALTER TABLE basht_sends ENABLE ROW LEVEL SECURITY;
 ALTER TABLE basht_sends FORCE ROW LEVEL SECURITY;
@@ -170,43 +178,72 @@ BEGIN
   END IF;
 END $$;
 GRANT SELECT, INSERT ON basht_sends TO safwan_app;
-GRANT UPDATE (state, run_id, engine_boot, refusal, engine_session_sha256, updated_at) ON basht_sends TO safwan_app;
+GRANT UPDATE (state, run_id, engine_boot, refusal, engine_session_sha256, attempt, resend_closed, updated_at) ON basht_sends TO safwan_app;
 
 -- The state machine, enforced by the database too (defence in depth behind app/basht_threads.py). Every role, the table owner
--- included. Allowed moves (plan §4):
+-- included, and EVERY column change (not only `state`). Allowed moves (plan §4, review I-1/I-2):
 --   reserved    -> accepted | rejected | unknown
 --   accepted    -> done | failed | stopped | interrupted
 --   interrupted -> done | failed | stopped | abandoned      (a late terminal answer is recorded; nothing is re-sent)
---   unknown     -> accepted (read-only reconciliation) | reserved (the owner's resend) | abandoned
---   rejected    -> reserved (the owner's resend) | abandoned
---   done, failed, stopped, abandoned: final
--- Back to `reserved` (a resend) only within 24 h of the original send and never after a final refusal.
+--   unknown     -> accepted (read-only reconciliation) | reserved (the owner's same-id resend, attempt + 1) | abandoned
+--   rejected    -> superseded (the owner's resend: a NEW send with a new id replaces it) | abandoned
+--   done, failed, stopped, abandoned, superseded: final
+-- A same-id resend only within 24 h and never once the engine closed it (resend_closed); a refused send is superseded only within
+-- 24 h and never after a final refusal. The refusal code never changes on its own; `attempt` moves only with a resend;
+-- `resend_closed` is set once and never cleared.
 CREATE OR REPLACE FUNCTION basht_sends_transition() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
 AS $$
 BEGIN
   IF NEW.state = OLD.state THEN
-    RETURN NEW;
-  END IF;
-  IF NOT ((OLD.state = 'reserved' AND NEW.state IN ('accepted', 'rejected', 'unknown'))
+    IF NEW.refusal IS DISTINCT FROM OLD.refusal THEN
+      RAISE EXCEPTION 'a refusal changes only with its state' USING ERRCODE = 'check_violation', CONSTRAINT = 'basht_sends_transition';
+    END IF;
+  ELSIF NOT ((OLD.state = 'reserved' AND NEW.state IN ('accepted', 'rejected', 'unknown'))
        OR (OLD.state = 'accepted' AND NEW.state IN ('done', 'failed', 'stopped', 'interrupted'))
        OR (OLD.state = 'interrupted' AND NEW.state IN ('done', 'failed', 'stopped', 'abandoned'))
        OR (OLD.state = 'unknown' AND NEW.state IN ('accepted', 'reserved', 'abandoned'))
-       OR (OLD.state = 'rejected' AND NEW.state IN ('reserved', 'abandoned'))) THEN
+       OR (OLD.state = 'rejected' AND NEW.state IN ('superseded', 'abandoned'))) THEN
     RAISE EXCEPTION 'send state % -> % is not allowed', OLD.state, NEW.state
       USING ERRCODE = 'check_violation', CONSTRAINT = 'basht_sends_transition';
   END IF;
-  IF NEW.state = 'reserved' AND (OLD.created_at <= pg_catalog.now() - interval '24 hours'
-       OR (OLD.state = 'rejected' AND OLD.refusal IN ('conflict', 'command_not_allowed', 'bad_request', 'too_large'))) THEN
+  IF NEW.state IS DISTINCT FROM OLD.state AND NEW.state IN ('reserved', 'superseded')
+     AND (OLD.created_at <= pg_catalog.now() - interval '24 hours' OR OLD.resend_closed IS NOT NULL
+          OR OLD.refusal IN ('conflict', 'command_not_allowed', 'bad_request', 'too_large')) THEN
     RAISE EXCEPTION 'this send may not be sent again' USING ERRCODE = 'check_violation', CONSTRAINT = 'basht_sends_transition';
+  END IF;
+  IF NEW.attempt <> OLD.attempt AND NOT (OLD.state = 'unknown' AND NEW.state = 'reserved' AND NEW.attempt = OLD.attempt + 1) THEN
+    RAISE EXCEPTION 'the attempt moves only with a resend' USING ERRCODE = 'check_violation', CONSTRAINT = 'basht_sends_transition';
+  END IF;
+  IF OLD.resend_closed IS NOT NULL AND NEW.resend_closed IS DISTINCT FROM OLD.resend_closed THEN
+    RAISE EXCEPTION 'a closed resend stays closed' USING ERRCODE = 'check_violation', CONSTRAINT = 'basht_sends_transition';
   END IF;
   RETURN NEW;
 END
 $$;
 REVOKE ALL ON FUNCTION basht_sends_transition() FROM PUBLIC;
 CREATE OR REPLACE TRIGGER basht_sends_transition
-  BEFORE UPDATE OF state ON basht_sends
+  BEFORE UPDATE ON basht_sends
   FOR EACH ROW EXECUTE FUNCTION basht_sends_transition();
+
+-- A send that supersedes another is the owner's resend of a DEFINITE refusal: the replaced row must be this account's, of the
+-- same conversation and body, and already marked superseded (in the same transaction). Runs as the caller, under RLS.
+CREATE OR REPLACE FUNCTION basht_sends_successor() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
+AS $$
+BEGIN
+  IF NEW.supersedes IS NOT NULL AND NOT EXISTS (
+       SELECT 1 FROM public.basht_sends o WHERE o.account_id = NEW.account_id AND o.client_msg_id = NEW.supersedes
+          AND o.state = 'superseded' AND o.thread_id = NEW.thread_id AND o.body_sha256 = NEW.body_sha256) THEN
+    RAISE EXCEPTION 'a successor needs its superseded send' USING ERRCODE = 'check_violation', CONSTRAINT = 'basht_sends_successor';
+  END IF;
+  RETURN NEW;
+END
+$$;
+REVOKE ALL ON FUNCTION basht_sends_successor() FROM PUBLIC;
+CREATE OR REPLACE TRIGGER basht_sends_successor
+  BEFORE INSERT ON basht_sends
+  FOR EACH ROW EXECUTE FUNCTION basht_sends_successor();
 
 -- A table that already existed under one of these names must have exactly this shape; otherwise refuse (and roll everything back).
 DO $$
@@ -220,7 +257,8 @@ BEGIN
   IF shape IS DISTINCT FROM
      'basht_sends.account_id:uuid!,basht_sends.client_msg_id:uuid!,basht_sends.thread_id:uuid!,basht_sends.state:text!,'
      'basht_sends.body_sha256:bytea!,basht_sends.run_id:text,basht_sends.engine_boot:text,basht_sends.refusal:text,'
-     'basht_sends.engine_session_sha256:bytea,basht_sends.supersedes:uuid,basht_sends.created_at:timestamp with time zone!,'
+     'basht_sends.engine_session_sha256:bytea,basht_sends.supersedes:uuid,basht_sends.attempt:integer!,basht_sends.resend_closed:text,'
+     'basht_sends.created_at:timestamp with time zone!,'
      'basht_sends.updated_at:timestamp with time zone!,'
      'basht_threads.account_id:uuid!,basht_threads.id:uuid!,basht_threads.legacy:boolean!,basht_threads.title:text!,'
      'basht_threads.title_source:text!,basht_threads.pinned_at:timestamp with time zone,basht_threads.archived_at:timestamp with time zone,'
@@ -233,7 +271,8 @@ BEGIN
         'basht_threads_pkey', 'basht_threads_id_key', 'basht_threads_pin_active', 'basht_threads_legacy_not_hidden', 'basht_threads_legacy_id',
         'basht_sends_account_fkey', 'basht_sends_state_check', 'basht_sends_body_check', 'basht_sends_run_check', 'basht_sends_boot_check',
         'basht_sends_refusal_check', 'basht_sends_session_check', 'basht_sends_pkey', 'basht_sends_client_msg_id_key',
-        'basht_sends_thread_fkey', 'basht_sends_supersedes_fkey', 'basht_sends_run_state', 'basht_sends_refusal_state')) <> 22 THEN
+        'basht_sends_thread_fkey', 'basht_sends_supersedes_fkey', 'basht_sends_run_state', 'basht_sends_refusal_state',
+        'basht_sends_attempt_check', 'basht_sends_resend_closed_check')) <> 24 THEN
     RAISE EXCEPTION 'basht_threads / basht_sends exist without their constraints: refusing';
   END IF;
 END $$;

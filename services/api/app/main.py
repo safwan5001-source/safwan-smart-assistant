@@ -29,6 +29,10 @@ from .tools import execute_tool, registry
 from .tools.builtin import register_builtin
 
 app = FastAPI(title="Safwan Assistant API", version=SERVICE_VERSION)
+
+
+def _thread_photo_cap() -> int:
+    return 19 * 1024 * 1024 if get_settings().basht_threads else 1_048_576
 register_builtin(registry)
 app.include_router(internal_router)
 app.include_router(browser_tasks_router)
@@ -46,11 +50,12 @@ app.include_router(owner_auth_router)
 app.add_middleware(BodyLimitMiddleware, limits=[("/internal/browser/", 4096), ("/internal/v1/browser/", 4096),
                                                 ("/internal/v1/basht/transcribe", 10 * 1024 * 1024),
                                                 ("/internal/v1/basht/send-media", 19 * 1024 * 1024),
-                                                # B4: the two thread routes that carry photos (base64 JSON, same cap as send-media);
+                                                # B4: the two thread routes that carry photos (base64 JSON, same cap as send-media)
+                                                # ONLY while BASHT_THREADS=on (review M-6: flag off = the generic 1 MiB, as before);
                                                 # every other /threads/sends/* route keeps the generic 1 MiB
-                                                ("/internal/v1/basht/threads/send", 19 * 1024 * 1024),
+                                                ("/internal/v1/basht/threads/send", _thread_photo_cap),
                                                 ("/internal/v1/basht/threads/sends/", 1_048_576),
-                                                ("/internal/v1/basht/threads/sends/resend", 19 * 1024 * 1024),
+                                                ("/internal/v1/basht/threads/sends/resend", _thread_photo_cap),
                                                 ("/internal/", 1_048_576)])
 
 

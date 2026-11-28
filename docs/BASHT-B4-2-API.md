@@ -18,7 +18,7 @@ Tests: `tests/test_basht_threads_{db,api,concurrency,contract,flag_off}.py`, `te
 | `BASHT_THREADS` (API) | Effect |
 |---|---|
 | unset, or anything but exactly `on` (default) | `/internal/v1/basht/threads/*` answers 401 unsigned (like every `/internal` route) and **404 `not_found` signed**, before any database or engine access. Every existing route is byte-for-byte what it was: `/engine-status` passes no thread capability id even if the engine advertises them, approvals and events carry no `thread`, legacy `/new` is not even preceded by an engine status read. Tested by `test_basht_threads_flag_off.py` (unset, `off`, `ON`, `1`, `true`, `on `). |
-| `on` | The thread routes exist. `/engine-status` also passes `sessions.multi.v1`, `send.ws.v1`, `events.thread.v1`. Approvals, approval history and the event feed carry `thread` (`"legacy"`, a 32-hex tid, `"unknown"` or `null`); approvals add `thread_title` only for the caller's own visible conversations (anything else becomes `"unknown"`). **Legacy `/new` answers 409 `use_legacy_reset`** while the engine also has threads (F-I9; the owner resets the legacy context with `/threads/legacy/reset`); with an engine without threads `/new` works as before. |
+| `on` | The thread routes exist. `/engine-status` also passes `sessions.multi.v1`, `send.ws.v1`, `events.thread.v1`. Approvals, approval history and the event feed carry `thread` (`"legacy"`, a 32-hex tid, `"unknown"` or `null`), kept only for the calling account's own visible conversations (anything else, and any call without an account, becomes `"unknown"`); approvals add `thread_title`. The pre-signature body ceiling of `/threads/send` and `/threads/sends/resend` is 19 MiB only now (flag off: the generic 1 MiB). Legacy `/new` is 503 `basht_unavailable` while the engine status cannot be read. **Legacy `/new` answers 409 `use_legacy_reset`** while the engine also has threads (F-I9; the owner resets the legacy context with `/threads/legacy/reset`); with an engine without threads `/new` works as before. |
 
 `BASHT_THREAD_AUTO_TITLES=on` (default off) enables the opt-in excerpt titles of D-B4-8 (`patch {auto_title}`, never over a name
 the owner gave). The engine has its own `BASHT_THREADS`; the app also needs `sessions.multi.v1` and `send.ws.v1` from the engine.
@@ -26,7 +26,8 @@ the owner gave). The engine has its own `BASHT_THREADS`; the app also needs `ses
 ## 2. The contract (API side)
 
 Every route is `POST /internal/v1/basht/threads/<route>` with a JSON body (fixed paths, no query strings, like the rest of the
-BFF→API hop). Order of checks, each before the next: service signature (401) → flag (404) → acting account `x-svc-acct` (403
+BFF→API hop). Every thread route is for the APPROVED OWNER only (`basht_is_owner`, owner login configured): any other account is
+404 (review M-8; the conversations live in the owner's engine agent). Order of checks, each before the next: service signature (401) → flag (404) → acting account `x-svc-acct` (403
 `owner_session_required`) → body shape (400/422; tid is exactly `legacy` or 32 lowercase hex, client_msg_id a lowercase UUID,
 **refused, never repaired**: braces, URNs, uppercase, spaces, `%2F` …) → engine capabilities from the cached `/status` (30 s):
 without `sessions.multi.v1` + `send.ws.v1` = **404 `threads_unavailable`** (an older engine: its `/threads/*` are 404 too);
@@ -41,7 +42,7 @@ or a hidden thread = **404**, never 403) → the engine.
 | `patch` | `tid`, `version?`, `title?`, `auto_title?`, `pinned?`, `archived?`, `hidden?`, `read?` | Title/archive/hide need `version` (409 `version_conflict {version}`); pin/unpin/read do not and are idempotent; 409 `pin_limit` with «يمكن تثبيت 5 محادثات كحد أقصى. ألغِ تثبيت إحداها أولًا»; archive and hide clear the pin, restore never re-pins; the legacy thread: 409 `legacy_not_hideable`. No delete exists. |
 | `send` | `tid`, `client_msg_id`, `message`, `images?` (≤ 8, ≤ 6 MiB each, ≤ 14 MiB) | `{send}` (always 200 once a row exists; `existing: true` for a repeat). See §3. |
 | `sends/status` | `tid`, `client_msg_id` | `{send, reconcile?}`; a stale reservation becomes `unknown`; an `unknown` one is reconciled read-only |
-| `sends/resend` | as `send` | the owner's «أرسل الآن» only: `{send, resent}` or 409 `resend_not_allowed {reason}` |
+| `sends/resend` | as `send` | the owner's «أرسل الآن» only: `{send, resent}` (for a refused send: the successor send) or 409 `resend_not_allowed {reason}` |
 | `sends/abandon` | `tid`, `client_msg_id` | «تجاهل»: from `unknown`/`rejected`/`interrupted` |
 | `run` / `stop` | `tid`, `run_id` | readable only through an owned `basht_sends` row of that thread (404 otherwise); the engine's run view (§3.3) + `state` |
 | `history` | `tid`, `limit ≤ 100`, `before?` | rows as legacy `/history`, plus `runId` on replies and `resumed: true` on the engine-continued reply |
@@ -59,7 +60,7 @@ client_msg_id (tested).
 
 `tests/fixtures/basht-threads-contract.json` is **generated from the engine code at 7fc95c5**, not typed from the docs: the
 constants (`THREAD_FEATURES`, `DEFINITE_REFUSALS`, `ALREADY_SENT`, `NEVER_RESEND`, `STOP_CLASS`, the key patterns, the resend
-window, the history limit) are imported from the engine's modules, and 70 `cases` are the real bridge router's answers
+window, the history limit) are imported from the engine's modules, and 71 `cases` are the real bridge router's answers
 (`createAppBridge`, `BASHT_THREADS=on`, the engine's own fake links and real link validators, fixed clock) for every send answer
 in the closed list, `already_sent`, every `outcome_unknown` reason, reconciliation, every resend refusal, every run-outcome shape
 (running, done, truncated, error, `errorCode`, stopped, interrupted + resumed, textPending, incomplete, queued/located:false, 404),
@@ -101,12 +102,26 @@ drops the cached capabilities), any other status, body or a malformed 202. `unkn
   on the next read, never "not sent".
 - **Reconciliation** (`sends/status`, read-only): `GET /threads/:tid/sends/:K?since=<created_at ms>`; `found` with a valid boot ⇒
   `unknown → accepted` with the engine's CURRENT boot (N12). Not found or incomplete ⇒ stays `unknown`.
-- **Resend** (`sends/resend`, the owner's button): same K; only from `rejected`/`unknown`; never after `conflict`,
-  `command_not_allowed`, `bad_request`, `too_large`; only within 24 h of `created_at`; same body; under the same lock and in-flight
-  check, the owner-archive refusal and the shared 20/min send budget; the row is moved to `reserved` (row lock: one concurrent resend wins) and committed first; then the engine's resend with
-  `originalAt`, `sessionSha256` (the hash the engine returned at the original send), `previousRefusal`. The engine's own checks
-  (`session_changed`, `reconcile_incomplete`, `already_received`, `window`, …) answer 409 `resend_not_allowed {reason}`: the row
-  goes back to what it was. Any other answer is classified as for a send.
+- **Resend** (`sends/resend`, the owner's button; review I-1/I-2/I-3). Common checks: same body (else 409 `conflict`), within
+  24 h of `created_at`, never after `conflict`/`command_not_allowed`/`bad_request`/`too_large`, not an owner-archived conversation,
+  under the send lock with the in-flight check, the legacy-reset lock and the shared 20/min send budget (per API worker, like every
+  send path: a documented limit, not a guarantee across workers). Then, by the row's state:
+  - **`rejected`** (a definite refusal: nothing reached the gateway) ⇒ a **new send**: a successor row with the id
+    `uuid5(SUCCESSOR_NS, K)` and `supersedes = K` is reserved and committed together with `K → superseded` (final, shows
+    `superseded_by`), then dispatched once through the ordinary `POST /threads/:tid/send`. Why not the engine's resend route: the
+    API has no session hash for a refused send and the engine (no record of K after a gate refusal) answers `session_changed`
+    for a conversation with turns (recorded: `review.resend_after_busy_null_hash`). A repeated click (or two devices) returns the
+    same successor and never dispatches twice (unique index on `supersedes`, the lock, and the deterministic id).
+  - **`unknown`** ⇒ the **same id** through `POST /threads/:tid/sends/:K/resend` (`originalAt`, `sessionSha256` when known); the
+    row's `attempt` goes up by one and is committed first. A 202 ⇒ `accepted`. **Anything else leaves it `unknown`** ("may have
+    been delivered"; the legacy reset stays blocked): a definite refusal of the resend is only reported (`resend_refusal`); an
+    engine `resend_not_allowed` that is final for the id (`session_changed`, `window`, `refusal_final`, `other_thread`) sets
+    `resend_closed` (never offered again, 409 `resend_not_allowed {reason: closed}` afterwards); `already_received` is settled by
+    the read-only reconciliation (⇒ `accepted` when the engine finds `<K>:user`); `reconcile_incomplete`/`precheck_failed` leave
+    it open.
+  - **Late answers:** an outcome is written only for the attempt that made the call (`attempt` in the `WHERE`), and every
+    send/resend call has an overall deadline (`SEND_DEADLINE` 50 s) below the 60 s staleness bound, so a stalled original call that
+    finally answers can never overwrite a newer resend's reservation (test: the exact sequence).
 - **Runs:** `done`/`error`/`stopped` ⇒ `done`/`failed`/`stopped`; `interrupted: true`, or `unknown` under a different engine
   boot ⇒ `interrupted` (terminal for K; a later terminal answer is still recorded; nothing is ever re-sent). The engine's
   `unknown` status is never terminal for the API. Every view field is explicit: `text_pending`, `located`, `truncated`,
@@ -135,8 +150,8 @@ column, policy, grant or function changes; no backfill (the legacy row is claime
 | Hide with restore, no hard delete | `hidden_at`; no `DELETE` grant on either table; the legacy row `CHECK (NOT legacy OR hidden_at IS NULL)` |
 | Column-level updates | `UPDATE (title, title_source, pinned_at, archived_at, hidden_at, last_activity_at, last_read_at, version)` on threads; `UPDATE (state, run_id, engine_boot, refusal, engine_session_sha256, updated_at)` on sends; `smoke.EXPECTED_UPDATABLE_COLUMNS` |
 | RLS consistent with the existing tables | `ENABLE` + `FORCE`, `FOR ALL TO safwan_app USING/WITH CHECK (account_id = app_account_id())` as `sync_records` |
-| States | `CHECK` on the state list, run ⇔ accepted-family (an `abandoned` send may keep its run), refusal ⇔ rejected, `run_id = client_msg_id`, 12-hex boot, and the transition trigger |
-| Idempotent | `IF NOT EXISTS` / `OR REPLACE` / guarded policy creation; a final shape check refuses (and rolls back) a pre-existing table of the same name with another shape. Runner twice ⇒ `[]`; the file twice by hand ⇒ identical catalog (tested) |
+| States | `CHECK` on the state list (incl. `superseded`), run ⇔ accepted-family (an `abandoned` send may keep its run), refusal ⇔ rejected/superseded, `run_id = client_msg_id`, 12-hex boot, `attempt` 1..1000, `resend_closed`; the transition trigger on EVERY column (a refusal never changes on its own, `attempt` only +1 with a resend, `resend_closed` set once); a successor trigger (the superseded row must be the same account, thread and body); one successor per send (unique index) |
+| Idempotent | `IF NOT EXISTS` / `OR REPLACE` / guarded policy creation; a final shape check refuses (and rolls back) a pre-existing table of the same name with another shape. Runner twice ⇒ `[]`; the file twice by hand ⇒ identical catalog (tested). A re-run takes no lock on any pre-existing table; it does briefly lock its own two tables (ENABLE/FORCE RLS, CREATE OR REPLACE TRIGGER) |
 | No lock on existing tables | only a brief `SHARE ROW EXCLUSIVE` on `accounts` (creating the FKs; blocks account writes, never reads, for milliseconds); `SET LOCAL lock_timeout = '5s'` makes it fail fast instead of queueing (tested: observed locks, and a held `ROW EXCLUSIVE` lock makes it fail in < 15 s with nothing applied) |
 
 Tested on PostgreSQL 16 and 18 (locally both, CI matrix both): `test_basht_threads_db.py` (isolation, FKs, uniqueness, legacy claim
@@ -205,6 +220,12 @@ quieter moment.
    no transaction open across the engine call) while a legacy send/resend takes it SHARED with a non-blocking try inside its
    reservation transaction: a send during a reset is 409 `busy` (legacy) at once with no row; a committed reservation makes the
    reset refuse `unresolved_sends`; a reservation in progress makes the reset wait (milliseconds) and then refuse.
+12. **Independent review of c404dcb**: I-1 (a refused send is resent as a superseding NEW send; an unknown one the engine cannot
+   reconcile is closed for good), I-2 (a refused resend leaves an unknown send unknown), I-3 (`attempt` token + overall deadline),
+   M-1 (`/new` 503 on an unreadable status), M-3 (crafted cursor 400), M-4 (trigger on every column), M-5 (lock wording), M-6 (19 MiB
+   ceiling only with the flag on), M-7 (bare 400 `bad_request` is unknown), M-8 (owner-only thread routes; event `thread` ownership
+   filter), M-9 (READ COMMITTED explicitly, `already_received` reconciled, history `bad_cursor` 400, per-worker budget documented).
+   No engine change.
 10. **Two Codex P2 findings on WIP 80bc2ae fixed**: a resend now refuses an owner-archived conversation (409 `thread_archived`,
    before reserving) and spends the shared 20/min send budget (429 `rate_limited`, before the reservation commits).
 

@@ -71,10 +71,21 @@ def test_flag_on_changes_only_the_documented_surfaces(monkeypatch, off):
     assert not any(c["path"] == "/new" for c in off.calls)
     assert call(client, "/internal/v1/basht/engine-status", None, account=None, method="GET").json()["features"] == ALL_FEATURES
     ev = call(client, "/internal/v1/basht/events", {}, account=None).json()
-    assert ev["events"][0]["thread"] == "a" * 32
+    assert ev["events"][0]["thread"] == "unknown"  # review M-8: not provably the caller's own conversation
     ap = call(client, "/internal/v1/basht/approvals", None, account=None, method="GET").json()
     assert ap["approvals"][0]["thread"] == "unknown"  # no account: never a title, never claimed as one of ours
     # an engine WITHOUT threads: /new works as before even with the flag on (never a dead end for the legacy app)
     off.features = ALL_FEATURES[:9]
     bc.reset_limits()
     assert call(client, "/internal/v1/basht/new", {}, account=None).status_code == 200
+
+
+def test_the_photo_body_ceiling_exists_only_with_the_flag_on(off, monkeypatch):
+    """Review M-6: flag off, /threads/send and /threads/sends/resend keep the generic 1 MiB pre-signature ceiling."""
+    client = TestClient(app)
+    big = b"x" * (2 * 1024 * 1024)
+    for path in ("/internal/v1/basht/threads/send", "/internal/v1/basht/threads/sends/resend"):
+        assert client.post(path, content=big, headers={"content-type": "application/json"}).status_code == 413
+    monkeypatch.setenv("BASHT_THREADS", "on")
+    for path in ("/internal/v1/basht/threads/send", "/internal/v1/basht/threads/sends/resend"):
+        assert client.post(path, content=big, headers={"content-type": "application/json"}).status_code != 413  # past the ceiling

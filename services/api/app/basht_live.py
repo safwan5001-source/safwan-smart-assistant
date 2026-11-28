@@ -203,6 +203,19 @@ def _titled(rows: list[dict], call: ServiceCall) -> list[dict]:
     return rows
 
 
+def _owned_threads(events: list[dict], call: ServiceCall) -> None:
+    """The same ownership filter as approvals, without titles (an event may reach a push): flag off, untouched."""
+    if not _threads_on():
+        return
+    from .basht_threads import titles_for
+    from .config import get_settings
+    slots = [x for e in events for x in (e, e.get("approval")) if isinstance(x, dict) and isinstance(x.get("thread"), str) and x["thread"] != "unknown"]
+    owned = titles_for(get_settings(), call.account_id, {x["thread"] for x in slots}) if slots else {}
+    for x in slots:
+        if x["thread"] not in owned:
+            x["thread"] = "unknown"
+
+
 @router.get("/approvals")
 def approvals(call: ServiceCall = Depends(require_service_call)):
     """Pending approvals. A link that is down is a state the app shows, not an error: `available: false`."""
@@ -267,7 +280,7 @@ class EventsBody(BaseModel):
 
 
 @router.post("/events")
-def events(body: EventsBody, _: ServiceCall = Depends(require_service_call)):
+def events(body: EventsBody, call: ServiceCall = Depends(require_service_call)):
     """The live feed for the notify loop (B4). An engine that is unreachable answers 502, which the loop reads as "offline"."""
     try:
         j = _live("GET", f"/events?after={body.after}" + (f"&wait={body.wait}" if body.wait else ""), timeout=EVENTS_TIMEOUT)
@@ -297,6 +310,7 @@ def events(body: EventsBody, _: ServiceCall = Depends(require_service_call)):
             rows.append(x)
         if isinstance(e, dict) and _int(e.get("id")) is not None:
             ids.append(e["id"])
+    _owned_threads(rows, call)  # review M-8: an event's `thread` only for the caller's own visible conversations, else "unknown"
     next_after = max([body.after, *ids])
     latest = _int(j.get("latest"))
     epoch = j.get("epoch") if isinstance(j.get("epoch"), str) and re.fullmatch(r"[0-9a-f]{6,32}", j["epoch"]) else None

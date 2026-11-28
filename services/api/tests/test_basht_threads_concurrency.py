@@ -118,11 +118,10 @@ def test_concurrent_resends_of_one_unknown_send_make_one_engine_call(threads_env
 
 def test_owner_and_other_racing_for_the_legacy_conversation(threads_env, pg_owner):
     res = parallel(6, lambda i, c: call(c, "/list", {}, (OWNER, OTHER)[i % 2]))
-    assert all(r.status_code == 200 for r in res), [r.text for r in res]
+    assert [r.status_code for r in res] == [200, 404] * 3, [r.text for r in res]
     assert pg_owner.execute("SELECT account_id FROM basht_threads WHERE legacy").fetchall() == [(OWNER,)]
-    for i, r in enumerate(res):
-        legacy = [t for t in r.json()["threads"] if t["legacy"]]
-        assert len(legacy) == (1 if i % 2 == 0 else 0)
+    for r in res[::2]:
+        assert len([t for t in r.json()["threads"] if t["legacy"]]) == 1
 
 
 def test_concurrent_pins_from_two_devices_never_exceed_five(threads_env, pg_owner):
@@ -141,3 +140,19 @@ def test_concurrent_creates_with_one_tid_make_one_thread(threads_env, pg_owner, 
     assert all(r.status_code == 200 for r in res)
     assert sorted(r.json()["created"] for r in res) == [False] * (n - 1) + [True]
     assert pg_owner.execute("SELECT count(*) FROM basht_threads WHERE id = %s", (UUID(hex="d" * 32),)).fetchone()[0] == 1
+
+
+def test_concurrent_resends_of_a_refused_send_make_one_successor_and_one_dispatch(threads_env, pg_owner):
+    """Review I-1: a refused send's resend is a NEW send; clicking it on two devices at once still dispatches exactly once."""
+    engine = threads_env
+    c0 = TestClient(app)
+    t = new_thread(c0)
+    engine.on("POST", SEND_RE, lambda c: (409, {"ok": False, "error": "busy"}))
+    assert send(c0, t["tid"], K(1)).json()["send"]["state"] == "rejected"
+    engine.on("POST", SEND_RE, slow_accept(engine, 0.5))
+    res = parallel(5, lambda i, c: call(c, "/sends/resend", {"tid": t["tid"], "client_msg_id": K(1), "message": "مرحبا"}))
+    k2 = str(bt.successor(UUID(K(1))))
+    assert all(r.status_code in (200, 409) for r in res), [r.text for r in res]
+    assert {r.json()["send"]["client_msg_id"] for r in res if r.status_code == 200} == {k2}
+    assert engine.count("POST", SEND_RE) == 2  # the refused original + ONE successor
+    assert pg_owner.execute("SELECT count(*) FROM basht_sends WHERE supersedes = %s", (UUID(K(1)),)).fetchone()[0] == 1

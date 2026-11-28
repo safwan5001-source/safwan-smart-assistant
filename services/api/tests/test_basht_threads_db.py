@@ -286,18 +286,18 @@ def test_send_value_checks(pg_app, accounts, cols):
 ALLOWED = {("reserved", "accepted"), ("reserved", "rejected"), ("reserved", "unknown"), ("accepted", "done"), ("accepted", "failed"),
            ("accepted", "stopped"), ("accepted", "interrupted"), ("interrupted", "done"), ("interrupted", "failed"),
            ("interrupted", "stopped"), ("interrupted", "abandoned"), ("unknown", "accepted"), ("unknown", "reserved"),
-           ("unknown", "abandoned"), ("rejected", "reserved"), ("rejected", "abandoned")}
-STATES = ("reserved", "accepted", "done", "failed", "stopped", "interrupted", "unknown", "rejected", "abandoned")
+           ("unknown", "abandoned"), ("rejected", "superseded"), ("rejected", "abandoned")}
+STATES = ("reserved", "accepted", "done", "failed", "stopped", "interrupted", "unknown", "rejected", "abandoned", "superseded")
 RUN = ("accepted", "done", "failed", "stopped", "interrupted")
 
 
 def _cols(state: str, k: UUID) -> dict:
     return {"state": state, **({"run_id": str(k), "engine_boot": "a1b2c3d4e5f6"} if state in RUN else {}),
-            **({"refusal": "busy"} if state == "rejected" else {})}
+            **({"refusal": "busy"} if state in ("rejected", "superseded") else {})}
 
 
 def test_every_state_transition_is_exactly_the_state_machine(accounts):
-    """All 72 moves, as the table OWNER (the trigger binds every role, not only the runtime)."""
+    """All 90 moves, as the table OWNER (the trigger binds every role, not only the runtime)."""
     tid = thread(accounts, OWNER)
     for a in STATES:
         for b in STATES:
@@ -317,15 +317,43 @@ def test_every_state_transition_is_exactly_the_state_machine(accounts):
             assert moved == ((a, b) in ALLOWED), (a, b)
 
 
-def test_a_resend_is_refused_after_24h_or_after_a_final_refusal(accounts):
+def test_a_resend_is_refused_after_24h_after_a_final_refusal_or_once_closed(accounts):
     tid = thread(accounts, OWNER)
     old = send_row(accounts, OWNER, tid, state="unknown", created_at="2020-01-01T00:00:00Z")
+    closed = send_row(accounts, OWNER, tid, state="unknown", resend_closed="session_changed")
     final = send_row(accounts, OWNER, tid, state="rejected", refusal="too_large")
+    old_rejected = send_row(accounts, OWNER, tid, state="rejected", refusal="busy", created_at="2020-01-01T00:00:00Z")
     ok = send_row(accounts, OWNER, tid, state="rejected", refusal="busy")
-    for k in (old, final):
+    for k, sql in ((old, "state = 'reserved', attempt = attempt + 1"), (closed, "state = 'reserved', attempt = attempt + 1"),
+                   (final, "state = 'superseded'"), (old_rejected, "state = 'superseded'")):
         with pytest.raises(psycopg.errors.CheckViolation):
-            accounts.execute("UPDATE basht_sends SET state = 'reserved', refusal = NULL WHERE client_msg_id = %s", (k,))
-    accounts.execute("UPDATE basht_sends SET state = 'reserved', refusal = NULL WHERE client_msg_id = %s", (ok,))
+            accounts.execute(f"UPDATE basht_sends SET {sql} WHERE client_msg_id = %s", (k,))
+    accounts.execute("UPDATE basht_sends SET state = 'superseded' WHERE client_msg_id = %s", (ok,))
+
+
+def test_the_trigger_covers_every_column(accounts):
+    """Review M-4: a refusal never changes on its own (that was a two-step bypass of the final-refusal rule); the attempt moves only
+    with a same-id resend, by one; a closed resend stays closed."""
+    tid = thread(accounts, OWNER)
+    final = send_row(accounts, OWNER, tid, state="rejected", refusal="too_large")
+    unknown = send_row(accounts, OWNER, tid, state="unknown", resend_closed="window")
+    for k, sql in ((final, "refusal = 'busy'"), (unknown, "attempt = 5"), (unknown, "resend_closed = NULL"),
+                   (unknown, "state = 'reserved', attempt = attempt + 2")):
+        with pytest.raises(psycopg.errors.CheckViolation):
+            accounts.execute(f"UPDATE basht_sends SET {sql} WHERE client_msg_id = %s", (k,))
+
+
+def test_a_successor_needs_its_superseded_send(accounts, pg_app):
+    tid, other = thread(pg_app, OWNER), thread(pg_app, OWNER)
+    k = send_row(pg_app, OWNER, tid, state="rejected", refusal="busy")
+    with pytest.raises(psycopg.errors.CheckViolation):  # not superseded yet
+        send_row(pg_app, OWNER, tid, supersedes=k)
+    accounts.execute("UPDATE basht_sends SET state = 'superseded' WHERE client_msg_id = %s", (k,))
+    with pytest.raises(psycopg.errors.CheckViolation):  # another conversation
+        send_row(pg_app, OWNER, other, supersedes=k)
+    send_row(pg_app, OWNER, tid, supersedes=k)
+    with pytest.raises(psycopg.errors.UniqueViolation):  # one successor only
+        send_row(pg_app, OWNER, tid, supersedes=k)
 
 
 # ── the migration itself: idempotent, additive, upgrade from 0006, locks ─────────────────────────────────────────────────────

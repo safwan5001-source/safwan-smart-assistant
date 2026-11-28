@@ -38,8 +38,8 @@ def test_every_route_needs_an_acting_account(client, engine):
 
 
 def test_the_legacy_conversation_is_bound_to_the_approved_owner_only(client, engine, pg_owner):
-    r = call(client, "/list", {}, OTHER)  # the other account asks FIRST: it gets no legacy row, and nothing is claimed
-    assert r.status_code == 200 and r.json()["threads"] == []
+    r = call(client, "/list", {}, OTHER)  # the other account asks FIRST: refused (not the owner: review M-8), nothing is claimed
+    assert r.status_code == 404
     assert pg_owner.execute("SELECT count(*) FROM basht_threads").fetchone()[0] == 0
     lst = call(client, "/list", {}).json()["threads"]
     assert [(t["tid"], t["legacy"], t["title"]) for t in lst] == [("legacy", True, "المحادثة الأساسية")]
@@ -54,14 +54,20 @@ def test_the_legacy_conversation_is_bound_to_the_approved_owner_only(client, eng
     assert call(client, "/get", {"tid": "legacy"}).status_code == 200
 
 
-def test_without_owner_login_the_legacy_conversation_fails_closed(client, engine, monkeypatch, pg_owner):
+def test_without_owner_login_every_thread_route_fails_closed(client, engine, monkeypatch, pg_owner):
     monkeypatch.delenv("OWNER_ACCESS_CODE")
-    assert call(client, "/list", {}).json()["threads"] == []
-    assert call(client, "/send", {"tid": "legacy", "client_msg_id": K(1), "message": "x"}).status_code == 404
+    for path, body in (("/list", {}), ("/create", {}), ("/send", {"tid": "legacy", "client_msg_id": K(1), "message": "x"})):
+        assert call(client, path, body).status_code == 404, path
     assert pg_owner.execute("SELECT count(*) FROM basht_threads").fetchone()[0] == 0
-    assert engine.count("POST", SEND_RE) == 0
-    t = new_thread(client)  # an ordinary conversation still works
-    assert send(client, t["tid"], K(2)).json()["send"]["state"] == "accepted"
+    assert engine.thread_calls() == []
+
+
+def test_a_second_account_cannot_use_any_thread_route(client, engine, pg_owner):
+    """Review M-8: the conversations live in the OWNER's engine agent; another account with a session is refused everywhere."""
+    for path, body in (("/list", {}), ("/create", {}), ("/send", {"tid": "c" * 32, "client_msg_id": K(1), "message": "x"}),
+                       ("/search", {"q": "x"}), ("/state", {"tids": ["legacy"]}), ("/legacy/reset", {})):
+        assert call(client, path, body, OTHER).status_code == 404, path
+    assert pg_owner.execute("SELECT count(*) FROM basht_threads").fetchone()[0] == 0 and engine.thread_calls() == []
 
 
 def test_an_owner_login_session_account_is_the_one_bound(client, engine, pg_owner):
@@ -70,7 +76,7 @@ def test_an_owner_login_session_account_is_the_one_bound(client, engine, pg_owne
     r = call(client, "/internal/v1/auth/login/code", {"code": "owner-code-0123456789-ABCDEFGHIJKLmnop"}, account=None)
     owner = UUID(r.json()["account_id"])
     pg_owner.execute("INSERT INTO accounts (id, display_name) VALUES (%s, 'later')", (OTHER,))
-    assert call(client, "/list", {}, OTHER).json()["threads"] == []
+    assert call(client, "/list", {}, OTHER).status_code == 404
     assert [t["tid"] for t in call(client, "/list", {}, owner).json()["threads"]] == ["legacy"]
     assert pg_owner.execute("SELECT account_id FROM basht_threads WHERE legacy").fetchall() == [(owner,)]
 
@@ -105,7 +111,8 @@ def test_create_uses_the_date_title_and_is_idempotent_with_a_tid(client, engine,
     a = call(client, "/create", {"tid": tid, "title": "  فواتير   نوفمبر "}).json()
     b = call(client, "/create", {"tid": tid}).json()
     assert a["created"] is True and b["created"] is False and a["thread"]["title"] == "فواتير نوفمبر" == b["thread"]["title"]
-    assert call(client, "/create", {"tid": tid}, OTHER).json()["detail"] == {"code": "tid_taken"}  # another account's id
+    pg_owner.execute("INSERT INTO basht_threads (account_id, id, title) VALUES (%s, %s, 'x')", (OTHER, UUID(hex="e" * 32)))
+    assert call(client, "/create", {"tid": "e" * 32}).json()["detail"] == {"code": "tid_taken"}  # another account's id
     assert call(client, "/create", {"tid": LEGACY_ID.hex}).json()["detail"] == {"code": "tid_taken"}
     assert engine.thread_calls() == []  # a new conversation touches nothing in the engine: it starts on the default model
 
@@ -339,22 +346,51 @@ def resend(client, tid, k, message="مرحبا", account=OWNER):
     return call(client, "/sends/resend", {"tid": tid, "client_msg_id": k, "message": message}, account)
 
 
-def test_resend_from_a_definite_refusal_and_from_unknown(client, engine, pg_owner):
+def test_resend_of_a_definite_refusal_is_a_new_send_that_supersedes_it(client, engine, pg_owner):
+    """Review I-1: after a definite refusal nothing reached the gateway, so the owner's resend is a NEW send (a new id derived from
+    the refused one, through the ordinary send route); the refused row is superseded. A repeated click never dispatches twice."""
     t = new_thread(client)
     engine.on("POST", SEND_RE, lambda c: (409, {"ok": False, "error": "busy", "busyThread": "legacy"}))
     s = send(client, t["tid"], K(1)).json()["send"]
-    assert s["state"] == "rejected" and s["refusal"] == "busy" and s["busy_thread"] == "legacy"
+    assert s["state"] == "rejected" and s["refusal"] == "busy" and s["busy_thread"] == "legacy" and "resend_until" in s
+    engine.on("POST", SEND_RE, engine.accept)
     r = resend(client, t["tid"], K(1)).json()
-    assert r["resent"] is True and r["send"]["state"] == "accepted"
-    rc = next(c for c in engine.calls if c["path"].endswith("/resend"))
-    assert rc["path"] == f"/threads/{t['tid']}/sends/{K(1)}/resend"
-    assert rc["body"]["previousRefusal"] == "busy" and rc["body"]["sessionSha256"] is None and "clientMsgId" not in rc["body"]
-    assert rc["body"]["originalAt"] == int(row(pg_owner, K(1))["created_at"].timestamp() * 1000)
-    # from unknown
+    k2 = str(bt.successor(UUID(K(1))))
+    assert r["resent"] is True and r["send"] == {**r["send"], "client_msg_id": k2, "state": "accepted", "supersedes": K(1), "run_id": k2}
+    sends = [c for c in engine.calls if c["path"].endswith("/send")]
+    assert [c["body"]["clientMsgId"] for c in sends] == [K(1), k2]  # the ordinary send route, never /resend
+    assert engine.count("POST", r"/threads/[^/]+/sends/[^/]+/resend") == 0
+    old = call(client, "/sends/status", {"tid": t["tid"], "client_msg_id": K(1)}).json()["send"]
+    assert old["state"] == "superseded" and old["superseded_by"] == k2 and "resend_until" not in old
+    again = resend(client, t["tid"], K(1)).json()
+    assert again["existing"] is True and again["send"]["client_msg_id"] == k2 and len([c for c in engine.calls if c["path"].endswith("/send")]) == 2
+    assert send(client, t["tid"], K(1)).json()["send"]["state"] == "superseded"  # the old id stays answered, never re-sent
+
+
+def test_resend_of_an_unknown_send_uses_its_own_id(client, engine, pg_owner):
+    t = new_thread(client)
     engine.on("POST", SEND_RE, no_answer)
     send(client, t["tid"], K(2))
     assert resend(client, t["tid"], K(2)).json()["send"]["state"] == "accepted"
-    assert engine.count("POST", r"/threads/[^/]+/sends/[^/]+/resend") == 2
+    rc = next(c for c in engine.calls if c["path"].endswith("/resend"))
+    assert rc["path"] == f"/threads/{t['tid']}/sends/{K(2)}/resend" and "clientMsgId" not in rc["body"] and "previousRefusal" not in rc["body"]
+    assert rc["body"]["originalAt"] == int(row(pg_owner, K(2))["created_at"].timestamp() * 1000)
+    assert pg_owner.execute("SELECT attempt FROM basht_sends WHERE client_msg_id = %s", (UUID(K(2)),)).fetchone()[0] == 2
+
+
+def test_a_refused_resend_of_an_unknown_send_keeps_it_unknown(client, engine, pg_owner):
+    """Review I-2: the original may have been delivered; a definite refusal of the RESEND does not change that, and the legacy
+    reset stays blocked."""
+    call(client, "/list", {})
+    engine.on("POST", SEND_RE, no_answer)
+    send(client, "legacy", K(2))
+    engine.on("POST", r"/threads/(?P<tid>[^/]+)/sends/(?P<k>[^/]+)/resend", lambda c: (503, {"ok": False, "error": "busy_unknown"}))
+    r = resend(client, "legacy", K(2)).json()
+    assert r["resent"] is False and r["send"]["state"] == "unknown" and r["send"]["resend_refusal"] == "busy_unknown"
+    assert row(pg_owner, K(2))["state"] == "unknown" and row(pg_owner, K(2))["refusal"] is None
+    engine.on("POST", r"/threads/legacy/reset", lambda c: (200, {"ok": True, "at": 1, "earlier": True}))
+    assert call(client, "/legacy/reset", {}).json()["detail"] == {"code": "unresolved_sends"}
+    assert engine.count("POST", r"/threads/legacy/reset") == 0
 
 
 def test_resend_refusals_call_nothing(client, engine, pg_owner):
@@ -373,15 +409,73 @@ def test_resend_refusals_call_nothing(client, engine, pg_owner):
     assert engine.count("POST", r"/threads/[^/]+/sends/[^/]+/resend") == 0
 
 
-def test_an_engine_resend_refusal_puts_the_row_back(client, engine, pg_owner):
+def test_a_final_engine_resend_refusal_closes_the_resend_for_good(client, engine, pg_owner):
+    """Review I-1: an unknown send the engine cannot reconcile (no record, no session hash) answers session_changed: the row stays
+    unknown, and that resend is never offered again (resend_closed), nor sent again."""
     t = new_thread(client)
-    engine.on("POST", SEND_RE, lambda c: (409, {"ok": False, "error": "busy"}))
+    engine.on("POST", SEND_RE, no_answer)
     send(client, t["tid"], K(1))
-    engine.on("POST", r"/threads/(?P<tid>[^/]+)/sends/(?P<k>[^/]+)/resend", lambda c: (409, {"ok": False, "error": "resend_not_allowed", "reason": "session_changed"}))
+    rx = r"/threads/(?P<tid>[^/]+)/sends/(?P<k>[^/]+)/resend"
+    engine.on("POST", rx, lambda c: (409, {"ok": False, "error": "resend_not_allowed", "reason": "session_changed"}))
     assert resend(client, t["tid"], K(1)).json()["detail"] == {"code": "resend_not_allowed", "reason": "session_changed"}
-    assert (row(pg_owner, K(1))["state"], row(pg_owner, K(1))["refusal"]) == ("rejected", "busy")
-    engine.on("POST", r"/threads/(?P<tid>[^/]+)/sends/(?P<k>[^/]+)/resend", lambda c: (502, {"ok": False, "error": "outcome_unknown"}))
-    assert resend(client, t["tid"], K(1)).json()["send"]["state"] == "unknown"
+    st = call(client, "/sends/status", {"tid": t["tid"], "client_msg_id": K(1)}).json()["send"]
+    assert st["state"] == "unknown" and st["resend_closed"] == "session_changed" and "resend_until" not in st
+    assert resend(client, t["tid"], K(1)).json()["detail"] == {"code": "resend_not_allowed", "reason": "closed"}
+    assert engine.count("POST", rx) == 1
+    # a transient engine answer leaves it open
+    send(client, t["tid"], K(2))
+    engine.on("POST", rx, lambda c: (409, {"ok": False, "error": "resend_not_allowed", "reason": "reconcile_incomplete"}))
+    resend(client, t["tid"], K(2))
+    assert "resend_until" in call(client, "/sends/status", {"tid": t["tid"], "client_msg_id": K(2)}).json()["send"]
+
+
+def test_an_already_received_resend_is_reconciled(client, engine, pg_owner):
+    t = new_thread(client)
+    engine.on("POST", SEND_RE, no_answer)
+    send(client, t["tid"], K(1))
+    engine.on("POST", r"/threads/(?P<tid>[^/]+)/sends/(?P<k>[^/]+)/resend", lambda c: (409, {"ok": False, "error": "resend_not_allowed", "reason": "already_received"}))
+    engine.on("GET", r"/threads/(?P<tid>[^/]+)/sends/(?P<k>[^/?]+)\?since=\d+", lambda c: (200, {"ok": True, "found": True, "complete": True, "wait": "ok", "boot": BOOT2}))
+    r = resend(client, t["tid"], K(1)).json()
+    assert r["send"]["state"] == "accepted" and r["send"]["reason"] == "already_received" and row(pg_owner, K(1))["engine_boot"] == BOOT2
+
+
+def test_a_late_answer_of_the_original_call_never_touches_the_resend(client, engine, pg_owner):
+    """Review I-3: original stalls -> stale -> unknown -> resend reserved (attempt 2) -> the original finally answers busy: the row
+    is untouched; the resend's 202 is recorded as accepted."""
+    import threading
+    t = new_thread(client)
+    gate, out = threading.Event(), {}
+
+    def slow(c):
+        gate.wait(10)
+        return 409, {"ok": False, "error": "busy"}
+    engine.on("POST", SEND_RE, slow)
+    th = threading.Thread(target=lambda: out.setdefault("r", send(TestClient(app), t["tid"], K(3)).json()))
+    th.start()
+    for _ in range(100):
+        if row(pg_owner, K(3)):
+            break
+        __import__("time").sleep(0.02)
+    age_send(pg_owner, K(3))
+
+    def resend_answer(c):
+        gate.set()
+        th.join(10)  # the original's late "busy" is written (or not) BEFORE this resend answers
+        return engine.accept(c, k=c["m"]["k"], resent=True)
+    engine.on("POST", r"/threads/(?P<tid>[^/]+)/sends/(?P<k>[^/]+)/resend", resend_answer)
+    r = resend(client, t["tid"], K(3)).json()
+    assert out["r"]["send"]["state"] in ("unknown", "reserved")  # what the original saw: never rejected over the resend
+    assert r["send"]["state"] == "accepted" and row(pg_owner, K(3))["state"] == "accepted" and row(pg_owner, K(3))["refusal"] is None
+
+
+def test_the_send_call_has_an_overall_deadline(client, engine, pg_owner, monkeypatch):
+    t = new_thread(client)
+    monkeypatch.setattr(bt, "SEND_DEADLINE", 0.3)
+    engine.on("POST", SEND_RE, lambda c: (__import__("time").sleep(1.0), engine.accept(c))[1])
+    started = __import__("time").monotonic()
+    assert send(client, t["tid"], K(1)).json()["send"]["state"] == "unknown"
+    assert __import__("time").monotonic() - started < 0.9
+    assert bt.SEND_DEADLINE < bt.RESERVE_STALE.total_seconds()
 
 
 def test_abandon(client, engine, pg_owner):
@@ -448,7 +542,8 @@ def test_history_state_search_model_restore_through_owned_tids(client, engine, p
     call(client, "/list", {})
     t, hidden = new_thread(client), new_thread(client)
     pg_owner.execute("UPDATE basht_threads SET hidden_at = now() WHERE id = %s", (UUID(hex=hidden["tid"]),))
-    other = new_thread(client, OTHER)
+    other = {"tid": "f" * 32}
+    pg_owner.execute("INSERT INTO basht_threads (account_id, id, title) VALUES (%s, %s, 'other')", (OTHER, UUID(hex=other["tid"])))
     engine.on("GET", r"/threads/(?P<tid>[^/]+)/history\?limit=50", lambda c: (200, FIXTURE["cases"]["history.rows"]["body"]))
     h = call(client, "/history", {"tid": t["tid"]}).json()
     run = FIXTURE["cases"]["history.rows"]["body"]["messages"][0]["runId"]
@@ -699,3 +794,59 @@ def test_a_reset_waits_for_a_reservation_in_progress_and_then_sees_it(client, en
     r.join(20)
     assert out["r"].json()["detail"] == {"code": "unresolved_sends"}
     assert engine.count("POST", r"/threads/legacy/reset") == 0
+
+
+# ── review minors ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
+def test_a_crafted_cursor_is_400(engine):
+    import base64
+    c = TestClient(app, raise_server_exceptions=False)
+    for j in ({"b": "active", "t": "2024-01-01T00:00:00+00:00", "i": 5}, [1], {"b": "active", "t": 5, "i": "x"}, "x"):
+        cur = base64.urlsafe_b64encode(json.dumps(j).encode()).decode()
+        r = call(c, "/list", {"tab": "active", "cursor": cur})
+        assert r.status_code == 400 and r.json()["detail"]["reason"] == "bad_cursor", j
+
+
+def test_a_bare_400_bad_request_is_unknown_a_validation_one_is_definite(client, engine, pg_owner):
+    """Review M-7: the engine router's catch-all answers a bare 400 bad_request for any error it caught (not proof of "not sent")."""
+    t = new_thread(client)
+    engine.on("POST", SEND_RE, lambda c: (400, {"ok": False, "error": "bad_request"}))
+    assert send(client, t["tid"], K(1)).json()["send"]["state"] == "unknown"
+    engine.on("POST", SEND_RE, lambda c: (400, {"ok": False, "error": "bad_request", "reason": "bad_message"}))
+    assert send(client, t["tid"], K(2)).json()["send"]["state"] == "rejected"
+
+
+def test_history_bad_cursor_is_400(client, engine):
+    t = new_thread(client)
+    engine.on("GET", r"/threads/(?P<tid>[^/]+)/history\?limit=50&before=.*", lambda c: (400, {"ok": False, "error": "bad_request", "reason": "bad_cursor"}))
+    r = call(client, "/history", {"tid": t["tid"], "before": "abcdefgh"})
+    assert r.status_code == 400 and r.json()["detail"] == {"code": "bad_request", "reason": "bad_cursor"}
+
+
+def test_legacy_new_with_the_flag_on_and_an_unreadable_status_is_503(client, engine):
+    """Review M-1: never fail open into a legacy reset while threads may be on."""
+    from app import basht_chat as bc
+    engine.on("GET", r"/status", no_answer)
+    engine.on("POST", r"/new", lambda c: (200, {"ok": True, "at": 1, "earlier": False}))
+    bc.reset_limits()
+    r = call(client, "/internal/v1/basht/new", {}, account=None)
+    assert r.status_code == 503 and r.json()["detail"] == {"code": "basht_unavailable"} and engine.count("POST", r"/new") == 0
+
+
+def test_events_carry_a_thread_only_for_the_owners_visible_conversations(client, engine, pg_owner):
+    t, h = new_thread(client), new_thread(client)
+    pg_owner.execute("UPDATE basht_threads SET hidden_at = now() WHERE id = %s", (UUID(hex=h["tid"]),))
+    evs = [{"id": i + 1, "type": "chat.final", "at": 1, "thread": x} for i, x in enumerate([t["tid"], h["tid"], "a" * 32])]
+    engine.on("GET", r"/events\?after=0", lambda c: (200, {"ok": True, "epoch": "abcdef", "latest": 3, "events": evs}))
+    got = [e["thread"] for e in call(client, "/internal/v1/basht/events", {}).json()["events"]]
+    assert got == [t["tid"], "unknown", "unknown"]
+    assert [e["thread"] for e in call(client, "/internal/v1/basht/events", {}, OTHER).json()["events"]] == ["unknown"] * 3
+
+
+def test_the_scoped_transactions_are_read_committed(engine, pg_owner, monkeypatch):
+    seen = []
+    orig = bt._lock
+    monkeypatch.setattr(bt, "_lock", lambda conn, ns, a: (seen.append(conn.execute("SHOW transaction_isolation").fetchone()[0]), orig(conn, ns, a)))
+    c = TestClient(app)
+    t = new_thread(c)
+    send(c, t["tid"], K(1))
+    assert seen and set(seen) == {"read committed"}

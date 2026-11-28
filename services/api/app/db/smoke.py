@@ -53,7 +53,7 @@ EXPECTED_UPDATABLE_SESSION_COLUMNS = {"revoked_at", "last_seen_at"}
 EXPECTED_UPDATABLE_COLUMNS: dict[str, set[str]] = {
     "sessions": EXPECTED_UPDATABLE_SESSION_COLUMNS,
     "basht_threads": {"title", "title_source", "pinned_at", "archived_at", "hidden_at", "last_activity_at", "last_read_at", "version"},
-    "basht_sends": {"state", "run_id", "engine_boot", "refusal", "engine_session_sha256", "updated_at"},
+    "basht_sends": {"state", "run_id", "engine_boot", "refusal", "engine_session_sha256", "attempt", "resend_closed", "updated_at"},
 }
 # (row-level security enabled, FORCEd). FORCE is deliberately absent on accounts/sessions: their only cross-scope reader is the
 # SECURITY DEFINER session lookup, which runs as the owner and would be filtered to nothing under FORCE.

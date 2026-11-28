@@ -156,3 +156,28 @@ def test_the_api_paths_it_calls_exist_in_the_engine_contract():
             ("POST", "/threads/T/restore"), ("POST", "/threads/legacy/reset"), ("POST", "/threads/search"), ("GET", "/threads/T/model"),
             ("POST", "/threads/T/model")}
     assert used <= recorded, used - recorded
+
+
+def test_review_i1_a_refused_send_cannot_be_resent_with_its_id_but_a_new_id_goes_through():
+    """Recorded from the real engine router (7fc95c5): after `busy` in a conversation with turns, the same-id resend with no session
+    hash (the API never has one for a refused send) is session_changed: that is why the API resends a definite refusal as a NEW send.
+    The successor through the ordinary send route is accepted. An unknown id the engine has no record of is closed the same way."""
+    busy = CASES["review.busy_then_send"]
+    assert bt.classify_send(bt.Answer(busy["status"], busy["body"]), busy["request"]["body"]["clientMsgId"], A).state == "rejected"
+    r = CASES["review.resend_after_busy_null_hash"]
+    assert (r["status"], r["body"]["error"], r["body"]["reason"]) == (409, "resend_not_allowed", "session_changed")
+    assert r["body"]["reason"] in bt.FINAL_RESEND_REASONS
+    n = CASES["review.successor_send"]
+    assert bt.classify_send(bt.Answer(n["status"], n["body"]), n["request"]["body"]["clientMsgId"], A).state == "accepted"
+    u = CASES["review.resend_unknown_no_record_null_hash"]
+    assert u["body"]["reason"] in bt.FINAL_RESEND_REASONS
+
+
+def test_every_bad_request_reason_the_api_trusts_is_one_the_engine_emits():
+    """Review M-7: a 400 bad_request is definite only with a reason of the engine's send/resend validation."""
+    import re as _re
+    recorded = {c["body"].get("reason") for c in CASES.values() if isinstance(c["body"], dict) and c["body"].get("error") == "bad_request"}
+    assert recorded <= set(bt.BAD_REQUEST_REASONS)
+    assert bt.classify_send(bt.Answer(400, {"ok": False, "error": "bad_request"}), K1, A).state == "unknown"
+    assert bt.classify_send(bt.Answer(400, {"ok": False, "error": "bad_request", "reason": "bad_message"}), K1, A).state == "rejected"
+    assert all(_re.fullmatch(r"[a-z_]+", x) for x in bt.BAD_REQUEST_REASONS)

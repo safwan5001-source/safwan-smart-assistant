@@ -217,6 +217,37 @@ await record("resend.busy", "409 busy on resend (the cap)", { before: (b) => { b
   } finally { await b.close(); }
 }
 
+// ── review I-1: why the API resends a DEFINITE refusal as a new send (new id) rather than through the resend route ──
+{
+  // a conversation that already has turns; the send is refused by the cap (busy: the bridge never records the id)
+  const b = await bridge();
+  try {
+    b.link.sessions[QA] = { key: QA, sessionId: "sid-1" };
+    b.link.active = [`agent:main:app:owner:${B}`];
+    const s = await b.call(...send(A, K(1)));
+    b.link.active = [];
+    const body = { message: "hello", originalAt: NOW - 60_000, sessionSha256: null, previousRefusal: "busy" };
+    const r = await b.call("POST", `/threads/${A}/sends/${K(1)}/resend`, body);
+    cases["review.busy_then_send"] = { note: "send refused busy in a conversation with turns", request: { method: "POST", path: `/threads/${A}/send`, body: { message: "hello", clientMsgId: K(1) } }, status: s.status, body: s.body };
+    cases["review.resend_after_busy_null_hash"] = { note: "then the same-id resend with no session hash (the API has none for a refused send): session_changed, never accepted",
+      request: { method: "POST", path: `/threads/${A}/sends/${K(1)}/resend`, body }, status: r.status, body: r.body };
+    const n = await b.call(...send(A, K(2)));
+    cases["review.successor_send"] = { note: "the path the API takes instead: a NEW id through the ordinary send route: 202",
+      request: { method: "POST", path: `/threads/${A}/send`, body: { message: "hello", clientMsgId: K(2) } }, status: n.status, body: n.body };
+  } finally { await b.close(); }
+}
+{
+  // an unknown send after a bridge restart (no record of the id), existing session, no hash: the engine cannot tell -> closed for good
+  const b = await bridge();
+  try {
+    b.link.sessions[QA] = { key: QA, sessionId: "sid-1" };
+    const body = { message: "hello", originalAt: NOW - 60_000, sessionSha256: null };
+    const r = await b.call("POST", `/threads/${A}/sends/${K(3)}/resend`, body);
+    cases["review.resend_unknown_no_record_null_hash"] = { note: "unknown id, no bridge record, no hash, existing session: session_changed (final for that id)",
+      request: { method: "POST", path: `/threads/${A}/sends/${K(3)}/resend`, body }, status: r.status, body: r.body };
+  } finally { await b.close(); }
+}
+
 // ── runs ──
 const ev = (b, p) => b.writeLink.emit("chat", { runId: K(1), sessionKey: QA, ...p });
 async function runCase(name, note, fn) {
