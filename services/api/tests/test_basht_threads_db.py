@@ -351,9 +351,12 @@ def test_a_successor_needs_its_superseded_send(accounts, pg_app):
     accounts.execute("UPDATE basht_sends SET state = 'superseded' WHERE client_msg_id = %s", (k,))
     with pytest.raises(psycopg.errors.CheckViolation):  # another conversation
         send_row(pg_app, OWNER, other, supersedes=k)
-    send_row(pg_app, OWNER, tid, supersedes=k)
-    with pytest.raises(psycopg.errors.UniqueViolation):  # one successor only
+    with pytest.raises(psycopg.errors.CheckViolation):  # round-2 M-a: a successor with a NEW created_at would extend the 24 h window
         send_row(pg_app, OWNER, tid, supersedes=k)
+    root_at = accounts.execute("SELECT created_at FROM basht_sends WHERE client_msg_id = %s", (k,)).fetchone()[0]
+    send_row(pg_app, OWNER, tid, supersedes=k, created_at=root_at)
+    with pytest.raises(psycopg.errors.UniqueViolation):  # one successor only
+        send_row(pg_app, OWNER, tid, supersedes=k, created_at=root_at)
 
 
 # ── the migration itself: idempotent, additive, upgrade from 0006, locks ─────────────────────────────────────────────────────
@@ -534,3 +537,27 @@ def test_concurrent_unhide_and_insert_at_the_last_slot_never_exceed_the_limit(pg
         c2.close()
     assert out["2"] == "limit"
     assert accounts.execute("SELECT count(*) FROM basht_threads WHERE NOT legacy AND hidden_at IS NULL").fetchone()[0] == 500
+
+
+def test_a_non_unique_index_of_the_same_name_is_refused_by_the_shape_check():
+    """Round-2 M-i: IF NOT EXISTS skips an existing index of the same name; only the shape check can notice it is not unique."""
+    gen = pg_support.fresh_database(pg_support.admin_url())
+    dsn = next(gen)
+    try:
+        with psycopg.connect(dsn, autocommit=True) as c:
+            _migrate_until(c, "0006")
+            with c.transaction():
+                c.execute((MIGRATIONS_DIR / "0007_basht_threads.sql").read_bytes())  # applied by hand, NOT recorded
+                c.execute("DROP INDEX basht_sends_successor")
+                c.execute("CREATE INDEX basht_sends_successor ON basht_sends (account_id, supersedes)")
+            with pytest.raises(psycopg.errors.RaiseException, match="indexes"):
+                migrate(c)
+    finally:
+        next(gen, None)
+
+
+def test_the_owner_account_function_is_the_owner_rule(accounts, pg_app):
+    assert pg_app.execute("SELECT basht_owner_account()").fetchone()[0] == OWNER == accounts.execute("SELECT auth_ensure_owner()").fetchone()[0]
+    accounts.execute("UPDATE accounts SET disabled_at = now()")
+    assert pg_app.execute("SELECT basht_owner_account()").fetchone()[0] is None
+    assert accounts.execute("SELECT count(*) FROM accounts").fetchone()[0] == 2  # it never creates one

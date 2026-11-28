@@ -25,6 +25,17 @@ $$;
 REVOKE ALL ON FUNCTION basht_is_owner(uuid) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION basht_is_owner(uuid) TO safwan_app;
 
+-- The approved owner account itself (the same rule; NULL when there is none), for the ONE caller that has no account of its own:
+-- the web notify loop reading the event feed (round-2 review I-A). Read-only and creates nothing, unlike auth_ensure_owner(), which
+-- already hands the runtime role the same id after an owner login.
+CREATE OR REPLACE FUNCTION basht_owner_account() RETURNS uuid
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $$
+  SELECT a.id FROM public.accounts a WHERE a.disabled_at IS NULL ORDER BY a.created_at, a.id LIMIT 1
+$$;
+REVOKE ALL ON FUNCTION basht_owner_account() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION basht_owner_account() TO safwan_app;
+
 -- One row per conversation of an account. The engine key of a conversation is built from `id` alone (agent:main:app:owner:<id hex>),
 -- which carries no account: `id` is therefore unique across ALL accounts, so one engine conversation has exactly one owner.
 -- The legacy conversation is the one row with legacy = true and the fixed id 6c656761-6379-4000-8000-000000000000 ("legacy").
@@ -227,14 +238,16 @@ CREATE OR REPLACE TRIGGER basht_sends_transition
   FOR EACH ROW EXECUTE FUNCTION basht_sends_transition();
 
 -- A send that supersedes another is the owner's resend of a DEFINITE refusal: the replaced row must be this account's, of the
--- same conversation and body, and already marked superseded (in the same transaction). Runs as the caller, under RLS.
+-- same conversation and body, already marked superseded (in the same transaction), and the successor keeps its created_at, so a
+-- chain of resends never extends the 24 h window of the original message (round-2 review M-a). Runs as the caller, under RLS.
 CREATE OR REPLACE FUNCTION basht_sends_successor() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
 AS $$
 BEGIN
   IF NEW.supersedes IS NOT NULL AND NOT EXISTS (
        SELECT 1 FROM public.basht_sends o WHERE o.account_id = NEW.account_id AND o.client_msg_id = NEW.supersedes
-          AND o.state = 'superseded' AND o.thread_id = NEW.thread_id AND o.body_sha256 = NEW.body_sha256) THEN
+          AND o.state = 'superseded' AND o.thread_id = NEW.thread_id AND o.body_sha256 = NEW.body_sha256
+          AND o.created_at = NEW.created_at) THEN
     RAISE EXCEPTION 'a successor needs its superseded send' USING ERRCODE = 'check_violation', CONSTRAINT = 'basht_sends_successor';
   END IF;
   RETURN NEW;
@@ -274,5 +287,14 @@ BEGIN
         'basht_sends_thread_fkey', 'basht_sends_supersedes_fkey', 'basht_sends_run_state', 'basht_sends_refusal_state',
         'basht_sends_attempt_check', 'basht_sends_resend_closed_check')) <> 24 THEN
     RAISE EXCEPTION 'basht_threads / basht_sends exist without their constraints: refusing';
+  END IF;
+  -- and their indexes (the unique ones by uniqueness too: one legacy row, one successor per send)
+  IF (SELECT count(*) FROM pg_index i JOIN pg_class x ON x.oid = i.indexrelid
+       WHERE i.indrelid IN ('public.basht_threads'::regclass, 'public.basht_sends'::regclass)
+         AND (x.relname, i.indisunique) IN (('basht_threads_pkey', true), ('basht_threads_id_key', true), ('basht_threads_single_legacy', true),
+              ('basht_threads_active', false), ('basht_threads_pinned', false), ('basht_threads_archived', false), ('basht_threads_hidden', false),
+              ('basht_threads_created', false), ('basht_sends_pkey', true), ('basht_sends_client_msg_id_key', true), ('basht_sends_run', true),
+              ('basht_sends_successor', true), ('basht_sends_thread', false), ('basht_sends_open', false))) <> 14 THEN
+    RAISE EXCEPTION 'basht_threads / basht_sends exist without their indexes: refusing';
   END IF;
 END $$;

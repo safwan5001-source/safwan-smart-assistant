@@ -158,7 +158,7 @@ openssl rand -hex 32 | pbcopy        openssl rand -hex 32 | xclip -selection cli
 |---|---|
 | لقطات الـvolume | **يومي** (يُحتفظ 6 أيام) + يدوي قبل كل ترحيل |
 | PITR | **مؤجَّل** (bucket + نقل صادر، ويشترط صورة بلا تثبيت minor) — عند وجود بيانات حقيقية |
-| HA / PgBouncer | **مؤجَّلان** |
+| HA / PgBouncer | **مؤجَّلان** — قيد صارم عند إضافته: لا وضع `pool_mode=transaction` لاتصال الـAPI، لأن `/threads/legacy/reset` (الدفعة 4) يمسك قفلًا استشاريًا على مستوى الجلسة عبر نداء المحرك؛ اتصال مباشر أو وضع `session` فقط (`docs/BASHT-B4-2-API.md` §7.1) |
 | نسخة منطقية `pg_dump` | شهريًا وقبل كل ترحيل (TCP proxy مؤقت أو خدمة مجدولة لاحقًا) |
 
 **الاستعادة من لقطة:** Backups ← Restore ← volume جديد باسم التاريخ ويبقى القديم ← راجع التغييرات المعلّقة ← Deploy، ثم `smoke`.

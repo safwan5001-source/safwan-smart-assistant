@@ -877,3 +877,157 @@ def test_a_late_accept_of_the_original_call_is_not_written_over_the_resend_attem
     r = resend(client, t["tid"], K(4)).json()
     assert seen["row"]["state"] == "reserved" and seen["row"]["run_id"] is None
     assert r["send"]["state"] == "unknown"
+
+
+# ── round-2 review (0091f66) ──────────────────────────────────────────────────────────────────────────────────────────────────
+def test_the_event_feed_without_an_account_is_filtered_for_the_approved_owner(client, engine, pg_owner, monkeypatch):
+    """I-A: the web notify loop calls /events with no account: the feed's thread is the OWNER's visible conversation or "unknown";
+    never another account's; no owner resolvable = "unknown"."""
+    t, h = new_thread(client), new_thread(client)
+    pg_owner.execute("UPDATE basht_threads SET hidden_at = now() WHERE id = %s", (UUID(hex=h["tid"]),))
+    other = "f" * 32
+    pg_owner.execute("INSERT INTO basht_threads (account_id, id, title) VALUES (%s, %s, 'x')", (OTHER, UUID(hex=other)))
+    call(client, "/list", {})
+    evs = [{"id": i + 1, "type": "chat.final", "at": 1, "thread": x} for i, x in enumerate([t["tid"], h["tid"], other, "legacy"])]
+    engine.on("GET", r"/events\?after=0", lambda c: (200, {"ok": True, "epoch": "abcdef", "latest": 4, "events": evs}))
+    feed = lambda acct=None: [e["thread"] for e in call(client, "/internal/v1/basht/events", {}, acct).json()["events"]]  # noqa: E731
+    assert feed() == [t["tid"], "unknown", "unknown", "legacy"]
+    assert feed(OTHER) == ["unknown"] * 4  # an explicit account is filtered for that account, never for the owner
+    monkeypatch.delenv("OWNER_ACCESS_CODE")
+    assert feed() == ["unknown"] * 4
+    monkeypatch.setenv("OWNER_ACCESS_CODE", "owner-code-0123456789-ABCDEFGHIJKLmnop")
+    pg_owner.execute("UPDATE accounts SET disabled_at = now()")
+    assert feed() == ["unknown"] * 4
+
+
+@pytest.mark.parametrize("path", ["new", "same"])
+def test_a_resend_whose_outcome_cannot_be_written_still_answers(client, engine, pg_owner, monkeypatch, path):
+    """I-B: the engine accepted; a database error while recording must not become a 503 for a message that WAS sent."""
+    t = new_thread(client)
+    engine.on("POST", SEND_RE, (lambda c: (409, {"ok": False, "error": "busy"})) if path == "new" else no_answer)
+    send(client, t["tid"], K(1))
+    engine.on("POST", SEND_RE, engine.accept)
+    import psycopg
+    real = bt._record
+    monkeypatch.setattr(bt, "_record", lambda *a, **kw: (_ for _ in ()).throw(psycopg.OperationalError("db gone")))
+    r = resend(client, t["tid"], K(1))
+    monkeypatch.setattr(bt, "_record", real)
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert j["recorded"] is False and j["resent"] is True and j["send"]["state"] == "accepted"
+    if path == "new":
+        assert j["send"]["client_msg_id"] == str(bt.successor(UUID(K(1))))
+
+
+def test_a_chain_of_resends_never_extends_the_24h_window(client, engine, pg_owner):
+    """M-a: the successor keeps the original message's created_at (API and trigger)."""
+    t = new_thread(client)
+    engine.on("POST", SEND_RE, lambda c: (409, {"ok": False, "error": "busy"}))
+    send(client, t["tid"], K(1))
+    pg_owner.execute("UPDATE basht_sends SET created_at = now() - interval '23 hours 59 minutes' WHERE client_msg_id = %s", (UUID(K(1)),))
+    s1 = resend(client, t["tid"], K(1)).json()["send"]
+    assert s1["state"] == "rejected"  # the successor was refused too
+    assert row(pg_owner, s1["client_msg_id"])["created_at"] == row(pg_owner, K(1))["created_at"]
+    pg_owner.execute("UPDATE basht_sends SET created_at = created_at - interval '2 minutes'")  # time passes for both
+    engine.on("POST", SEND_RE, engine.accept)
+    r = resend(client, t["tid"], s1["client_msg_id"])
+    assert r.json()["detail"] == {"code": "resend_not_allowed", "reason": "window"}
+    assert engine.count("POST", SEND_RE) == 2
+
+
+def test_a_taken_successor_id_is_refused_and_the_refused_send_stays(client, engine, pg_owner):
+    """M-b (probe P1): the derived id is already another send's: 409 successor_taken, nothing superseded, nothing sent."""
+    t = new_thread(client)
+    engine.on("POST", SEND_RE, lambda c: (409, {"ok": False, "error": "busy"}))
+    send(client, t["tid"], K(1))
+    engine.on("POST", SEND_RE, engine.accept)
+    send(client, t["tid"], str(bt.successor(UUID(K(1)))), "other text")
+    n = engine.count("POST", SEND_RE)
+    for _ in range(2):
+        r = resend(client, t["tid"], K(1))
+        assert r.status_code == 409 and r.json()["detail"] == {"code": "resend_not_allowed", "reason": "successor_taken"}
+    assert row(pg_owner, K(1))["state"] == "rejected" and engine.count("POST", SEND_RE) == n
+
+
+def test_the_database_window_refusal_is_a_window_answer(client, engine, pg_owner, monkeypatch):
+    """M-e: the app clock allows (here: a wider window), the database's 24 h rule refuses: 409 window, not 503; row unchanged."""
+    t = new_thread(client)
+    engine.on("POST", SEND_RE, no_answer)
+    send(client, t["tid"], K(1))
+    pg_owner.execute("UPDATE basht_sends SET created_at = now() - interval '25 hours' WHERE client_msg_id = %s", (UUID(K(1)),))
+    monkeypatch.setattr(bt, "RESEND_WINDOW", bt.RESEND_WINDOW * 2)
+    r = resend(client, t["tid"], K(1))
+    assert r.status_code == 409 and r.json()["detail"] == {"code": "resend_not_allowed", "reason": "window"}
+    assert row(pg_owner, K(1))["state"] == "unknown"
+
+
+def test_the_attempt_cap_is_a_refusal(client, engine, pg_owner):
+    """M-f: at the column's cap the resend is refused (409 attempts), never a 503."""
+    t = new_thread(client)
+    pg_owner.execute("INSERT INTO basht_sends (account_id, client_msg_id, thread_id, body_sha256, state, attempt) VALUES (%s, %s, %s, %s, 'unknown', 1000)",
+                     (OWNER, UUID(K(1)), UUID(hex=t["tid"]), bt.body_sha256(t["tid"], "مرحبا", [])))
+    r = resend(client, t["tid"], K(1))
+    assert r.status_code == 409 and r.json()["detail"] == {"code": "resend_not_allowed", "reason": "attempts"}
+
+
+def test_a_reservation_is_stamped_with_its_real_time(client, engine, pg_owner, monkeypatch):
+    """M-g: updated_at is when the row was reserved, not when its transaction began (the stale bound counts from it)."""
+    import time
+    t = new_thread(client)
+    mark = {}
+
+    def slow():
+        time.sleep(0.4)
+        mark["t"] = time.time()
+    monkeypatch.setitem(bt._hooks, "before_reserve", slow)
+    send(client, t["tid"], K(1))
+    at = pg_owner.execute("SELECT extract(epoch FROM updated_at) FROM basht_sends WHERE client_msg_id = %s", (UUID(K(1)),)).fetchone()[0]
+    # accepted afterwards: updated_at moved on again; the reservation itself must not be stamped before the 0.4 s wait
+    assert float(at) >= mark["t"] - 0.05
+    monkeypatch.setitem(bt._hooks, "after_reserve", lambda: mark.setdefault("row", pg_owner.execute(
+        "SELECT extract(epoch FROM updated_at) FROM basht_sends WHERE client_msg_id = %s", (UUID(K(2)),)).fetchone()[0]))
+    mark.pop("t")
+    send(client, t["tid"], K(2))
+    assert float(mark["row"]) >= mark["t"] - 0.05
+
+
+def test_a_failed_unlock_never_masks_the_reset_result(client, engine, pg_owner, monkeypatch):
+    """M-h: the reset's connection dies while it holds the lock (the server releases the lock): the engine's answer still stands."""
+    call(client, "/list", {})
+    engine.on("POST", r"/threads/legacy/reset", lambda c: (200, {"ok": True, "at": 5, "earlier": False}))
+    monkeypatch.setitem(bt._hooks, "reset_locked", lambda: pg_owner.execute(
+        "SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND classid = %s", (bt.LOCK_LEGACY_RESET,)))
+    assert call(client, "/legacy/reset", {}).json() == {"at": 5, "earlier": False}
+    monkeypatch.delitem(bt._hooks, "reset_locked")
+    assert send(client, "legacy", K(7)).json()["send"]["state"] == "accepted"  # the lock is gone
+
+
+def test_an_existing_successor_is_read_with_the_stale_rule(engine, pg_owner):
+    """M-i: a successor that crashed before its dispatch is shown `unknown` once stale, like every other read (never `reserved`)."""
+    client = TestClient(app, raise_server_exceptions=False)
+    t = new_thread(client)
+    engine.on("POST", SEND_RE, lambda c: (409, {"ok": False, "error": "busy"}))
+    send(client, t["tid"], K(1))
+    bt._hooks["after_reserve"] = lambda: (_ for _ in ()).throw(RuntimeError("crash"))
+    assert resend(client, t["tid"], K(1)).status_code == 500
+    bt._hooks.clear()
+    k2 = str(bt.successor(UUID(K(1))))
+    age_send(pg_owner, k2)
+    again = resend(client, t["tid"], K(1)).json()
+    assert again["existing"] is True and again["send"]["client_msg_id"] == k2 and again["send"]["state"] == "unknown"
+
+
+def test_unhide_checks_the_version_before_the_limit(client, engine, pg_owner):
+    h = new_thread(client)
+    v = call(client, "/patch", {"tid": h["tid"], "hidden": True, "version": h["version"]}).json()["thread"]
+    _fill_visible(pg_owner, 500)
+    r = call(client, "/patch", {"tid": h["tid"], "hidden": False, "version": v["version"] - 1})
+    assert r.json()["detail"] == {"code": "version_conflict", "version": v["version"]}
+
+
+def test_a_lone_surrogate_in_the_text_is_400(client, engine, pg_owner):
+    t = new_thread(client)
+    for path in ("/send", "/sends/resend"):
+        r = call(client, path, {"tid": t["tid"], "client_msg_id": K(1), "message": "a\ud800b"})
+        assert r.status_code == 400 and r.json()["detail"] == {"code": "bad_request", "reason": "bad_message"}, path
+    assert row(pg_owner, K(1)) is None and engine.count("POST", SEND_RE) == 0

@@ -210,7 +210,14 @@ def _owned_threads(events: list[dict], call: ServiceCall) -> None:
     from .basht_threads import titles_for
     from .config import get_settings
     slots = [x for e in events for x in (e, e.get("approval")) if isinstance(x, dict) and isinstance(x.get("thread"), str) and x["thread"] != "unknown"]
-    owned = titles_for(get_settings(), call.account_id, {x["thread"] for x in slots}) if slots else {}
+    settings = get_settings()
+    # round-2 review I-A: the feed's only caller (the web notify loop) carries no account: filter for the APPROVED OWNER then, and
+    # for nobody else ever; no owner resolvable = every thread "unknown". A call WITH an account is filtered for that account.
+    account = call.account_id
+    if account is None and slots:
+        from .basht_threads import owner_account
+        account = owner_account(settings)
+    owned = titles_for(settings, account, {x["thread"] for x in slots}) if slots else {}
     for x in slots:
         if x["thread"] not in owned:
             x["thread"] = "unknown"

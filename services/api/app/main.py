@@ -6,6 +6,9 @@ from typing import Any
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from . import browser_token
@@ -29,6 +32,16 @@ from .tools import execute_tool, registry
 from .tools.builtin import register_builtin
 
 app = FastAPI(title="Safwan Assistant API", version=SERVICE_VERSION)
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_error(request, exc):
+    """FastAPI's own 422, unchanged, except when it cannot even be rendered: a lone UTF-16 surrogate in a JSON string ("\\ud800")
+    is refused by pydantic, and echoing it back raised UnicodeEncodeError (a 500). That one case is a plain 400 bad_request."""
+    try:
+        return await request_validation_exception_handler(request, exc)
+    except UnicodeEncodeError:
+        return JSONResponse(status_code=400, content={"detail": {"code": "bad_request", "reason": "bad_message"}})
 
 
 def _thread_photo_cap() -> int:

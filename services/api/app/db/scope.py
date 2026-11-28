@@ -3,7 +3,9 @@
 Ported from the Phase 5 `owner_scope` primitive after review, with these changes:
 the nil UUID is rejected here *and* in SQL, a statement timeout bounds every scoped transaction,
 and the scope is applied with `set_config(..., true)` so it can never outlive the transaction
-(which also makes it safe behind transaction-pooling proxies).
+(which also makes THIS scope safe behind transaction-pooling proxies). Not every path is: the legacy reset of
+app/basht_threads.py holds a SESSION-level advisory lock across an engine call, which a transaction-mode pooler (PgBouncer
+pool_mode=transaction) would break; that path needs a direct (or session-pooled) connection — see docs/BASHT-B4-2-API.md.
 """
 from __future__ import annotations
 

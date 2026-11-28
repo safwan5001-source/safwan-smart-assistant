@@ -18,7 +18,7 @@ Tests: `tests/test_basht_threads_{db,api,concurrency,contract,flag_off}.py`, `te
 | `BASHT_THREADS` (API) | Effect |
 |---|---|
 | unset, or anything but exactly `on` (default) | `/internal/v1/basht/threads/*` answers 401 unsigned (like every `/internal` route) and **404 `not_found` signed**, before any database or engine access. Every existing route is byte-for-byte what it was: `/engine-status` passes no thread capability id even if the engine advertises them, approvals and events carry no `thread`, legacy `/new` is not even preceded by an engine status read. Tested by `test_basht_threads_flag_off.py` (unset, `off`, `ON`, `1`, `true`, `on `). |
-| `on` | The thread routes exist. `/engine-status` also passes `sessions.multi.v1`, `send.ws.v1`, `events.thread.v1`. Approvals, approval history and the event feed carry `thread` (`"legacy"`, a 32-hex tid, `"unknown"` or `null`), kept only for the calling account's own visible conversations (anything else, and any call without an account, becomes `"unknown"`); approvals add `thread_title`. The pre-signature body ceiling of `/threads/send` and `/threads/sends/resend` is 19 MiB only now (flag off: the generic 1 MiB). Legacy `/new` is 503 `basht_unavailable` while the engine status cannot be read. **Legacy `/new` answers 409 `use_legacy_reset`** while the engine also has threads (F-I9; the owner resets the legacy context with `/threads/legacy/reset`); with an engine without threads `/new` works as before. |
+| `on` | The thread routes exist. `/engine-status` also passes `sessions.multi.v1`, `send.ws.v1`, `events.thread.v1`. Approvals, approval history and the event feed carry `thread` (`"legacy"`, a 32-hex tid, `"unknown"` or `null`), kept only for the calling account's own visible conversations (anything else becomes `"unknown"`); approvals add `thread_title`. The event feed's only caller, the web notify loop, sends no account: it is then filtered for the APPROVED OWNER (`basht_owner_account()`, the `auth_ensure_owner` rule, owner login configured) and never for any other account; no owner resolvable = every thread `"unknown"` (round-2 I-A). A lone UTF-16 surrogate in any JSON body is 400 `bad_request` (it was a 500 while rendering the 422). The pre-signature body ceiling of `/threads/send` and `/threads/sends/resend` is 19 MiB only now (flag off: the generic 1 MiB). Legacy `/new` is 503 `basht_unavailable` while the engine status cannot be read. **Legacy `/new` answers 409 `use_legacy_reset`** while the engine also has threads (F-I9; the owner resets the legacy context with `/threads/legacy/reset`); with an engine without threads `/new` works as before. |
 
 `BASHT_THREAD_AUTO_TITLES=on` (default off) enables the opt-in excerpt titles of D-B4-8 (`patch {auto_title}`, never over a name
 the owner gave). The engine has its own `BASHT_THREADS`; the app also needs `sessions.multi.v1` and `send.ws.v1` from the engine.
@@ -220,6 +220,12 @@ quieter moment.
    no transaction open across the engine call) while a legacy send/resend takes it SHARED with a non-blocking try inside its
    reservation transaction: a send during a reset is 409 `busy` (legacy) at once with no row; a committed reservation makes the
    reset refuse `unresolved_sends`; a reservation in progress makes the reset wait (milliseconds) and then refuse.
+13. **Round-2 review of 0091f66**: I-A (event feed filtered for the owner when the notify loop sends no account), I-B (a resend's
+   outcome write is protected like send's: `recorded:false`, never 503), M-a (a successor keeps the original created_at: API and
+   trigger), M-b (`successor_taken`), M-c/M-d (known limits above), M-e (the trigger's window refusal is 409 `window`), M-f (409
+   `attempts`), M-g (`clock_timestamp()` for reservation times), M-h (a failed unlock never masks the reset's result), M-i
+   (existing successor read with the stale rule; unhide limit after the version check; indexes in the shape check; deadline threads
+   documented); a lone surrogate is 400 app-wide (this also changes the legacy routes' former 500 into a 400).
 12. **Independent review of c404dcb**: I-1 (a refused send is resent as a superseding NEW send; an unknown one the engine cannot
    reconcile is closed for good), I-2 (a refused resend leaves an unknown send unknown), I-3 (`attempt` token + overall deadline),
    M-1 (`/new` 503 on an unreadable status), M-3 (crafted cursor 400), M-4 (trigger on every column), M-5 (lock wording), M-6 (19 MiB
@@ -228,6 +234,21 @@ quieter moment.
    No engine change.
 10. **Two Codex P2 findings on WIP 80bc2ae fixed**: a resend now refuses an owner-archived conversation (409 `thread_archived`,
    before reserving) and spends the shared 20/min send budget (429 `rate_limited`, before the reservation commits).
+
+### 7.1 Known limits (documented, not fixed in this step)
+
+- **A crash between a reservation and its dispatch** (the process dies after the COMMIT, before the engine call): the row turns
+  `unknown` after 60 s and nothing was sent. For an ordinary send or a same-id resend the owner can resend it once the engine
+  says it never saw it; a **successor** (the new send that replaced a refused one) that crashes this way ends `unknown` with no
+  engine record and no session hash, so its own resend is closed by the engine (`session_changed` → `resend_closed`) and the
+  owner sees "انسخ النص إلى المسودة" — the same pattern as any reserve/dispatch crash, never a duplicate (round-2 M-c).
+- **No transaction-mode pooler.** `/threads/legacy/reset` holds a SESSION-level advisory lock across its engine call. Behind a
+  transaction-mode pooler (PgBouncer `pool_mode=transaction`) that lock could stay on a server connection another client then
+  uses, or be taken and released on different ones. The API must connect to Postgres directly (as today) or through a
+  session-mode pooler; this is a hard constraint for the deferred PgBouncer work (round-2 M-d; `app/db/scope.py` says so too).
+- **Deadline threads.** A send/resend call past `SEND_DEADLINE` is abandoned as "no answer" (unknown); its daemon thread keeps
+  running until urllib's per-operation timeout and its answer is dropped. At most one such thread per stalled call.
+- **The 20/min send budget is per API worker** (an in-process counter, as for every send path).
 
 ## 8. Left for later steps
 

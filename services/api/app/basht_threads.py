@@ -103,6 +103,7 @@ CREATES_PER_HOUR = 30
 MAX_PINS = 5                 # enforced by the database (trigger basht_threads_pin_limit); the legacy thread counts when pinned
 RESERVE_STALE = timedelta(seconds=60)  # a reservation older than this with no outcome is `unknown` (the worker died mid-call)
 SEND_TIMEOUT = 45.0          # per socket operation (urllib); the engine's send route: cap 4 s + pre-check 3 s + describe + ack 15 s + ~1 s
+MAX_ATTEMPTS = 1000          # = the attempt column's CHECK (0007)
 SEND_DEADLINE = 50.0         # the WHOLE send/resend call (review I-3): past it the answer is ignored (unknown), always < RESERVE_STALE
 READ_TIMEOUT = 15.0
 SETTINGS_TIMEOUT = bc.SETTINGS_TIMEOUT
@@ -498,6 +499,8 @@ def command_refusal(text: str) -> bool:
 
 
 def check_message(message: str, images: list[ImageIn]) -> None:
+    if any("\ud800" <= ch <= "\udfff" for ch in message):  # a lone UTF-16 surrogate (JSON "\ud800"): not text, and not encodable
+        raise _no(400, "bad_request", reason="bad_message")
     if (not message.strip() and not images) or bc.utf16_len(message) > MAX_MESSAGE:
         raise _no(400, "bad_request", reason="bad_message")
     if command_refusal(message):
@@ -853,12 +856,6 @@ def patch_thread(body: PatchBody, settings: Settings = Depends(get_settings), ca
             raise _not_found()
         if body.hidden is True and t.legacy:
             raise _no(409, "legacy_not_hideable")
-        if body.hidden is False and t.hidden_at is not None and not t.legacy:
-            # Codex P2 (c404dcb): unhiding makes a conversation visible again: the same limit and lock as /create (and the trigger)
-            _lock(conn, LOCK_CREATE, account)
-            n_visible = conn.execute("SELECT count(*) FROM basht_threads WHERE NOT legacy AND hidden_at IS NULL").fetchone()[0]
-            if n_visible >= MAX_THREADS:
-                raise _no(409, "thread_limit")
         if body.pinned is True and body.archived is not True and body.hidden is not True:
             archived = t.archived_at is not None if body.archived is None else False
             hidden = t.hidden_at is not None if body.hidden is None else False
@@ -866,6 +863,12 @@ def patch_thread(body: PatchBody, settings: Settings = Depends(get_settings), ca
                 raise _no(409, "not_active")
         if versioned and body.version != t.version:
             raise _no(409, "version_conflict", version=t.version)
+        if body.hidden is False and t.hidden_at is not None and not t.legacy:
+            # Codex P2 (c404dcb), after the version check (round-2 M-i): unhiding makes a conversation visible again: the same limit and lock as /create (and the trigger)
+            _lock(conn, LOCK_CREATE, account)
+            n_visible = conn.execute("SELECT count(*) FROM basht_threads WHERE NOT legacy AND hidden_at IS NULL").fetchone()[0]
+            if n_visible >= MAX_THREADS:
+                raise _no(409, "thread_limit")
         if body.auto_title is not None and t.title_source == "default" and "title" not in sets:  # never over a name the owner gave
             sets.update(title="%s", title_source="'auto'")
             args["title"] = clean_title(body.auto_title)
@@ -938,7 +941,8 @@ def send(body: SendBody, settings: Settings = Depends(get_settings), call: Servi
             if not bc._allow_send(time.monotonic()):  # noqa: SLF001 - the shared 20/min of every send path
                 raise _no(429, "rate_limited")
             _hook("before_reserve")
-            r = conn.execute("INSERT INTO basht_sends (account_id, client_msg_id, thread_id, body_sha256) VALUES (%s, %s, %s, %s) "
+            # updated_at = the real reservation time (round-2 M-g; now() would be this transaction's start): the stale bound counts from it
+            r = conn.execute("INSERT INTO basht_sends (account_id, client_msg_id, thread_id, body_sha256, updated_at) VALUES (%s, %s, %s, %s, clock_timestamp()) "
                              "ON CONFLICT DO NOTHING RETURNING client_msg_id", (account, k, t.id, digest)).fetchone()
             if r is None:  # a concurrent identical send won the insert, or the id belongs to another account
                 s = _get_send(conn, k)
@@ -949,18 +953,11 @@ def send(body: SendBody, settings: Settings = Depends(get_settings), call: Servi
         _hook("after_reserve")
         answer = engine_json("POST", f"/threads/{tid}/send", _engine_send_body(body, str(k)), timeout=SEND_TIMEOUT, deadline=SEND_DEADLINE)
         o = classify_send(answer, str(k), tid)
-        try:
-            _record(conn, account, k, o, from_states=("reserved",), attempt=1)
-            with _scoped(conn, account):
-                s = _get_send(conn, k)
-        except (psycopg.Error, HTTPException) as e:  # the outcome could not be written: the row turns `unknown` (never "unsent")
-            log.warning("basht thread send: outcome not recorded (%s)", type(e).__name__)
-            s = None
+        s = _record_safely(conn, account, k, o, from_states=("reserved",), attempt=1)  # never a 503 for a call that happened
     _audit("send", t.kind, status=o.state, refusal=o.refusal)
     extra = {k2: v for k2, v in (o.extra or {}).items() if k2 in ("busy_thread", "retry_after_ms", "reason", "ack")}
     if s is None:
-        return {"send": {"client_msg_id": str(k), "tid": tid, "state": o.state, **({"refusal": o.refusal} if o.refusal else {}), **extra},
-                "recorded": False}
+        return _unrecorded(k, tid, o, extra)
     return {"send": send_view(s, tid, extra)}
 
 
@@ -998,6 +995,23 @@ def send_status(body: SendRef, settings: Settings = Depends(get_settings), call:
                     s = _get_send(conn, k) or s
     _audit("send_status", t.kind, status=s.state)
     return {"send": send_view(s, tid), **({"reconcile": reconcile} if reconcile is not None else {})}
+
+
+def _record_safely(conn: psycopg.Connection, account: UUID, k: UUID, o: Outcome, **kw: Any) -> Send | None:
+    """_record and the read-back, never raising (round-2 review I-B, as send() does): the engine call already happened, so a
+    database error must not turn its answer into a 503. None = not recorded: the row turns `unknown` later (never "unsent")."""
+    try:
+        _record(conn, account, k, o, **kw)
+        with _scoped(conn, account):
+            return _get_send(conn, k)
+    except (psycopg.Error, HTTPException) as e:
+        log.warning("basht thread send: outcome not recorded (%s)", type(e).__name__)
+        return None
+
+
+def _unrecorded(k: UUID, tid: str, o: Outcome, extra: dict) -> dict[str, Any]:
+    return {"send": {"client_msg_id": str(k), "tid": tid, "state": o.state, **({"refusal": o.refusal} if o.refusal else {}), **extra},
+            "recorded": False}
 
 
 def _reconcile(conn: psycopg.Connection, account: UUID, tid: str, s: Send) -> bool:
@@ -1039,6 +1053,8 @@ def resend(body: SendBody, settings: Settings = Depends(get_settings), call: Ser
                 raise _no(409, "conflict")
             succ = _send(conn.execute(f"SELECT {_SEND_COLS} FROM basht_sends WHERE supersedes = %s", (k,)).fetchone())
             if succ is not None:  # this refused send was already resent: that successor IS the answer (never a second dispatch)
+                _expire_reservation(conn, succ.client_msg_id)  # the same stale rule as every other read (round-2 M-i)
+                succ = _get_send(conn, succ.client_msg_id) or succ
                 return {"send": send_view(succ, tid), "resent": False, "existing": True}
             if s.state not in ("rejected", "unknown"):
                 raise not_allowed("state")
@@ -1046,6 +1062,8 @@ def resend(body: SendBody, settings: Settings = Depends(get_settings), call: Ser
                 raise not_allowed("refusal_final")
             if s.resend_closed is not None:
                 raise not_allowed("closed")
+            if s.attempt >= MAX_ATTEMPTS:  # round-2 M-f: the column's cap, answered as a refusal (never a 503)
+                raise not_allowed("attempts")
             if datetime.now(timezone.utc) - s.created_at > RESEND_WINDOW:
                 raise not_allowed("window")
             _no_reset_running(conn, account, t)
@@ -1056,26 +1074,37 @@ def resend(body: SendBody, settings: Settings = Depends(get_settings), call: Ser
                 raise _no(409, "busy", busy_thread=bt)
             if not bc._allow_send(time.monotonic()):  # noqa: SLF001 - Codex P2 (80bc2ae): a resend spends the same shared 20/min
                 raise _no(429, "rate_limited")
-            if s.state == "rejected":
-                k2 = successor(k)
-                conn.execute("UPDATE basht_sends SET state = 'superseded', updated_at = now() WHERE client_msg_id = %s", (k,))
-                conn.execute("INSERT INTO basht_sends (account_id, client_msg_id, thread_id, body_sha256, supersedes) VALUES (%s, %s, %s, %s, %s)",
-                             (account, k2, t.id, digest, k))
-                attempt = 1
-            else:
-                k2 = None
-                attempt = conn.execute("UPDATE basht_sends SET state = 'reserved', attempt = attempt + 1, updated_at = now() "
-                                       "WHERE client_msg_id = %s RETURNING attempt", (k,)).fetchone()[0]
+            try:
+                with conn.transaction():
+                    if s.state == "rejected":
+                        k2 = successor(k)
+                        conn.execute("UPDATE basht_sends SET state = 'superseded', updated_at = clock_timestamp() WHERE client_msg_id = %s", (k,))
+                        # the successor keeps the ORIGINAL message's created_at: a chain never extends the 24 h window (round-2 M-a)
+                        r = conn.execute("INSERT INTO basht_sends (account_id, client_msg_id, thread_id, body_sha256, supersedes, created_at, updated_at) "
+                                         "VALUES (%s, %s, %s, %s, %s, %s, clock_timestamp()) ON CONFLICT DO NOTHING RETURNING 1",
+                                         (account, k2, t.id, digest, k, s.created_at)).fetchone()
+                        if r is None:  # round-2 M-b: that id is already another send's (it can only be this K's successor by design)
+                            raise not_allowed("successor_taken")
+                        attempt = 1
+                    else:
+                        k2 = None
+                        attempt = conn.execute("UPDATE basht_sends SET state = 'reserved', attempt = attempt + 1, updated_at = clock_timestamp() "
+                                               "WHERE client_msg_id = %s RETURNING attempt", (k,)).fetchone()[0]
+            except psycopg.errors.CheckViolation as e:
+                # round-2 M-e: the database's own 24 h rule (its clock) refused what the API's clock still allowed: the same answer
+                if e.diag.constraint_name == "basht_sends_transition":
+                    raise not_allowed("window") from None
+                raise
         # COMMITTED: the successor (or this id's new attempt) is reserved before the engine is called
         _hook("after_reserve")
         if k2 is not None:
             a = engine_json("POST", f"/threads/{tid}/send", _engine_send_body(body, str(k2)), timeout=SEND_TIMEOUT, deadline=SEND_DEADLINE)
             o = classify_send(a, str(k2), tid)
-            _record(conn, account, k2, o, from_states=("reserved",), attempt=1)
-            with _scoped(conn, account):
-                s2 = _get_send(conn, k2)
+            s2 = _record_safely(conn, account, k2, o, from_states=("reserved",), attempt=1)
             _audit("resend", t.kind, status=o.state, refusal=o.refusal, mode="new")
             extra = {x: v for x, v in (o.extra or {}).items() if x in ("busy_thread", "retry_after_ms", "reason", "ack")}
+            if s2 is None:
+                return {**_unrecorded(k2, tid, o, extra), "resent": o.state == "accepted"}
             return {"send": send_view(s2, tid, extra), "resent": o.state == "accepted"}
         payload = {**_engine_send_body(body, str(k)), "originalAt": _ms(s.created_at),
                    "sessionSha256": s.engine_session_sha256.hex() if s.engine_session_sha256 else None}
@@ -1084,28 +1113,30 @@ def resend(body: SendBody, settings: Settings = Depends(get_settings), call: Ser
         if a.status == 409 and _err(a) == "resend_not_allowed":
             # the engine refused BEFORE sending. It may have been delivered earlier: the row stays unknown (review I-2)
             reason = a.body.get("reason") if isinstance(a.body.get("reason"), str) and a.body["reason"] in RESEND_REASONS else "engine"
-            _record(conn, account, k, Outcome("unknown"), from_states=("reserved",), attempt=attempt,
-                    closed=reason if reason in FINAL_RESEND_REASONS else None)
-            if reason == "already_received":  # review M-9: the engine has it: settle it by the read-only reconciliation
-                with _scoped(conn, account):
-                    s = _get_send(conn, k) or s
-                if _reconcile(conn, account, tid, s):
-                    with _scoped(conn, account):
-                        s = _get_send(conn, k) or s
-                    _audit("resend", t.kind, status="already_received")
-                    return {"send": send_view(s, tid, {"reason": "already_received"}), "resent": False}
+            s3 = _record_safely(conn, account, k, Outcome("unknown"), from_states=("reserved",), attempt=attempt,
+                                closed=reason if reason in FINAL_RESEND_REASONS else None)
+            if reason == "already_received" and s3 is not None:  # review M-9: the engine has it: the read-only reconciliation
+                try:
+                    if _reconcile(conn, account, tid, s3):
+                        with _scoped(conn, account):
+                            s3 = _get_send(conn, k) or s3
+                        _audit("resend", t.kind, status="already_received")
+                        return {"send": send_view(s3, tid, {"reason": "already_received"}), "resent": False}
+                except (psycopg.Error, HTTPException) as e:  # nothing was sent; the row stays unknown
+                    log.warning("basht thread resend: reconciliation not recorded (%s)", type(e).__name__)
             _audit("resend", t.kind, status="not_allowed", reason=reason)
             raise not_allowed(reason)
         o = classify_send(a, str(k), tid)
         refused = o.refusal
         if o.state == "rejected":
             o = Outcome("unknown", extra=o.extra)  # review I-2: a refusal of the RESEND does not make the original "not sent"
-        _record(conn, account, k, o, from_states=("reserved",), attempt=attempt)
-        with _scoped(conn, account):
-            s = _get_send(conn, k) or s
+        s4 = _record_safely(conn, account, k, o, from_states=("reserved",), attempt=attempt)
     _audit("resend", t.kind, status=o.state, refusal=refused, mode="same")
     extra = {x: v for x, v in (o.extra or {}).items() if x in ("busy_thread", "retry_after_ms", "reason", "ack")}
-    return {"send": send_view(s, tid, {**extra, **({"resend_refusal": refused} if refused else {})}), "resent": o.state == "accepted"}
+    extra = {**extra, **({"resend_refusal": refused} if refused else {})}
+    if s4 is None:
+        return {**_unrecorded(k, tid, o, extra), "resent": o.state == "accepted"}
+    return {"send": send_view(s4, tid, extra), "resent": o.state == "accepted"}
 
 
 @router.post("/sends/abandon")
@@ -1433,7 +1464,10 @@ def legacy_reset(settings: Settings = Depends(get_settings), call: ServiceCall =
             _hook("reset_locked")
             a = engine_json("POST", "/threads/legacy/reset", {}, timeout=RESET_TIMEOUT)
         finally:
-            conn.execute("SELECT pg_advisory_unlock(%s, hashtext(%s))", (LOCK_LEGACY_RESET, str(account)))
+            try:  # round-2 M-h: never mask the reset's own result; closing the connection releases the lock anyway
+                conn.execute("SELECT pg_advisory_unlock(%s, hashtext(%s))", (LOCK_LEGACY_RESET, str(account)))
+            except psycopg.Error:
+                pass
     if a.status != 200 or not isinstance(a.body, dict):
         e = _engine_fail(a, ("rejected",))
         _audit("legacy_reset", "legacy", status=e.detail["code"])
@@ -1448,6 +1482,19 @@ def thread_ref(v: Any) -> str | None:
     if v is None:
         return None
     return v if isinstance(v, str) and (v in (LEGACY_TID, "unknown") or TID_RE.fullmatch(v)) else "unknown"
+
+
+def owner_account(settings: Settings) -> UUID | None:
+    """The approved owner account (basht_owner_account(), the auth_ensure_owner rule) for a caller WITHOUT an account of its own:
+    only the web notify loop reading the event feed (round-2 review I-A). Owner login must be configured; any failure: None."""
+    if not settings.basht_threads or not settings.database_url or not owner_bound(settings):
+        return None
+    try:
+        with _db(settings) as conn:
+            r = conn.execute("SELECT basht_owner_account()").fetchone()
+        return r[0] if r and isinstance(r[0], UUID) else None
+    except HTTPException:
+        return None
 
 
 def titles_for(settings: Settings, account: UUID | None, tids: set[str]) -> dict[str, str]:
