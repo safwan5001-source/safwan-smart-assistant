@@ -11,3 +11,8 @@
 .approval-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .approval-actions .btn { min-height: 48px; justify-content: center; }
 .approval-inline { align-self: stretch; max-width: min(100%, 620px); }
+/* B4 / D-B4-9: the resume guard's request (a sensitive tool in a run resumed after a restart) and any critical plugin approval */
+.approval-card.critical { border-inline-start-color: var(--danger); }
+.approval-card.critical.focused { box-shadow: 0 0 0 2px var(--danger); }
+.approval-card.critical .approval-head { color: var(--danger); }
+.approval-thread { overflow-wrap: anywhere; }

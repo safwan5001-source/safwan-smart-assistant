@@ -11,10 +11,16 @@ export type Decision = "allow-once" | "deny";
 export type PendingApproval = {
   id: string; kind: ApprovalKind; summary: string | null; title: string | null; session: ApprovalSession; isApp: boolean;
   warning: string | null; createdAt: number | null; expiresAt: number | null; decisions: Decision[];
+  /** B4 (independent conversations on): the conversation it was raised in — "legacy", a tid, or "unknown" (never guessed as the
+   *  legacy one) — with its title when it is one of the owner's own visible conversations. Absent with the flag off. */
+  thread?: string; threadTitle?: string;
+  /** A plugin approval's severity and tool, when the API passes them (the resume guard asks with severity "critical"). */
+  severity?: string; toolName?: string;
 };
 export type DecidedApproval = {
   id: string; kind: ApprovalKind | null; summary: string | null; status: string | null; decision: "allow-once" | "allow-always" | "deny" | null;
   reason: string | null; session: ApprovalSession; by: "app" | "system" | "other" | null; createdAt: number | null; resolvedAt: number | null;
+  thread?: string; threadTitle?: string;
 };
 /** `available: false` = the engine's live link is down (or not deployed): show that honestly, never an empty "all clear". */
 export type ApprovalsState = { available: boolean; link: "up" | "down"; approvals: PendingApproval[] };
@@ -49,10 +55,27 @@ export function countdown(expiresAt: number | null, now: number): { text: string
   return { text: `تنتهي خلال ${AR.format(Math.round(m / 60))} س`, expired: false, urgent: false };
 }
 
-/** Pending approvals that can still be answered, oldest first; `appOnly` keeps those raised by the app conversation (chat card). */
-export function answerable(list: PendingApproval[], now: number, appOnly = false): PendingApproval[] {
-  return list.filter((a) => (!appOnly || a.isApp) && (a.expiresAt === null || a.expiresAt > now) && a.decisions.length > 0)
+/**
+ * Pending approvals that can still be answered, oldest first; `appOnly` keeps those raised by the app conversation (chat card).
+ * B4: `thread` (the OPEN conversation, independent conversations on) keeps only the approvals raised in THAT conversation: an
+ * approval of conversation A never shows in B, and one whose conversation is "unknown" shows in none (it stays in «الموافقات»).
+ */
+export function answerable(list: PendingApproval[], now: number, appOnly = false, thread?: string): PendingApproval[] {
+  return list.filter((a) => (!appOnly || a.isApp) && (thread === undefined || a.thread === thread) && (a.expiresAt === null || a.expiresAt > now) && a.decisions.length > 0)
     .sort((x, y) => (x.createdAt ?? 0) - (y.createdAt ?? 0));
+}
+
+/** The D-B4-9 resume guard (the engine's basht-resume-guard plugin) asks with exactly this title in a run resumed after a restart. */
+export const RESUME_GUARD_TITLE = "تشغيل مستأنف بعد إعادة التشغيل";
+export const RESUME_GUARD_TEXT = "النتيجة السابقة غير معروفة؛ تحقق من الحالة في دفترة قبل الموافقة";
+/** A plugin approval of the resume guard (its fixed title), or any plugin approval the API marks critical. */
+export const isResumeGuard = (a: Pick<PendingApproval, "kind" | "title" | "severity">): boolean => a.kind === "plugin" && a.title === RESUME_GUARD_TITLE;
+export const isCritical = (a: Pick<PendingApproval, "kind" | "title" | "severity">): boolean => isResumeGuard(a) || (a.kind === "plugin" && a.severity === "critical");
+/** «من محادثة: <العنوان>» / «محادثة غير معروفة» (B4); "" when the API sent no conversation (flag off, or not an app conversation). */
+export function threadLabel(a: { thread?: string; threadTitle?: string }): string {
+  if (a.thread === undefined) return "";
+  if (a.thread === "unknown" || !a.threadTitle) return "محادثة غير معروفة";
+  return `من محادثة: ${a.threadTitle}`;
 }
 
 /** What the owner is asked to confirm before a decision is sent. */

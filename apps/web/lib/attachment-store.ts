@@ -18,7 +18,10 @@ export type StoredImageMeta = Omit<StoredImage, "blob">;
  *  this turn, so it no longer stands as a pending bubble of its own. */
 export type AttachmentRecord = { clientMsgId: string; text: string; sentAt: number; runId?: string; matchedRowId?: string; runDone?: boolean;
   /** How the turn ended (`runDone` says only that it did). `uncertain`: the send was cut off by the network, so the engine may or may not have the turn. */
-  runEnd?: "done" | "error" | "stopped"; uncertain?: boolean; superseded?: boolean; images: StoredImage[] };
+  runEnd?: "done" | "error" | "stopped"; uncertain?: boolean; superseded?: boolean;
+  /** B4: the conversation the photo was sent in ("legacy" or a 32-hex tid). ABSENT = the legacy conversation (records of earlier
+   *  builds). Records are filtered by it BEFORE any matching, so a photo of conversation A can never appear in B. */
+  threadId?: string; images: StoredImage[] };
 export type AttachmentMeta = Omit<AttachmentRecord, "images"> & { images: StoredImageMeta[] };
 /** `noscope`: no owner is known yet, so the scoped store is not touched at all (never an unscoped fallback). `absent`: this browser has no IndexedDB at all (nothing could ever have been stored). `unavailable`: it has one but could not OPEN it
  *  now — what is inside is unknown (a wipe that hits this has NOT wiped anything). */
@@ -112,6 +115,7 @@ export function createAttachmentStore(factory?: IDBFactory | undefined, dbName: 
       const m: AttachmentMeta = { clientMsgId: rec.clientMsgId, text: rec.text, sentAt: rec.sentAt,
         ...(rec.runId ? { runId: rec.runId } : {}), ...(rec.matchedRowId ? { matchedRowId: rec.matchedRowId } : {}),
         ...(rec.runDone ? { runDone: true } : {}), ...(rec.runEnd ? { runEnd: rec.runEnd } : {}), ...(rec.uncertain ? { uncertain: true } : {}), ...(rec.superseded ? { superseded: true } : {}),
+        ...(rec.threadId && /^(?:legacy|[0-9a-f]{32})$/.test(rec.threadId) ? { threadId: rec.threadId } : {}),
         images: rec.images.map(({ blob: _b, ...i }) => i) };
       meta.put(m);
       for (const i of rec.images) blobs.put({ key: blobKey(rec.clientMsgId, i.id), blob: i.blob });

@@ -9,7 +9,8 @@ import Icon from "@/components/icon";
 import { Badge, Empty, ListSkeleton, Notice } from "@/components/ui";
 import { useDialogs } from "@/components/dialogs";
 import {
-  approvalsClient, answerable, pollGate, ApprovalError, confirmCopy, countdown, DECISION_LABEL, KIND_LABEL, outcomeText, SESSION_LABEL,
+  approvalsClient, answerable, pollGate, ApprovalError, confirmCopy, countdown, DECISION_LABEL, isCritical, isResumeGuard, KIND_LABEL, outcomeText,
+  RESUME_GUARD_TEXT, RESUME_GUARD_TITLE, SESSION_LABEL, threadLabel,
   type DecidedApproval, type Decision, type PendingApproval,
 } from "@/lib/basht-approvals";
 import "./approvals.css";
@@ -74,17 +75,24 @@ export function ApprovalCard({ a, now, onDone, compact = false, focused = false 
       toast(e instanceof Error ? e.message : "تعذّر إرسال الرد", "error");
     } finally { setBusy(null); onDone(); }
   };
+  // B4 / D-B4-9: the resume guard's request (a sensitive tool in a run the engine resumed after a restart) is a CRITICAL card
+  const guard = isResumeGuard(a), critical = isCritical(a);
+  const where = threadLabel(a);
   return (
-    <article ref={ref} className={"card card-pad stack approval-card" + (compact ? " compact" : "") + (focused ? " focused" : "")} aria-label={`طلب موافقة: ${a.summary ?? KIND_LABEL[a.kind]}`} data-approval={a.id}>
+    <article ref={ref} className={"card card-pad stack approval-card" + (compact ? " compact" : "") + (focused ? " focused" : "") + (critical ? " critical" : "")}
+      aria-label={guard ? `طلب موافقة حرج: ${RESUME_GUARD_TITLE}` : `طلب موافقة: ${a.summary ?? KIND_LABEL[a.kind]}`} data-approval={a.id} data-critical={critical ? "true" : undefined}>
       <div className="section-head">
-        <span className="approval-head"><Icon name="shield" size={18} /><strong>باشت ينتظر موافقتك</strong></span>
+        <span className="approval-head"><Icon name={critical ? "alert" : "shield"} size={18} />
+          <strong>{guard ? <>{RESUME_GUARD_TITLE}{a.toolName ? <> · <bdi dir="ltr">{a.toolName}</bdi></> : null}</> : "باشت ينتظر موافقتك"}</strong></span>
         <span className={"num approval-left" + (left.urgent ? " urgent" : "")} aria-live="off">{left.text}</span>
       </div>
-      {a.summary && <code className="approval-cmd" dir="ltr">{a.summary}</code>}
+      {guard && <Notice tone="danger">{RESUME_GUARD_TEXT}</Notice>}
+      {a.summary && !(guard && a.summary === RESUME_GUARD_TITLE) && <code className="approval-cmd" dir="ltr">{a.summary}</code>}
       {a.warning && <Notice tone="warn">{a.warning}</Notice>}
       <span className="task-meta">
-        <Badge tone="warn">{KIND_LABEL[a.kind]}</Badge>
+        <Badge tone={critical ? "danger" : "warn"}>{critical ? "حرج" : KIND_LABEL[a.kind]}</Badge>
         {SESSION_LABEL[a.session] && <span className="muted" style={{ fontSize: 12 }}>{SESSION_LABEL[a.session]}</span>}
+        {where && <span className="muted approval-thread" style={{ fontSize: 12 }}><bdi>{where}</bdi></span>}
       </span>
       <div className="approval-actions">
         {a.decisions.includes("allow-once") && <button className="btn btn-primary" disabled={!!busy || left.expired} onClick={() => void decide("allow-once")}>
@@ -133,7 +141,7 @@ export default function ApprovalsPanel({ focus }: { focus?: string | null }) {
               <span className="notice-body">
                 <span className="notice-title">{h.decision ? DECISION_LABEL[h.decision] ?? h.decision : h.status}{h.by === "system" ? " · تلقائيًا من المحرك" : ""}</span>
                 {h.summary && <span className="notice-text" dir="ltr" style={{ textAlign: "start" }}>{h.summary}</span>}
-                <span className="muted num" style={{ fontSize: 12 }}>{fmt(h.resolvedAt)}</span>
+                <span className="muted num" style={{ fontSize: 12 }}>{fmt(h.resolvedAt)}{threadLabel(h) ? <> · <bdi>{threadLabel(h)}</bdi></> : null}</span>
               </span>
             </li>
           ))}

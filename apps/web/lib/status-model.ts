@@ -206,3 +206,28 @@ export function readApprovals(snap: EngineSnapshot | null): StatusReading {
   }
   return reading("reachable", shownAt(snap), { label: n === 0 ? "لا شيء" : `${n} بانتظارك`, detail: n === 0 ? "لا موافقات معلّقة" : "افتح الموافقات للقرار" });
 }
+
+/**
+ * «جاهز لإعادة التشغيل / غير جاهز (السبب)» (plan v2.2 §11.3, review §6): what the owner reads on System Status before an engine
+ * deploy or an engine config write. READY only when the engine counted everything (`runs.complete`), no run is going
+ * (`runs.total` 0), no approval waits (`runs.approvalsPending` 0) and its gateway link is `up`. Anything missing is NOT ready, with
+ * the first reason; never a guess. Stamped with when the engine really answered (the reading's time) and the build it reported.
+ */
+export function readRestartReadiness(snap: EngineSnapshot | null): StatusReading & { ready: boolean; reasons: string[] } {
+  const s = snap?.status;
+  if (!snap || !s || !engineAnswered(s)) return { ...reading("unknown", null, { label: "غير معروف", detail: "لا قراءة من المحرك الآن" }), ready: false, reasons: ["لا قراءة من المحرك الآن"] };
+  const reasons: string[] = [];
+  const r = s.runs;
+  if (!r) reasons.push("المحرك لا يبلّغ عن التشغيلات (نسخة أقدم)");
+  else {
+    if (!r.complete) reasons.push("قراءة التشغيلات غير مكتملة");
+    if (r.total === null) reasons.push("عدد التشغيلات غير معروف");
+    else if (r.total > 0) reasons.push(r.total === 1 ? "تشغيل واحد جارٍ" : `${r.total} تشغيلات جارية`);
+    if (r.approvalsPending === null) reasons.push("عدد الموافقات المعلّقة غير معروف");
+    else if (r.approvalsPending > 0) reasons.push(r.approvalsPending === 1 ? "موافقة واحدة معلّقة" : `${r.approvalsPending} موافقات معلّقة`);
+  }
+  if (s.link.state !== "up") reasons.push(s.link.state === "unknown" ? "حالة الاتصال الداخلي غير معروفة" : "الاتصال الداخلي غير متصل");
+  const build = s.commit ? ` · البناء ${s.commit}` : "";
+  if (!reasons.length) return { ...reading("reachable", shownAt(snap), { label: "جاهز لإعادة التشغيل", detail: "لا تشغيل جارٍ ولا موافقة معلّقة" + build }), ready: true, reasons };
+  return { ...reading("degraded", shownAt(snap), { label: "غير جاهز", detail: reasons.join("، ") + build }), ready: false, reasons };
+}

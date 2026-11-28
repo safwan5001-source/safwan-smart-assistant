@@ -11,7 +11,8 @@ export type Attachment = { id: string; name: string };
 export type Role = "user" | "system" | "assistant";
 /** A browser-task card inside the conversation. Only the reference is stored locally: never the page text, the screenshot or any session data. */
 export type BrowserRef = { url: string; mode?: "interactive"; state: "offer" | "started" | "done" | "dismissed"; taskId?: string; outcome?: "succeeded" | "failed" | "cancelled" };
-export type Message = { id: string; text: string; created: number; role?: Role; attachments?: Attachment[]; edited?: boolean; browser?: BrowserRef };
+/** `tid` (B4): the BASHT conversation a local event of the main thread belongs to ("legacy" or a 32-hex tid); absent = the legacy one. */
+export type Message = { id: string; text: string; created: number; role?: Role; attachments?: Attachment[]; edited?: boolean; browser?: BrowserRef; tid?: string };
 /** `main`: the one on-device thread of the BASHT conversation (its local events: commands, browser cards). Every other thread is the local archive. */
 export type Thread = { id: string; title: string; created: number; messages: Message[]; archived?: boolean; updated?: number; main?: true; claudeId?: string };
 
@@ -58,6 +59,7 @@ function parseMessage(v: unknown): Message | null {
   const m: Message = { id: v.id, text: v.text.slice(0, LIMITS.messageText), created: v.created };
   if (v.role === "user" || v.role === "system" || v.role === "assistant") m.role = v.role;
   if (v.edited === true) m.edited = true;
+  if (typeof v.tid === "string" && /^(?:legacy|[0-9a-f]{32})$/.test(v.tid)) m.tid = v.tid;
   const browser = parseBrowserRef(v.browser);
   if (browser) m.browser = browser;
   if (Array.isArray(v.attachments)) {

@@ -14,7 +14,7 @@ import { engineStatusStore, useEngineStatus } from "@/lib/engine-status-store";
 import { attachHealthRefresh, recheckAll, startVisibleTick } from "@/lib/status-refresh";
 import { watchPushState, type PushState } from "@/lib/push-client";
 import { ATTACHMENT_KEYS } from "@/lib/engine-status";
-import { checkedText, readApprovals, readEngine, readPush, readServer, readVoice, readingLabel, statusIcon, statusTone, type EngineSnapshot, type StatusReading } from "@/lib/status-model";
+import { checkedText, readApprovals, readEngine, readPush, readRestartReadiness, readServer, readVoice, readingLabel, statusIcon, statusTone, type EngineSnapshot, type StatusReading } from "@/lib/status-model";
 
 /** One badge: icon + text, never colour alone. */
 export function StatusBadge({ r }: { r: StatusReading }) {
@@ -46,8 +46,9 @@ export function useReadings(withPush = false) {
   const voice = readVoice(snap, { speak: learned.speak, reason: learned.reason || "", at: learned.speakAt, failed: learned.fail, transcribe: learned.transcribe });
   const pushReading = readPush(push.state, push.at);
   const approvals = readApprovals(snap);
+  const restart = readRestartReadiness(snap);
   const recheck = () => recheckAll({ refresh, engineRefresh: (o) => engineStatusStore.refresh(o) });
-  return { status, snap, now, server, engine, voice, push: pushReading, approvals, recheck };
+  return { status, snap, now, server, engine, voice, push: pushReading, approvals, restart, recheck };
 }
 
 export function StatusRow({ title, r, now, hint }: { title: string; r: StatusReading; now: number; hint?: string }) {
@@ -78,6 +79,11 @@ export function EngineDetails({ snap }: { snap: EngineSnapshot }) {
   if (s.commit) rows.push(["بناء الواجهة الوسيطة", s.commit]);
   if (s.link.state !== "unknown") rows.push(["الاتصال الداخلي", LINK_TEXT[s.link.state]]);
   if (s.signing.mode !== "unknown") rows.push(["توقيع الطلبات", SIGNING_TEXT[s.signing.mode] + (s.signing.active === false ? " (غير فعّال)" : "")]);
+  // §11.3 (the owner asked for these): the engine's own run count and whether that count is complete
+  if (s.runs) {
+    rows.push(["التشغيلات الجارية", s.runs.total === null ? "غير معروف" : String(s.runs.total)]);
+    rows.push(["اكتمال القراءة", s.runs.complete ? "مكتملة" : "غير مكتملة"]);
+  }
   return (
     <div className="stack" style={{ gap: 8 }}>
       {rows.length > 0 && <ul className="eng-kv">{rows.map(([k, v]) => <li key={k}><span>{k}</span><bdi dir="ltr" className="num">{v}</bdi></li>)}</ul>}
@@ -94,7 +100,7 @@ export function EngineDetails({ snap }: { snap: EngineSnapshot }) {
 }
 
 export default function SystemStatus() {
-  const { status, snap, now, server, engine, voice, push, approvals, recheck } = useReadings(true);
+  const { status, snap, now, server, engine, voice, push, approvals, restart, recheck } = useReadings(true);
   const engineOn = status.server === "online" && (status.bashtChat || status.basht !== "unconfigured");
   return (
     <section className="card card-pad" aria-labelledby="sys-h">
@@ -105,6 +111,7 @@ export default function SystemStatus() {
         <StatusRow title="الصوت" r={voice} now={now} hint="النطق والاستماع عبر المحرك" />
         <StatusRow title="الموافقات" r={approvals} now={now} hint="طلبات تنتظر قرارك على المحرك" />
         <StatusRow title="الإشعارات" r={push} now={now} />
+        {engineOn && <StatusRow title="إعادة تشغيل المحرك" r={restart} now={now} hint="قبل أي نشر للمحرك" />}
       </div>
       {engineOn && (
         <details className="ctl-details" style={{ marginBlockStart: 8 }}>
