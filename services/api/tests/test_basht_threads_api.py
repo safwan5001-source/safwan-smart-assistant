@@ -537,3 +537,26 @@ def test_db_errors_are_503_without_detail(client, engine, monkeypatch):
     monkeypatch.setenv("APP_DATABASE_URL", "postgresql://nobody:x@127.0.0.1:1/none")
     r = call(client, "/list", {})
     assert r.status_code == 503 and r.json()["detail"] == {"code": "unavailable"}
+
+
+def test_an_interrupted_legacy_send_can_be_abandoned_and_then_reset_is_allowed(client, engine, pg_owner):
+    """Codex P2 (WIP 2b012ed): abandoning an interrupted send used to fail the run CHECK (503) and kept blocking the legacy reset."""
+    call(client, "/list", {})
+    send(client, "legacy", K(1))
+    engine.on("GET", r"/threads/(?P<tid>[^/]+)/runs/(?P<k>[^/]+)", lambda c: (200, {**RUN_CASES["runs.interrupted_resumed"]["body"], "runId": c["m"]["k"]}))
+    assert call(client, "/run", {"tid": "legacy", "run_id": K(1)}).json()["state"] == "interrupted"
+    engine.on("POST", r"/threads/legacy/reset", lambda c: (200, {"ok": True, "at": 5, "earlier": False}))
+    assert call(client, "/legacy/reset", {}).json()["detail"] == {"code": "unresolved_sends"}
+    r = call(client, "/sends/abandon", {"tid": "legacy", "client_msg_id": K(1)})
+    assert r.status_code == 200 and r.json()["send"]["state"] == "abandoned" and r.json()["send"]["run_id"] == K(1)
+    assert call(client, "/legacy/reset", {}).status_code == 200
+
+
+def test_archive_and_hide_in_one_patch(client, engine):
+    """Codex P2 (WIP 2b012ed): archived + hidden together assigned pinned_at twice (Postgres refuses: 503)."""
+    t = new_thread(client)
+    p = call(client, "/patch", {"tid": t["tid"], "pinned": True}).json()["thread"]
+    r = call(client, "/patch", {"tid": t["tid"], "archived": True, "hidden": True, "pinned": True, "title": "اسم", "version": p["version"]})
+    assert r.status_code == 200, r.text
+    v = r.json()["thread"]
+    assert (v["archived"], v["hidden"], v["pinned"], v["title"]) == (True, True, False, "اسم")

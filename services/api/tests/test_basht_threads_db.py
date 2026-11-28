@@ -429,3 +429,14 @@ def test_a_busy_accounts_table_makes_the_migration_fail_fast_instead_of_queueing
             assert migrate(c) == ["0007"]
     finally:
         next(gen, None)
+
+
+def test_an_interrupted_send_can_be_abandoned_keeping_its_run(accounts):
+    """Codex P2 (WIP 2b012ed): interrupted -> abandoned keeps run_id / engine_boot; the run CHECK must allow it."""
+    tid = thread(accounts, OWNER)
+    k = uuid4()
+    send_row(accounts, OWNER, tid, k, state="interrupted", run_id=str(k), engine_boot="a1b2c3d4e5f6")
+    accounts.execute("UPDATE basht_sends SET state = 'abandoned' WHERE client_msg_id = %s", (k,))
+    assert accounts.execute("SELECT state, run_id FROM basht_sends WHERE client_msg_id = %s", (k,)).fetchone() == ("abandoned", str(k))
+    with pytest.raises(psycopg.errors.CheckViolation):  # a run id without its boot (or the reverse) is never valid
+        send_row(accounts, OWNER, tid, state="abandoned", engine_boot="a1b2c3d4e5f6")
