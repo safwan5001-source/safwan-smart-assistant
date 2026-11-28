@@ -111,3 +111,96 @@ Schema `hq`: `tenants`, `agents` (15 roles; readiness `target|lab|restricted|act
 HQ `0002` adds `session_bindings` (task ↔ hook session), `gateway_tool_events` (third append-only hash chain) and `limits`.
 API: `/internal/v1/hq/*` (signed: owner = existing BFF HMAC; gateways TD-A/TD-B = `HQ_GATEWAY_TDA_SECRET` /
 `HQ_GATEWAY_TDB_SECRET`). Tests: `services/api/tests/test_hq_*.py`.
+
+---
+
+## 7. BROKER principal contract (R1.2, HQ track `0003`) — for the engine team
+
+**Status:** contract frozen for parallel implementation; local prototype, behind `HQ_CONTROL_PLANE_ENABLED` like everything
+else. Source of truth: `services/api/app/hq/auth.py` (signing), `router.py` (`BROKER_ROUTES`), `store.py`, `migrations_hq/0003_*`.
+
+### 7.1 Why
+
+R4 M8: the broker held the TD-B key (it could assert miyar/haseen). R4 H4: agents could mark their own effects failed and retry.
+From R1.2 the control plane knows **four** principals: owner (BFF), TD-A gateway, TD-B gateway, and **BROKER** (the executor
+of external effects). The broker needs **only** `HQ_BROKER_SECRET`; it must not be configured with `HQ_GATEWAY_TDA_SECRET` or
+`HQ_GATEWAY_TDB_SECRET` any more (remove `BROKER_HQ_CP_SECRET_TD_B` and the TD-A CP key from the broker's environment).
+
+### 7.2 Signing (exact)
+
+| Item | Value |
+|---|---|
+| Key (CP side) | env `HQ_BROKER_SECRET`, rotation `HQ_BROKER_SECRET_PREVIOUS`; ≥ 32 bytes. Refused with **503 `hq_broker_unconfigured`** if missing/short or equal to any of `HQ_GATEWAY_TDA_SECRET[_PREVIOUS]`, `HQ_GATEWAY_TDB_SECRET[_PREVIOUS]`, `SERVICE_AUTH_SECRET[_PREVIOUS]`, `BROWSER_SERVICE_TOKEN` (and a gateway key equal to the broker key makes the gateway fail closed too). Gateways keep working when `HQ_BROKER_SECRET` is unset. |
+| Headers | `x-hq-gw: BROKER`, `x-hq-agent: <agentId>`, `x-hq-ts: <unix seconds>`, `x-hq-nonce: [A-Za-z0-9_-]{22,64}`, `x-hq-sig: <64 hex>` (each exactly once; mixing with `x-svc-*` headers = 401) |
+| Canonical string | `"basht-hq-broker-v1\nBROKER\n<METHOD>\n<path?query>\n<ts>\n<nonce>\n<sha256hex(body)>\n<agentId>"` (UTF-8) |
+| Signature | `x-hq-sig = hex(HMAC-SHA256(HQ_BROKER_SECRET, canonical))` |
+| Freshness / replay | `|now - ts| ≤ 60 s`; nonce single-use (stored as `hq-broker:<nonce>`, separate from gateway and BFF nonces) |
+| Auth failure | always **401 `service_auth_failed`** (no oracle) |
+| `x-hq-agent` | the TD-A agent the broker executes for (`main`, `mizan`, `mimar`, `rawaj`, `ibdaa`; must be TD-A in `hq.agents`). `miyar`, `haseen`, `owner`, unregistered ids → **403 `agent_not_in_gateway_domain`**. The value must be the agent the broker correlated from the Gateway ledger/attestation, never model text. |
+
+The engine's `hq-cp-client.mjs` works unchanged except: spec string `basht-hq-broker-v1` instead of `basht-hq-gw-v1`,
+`gateway = 'BROKER'`, key env e.g. `BASHT_HQ_BROKER_SECRET`, and `assertionAllowed('BROKER', a)` = TD-A rule.
+
+### 7.3 Route allowlist (everything else → 403 `broker_route_forbidden`, decided before body validation)
+
+All routes are under `/internal/v1/hq`, `POST`, JSON body, `extra="forbid"` (unknown fields → 422).
+
+| Route | Body | Reply |
+|---|---|---|
+| `/sessions/binding` | `{agent_id, session_key}` | `{agent_id, session_key, tenant_id, task_id, bound_at, expires_at, binding_id, gateway}` · 404 `session_not_bound` · 403 `binding_of_another_agent` |
+| `/preflight` | `{agent_id, session_key, tenant_id?, task_id?, operation?}` | `{decision: allow\|deny, reasons: [...], tenant_id, task_id}` (tenant holds and tenant kill switch of the **bound** tenant are always evaluated) |
+| `/effects/reserve` | `{session_key, step, payload_digest, action, approval_request_id?, lease_seconds? (30..3600, default 600), tenant_id?, task_id?}` | `{execute, effect}` · 409 `effect_unresolved {blocking_effect_id, blocking_state}` · 423 `effect_paused {reasons}` · 409 `task_not_executable_by_agent` |
+| `/effects/in_flight` | `{session_key, effect_id, lease_seconds? (30..3600, default 300), tenant_id?}` | effect row (`state: in_flight`) · 409 `effect_not_pending` · 423 `effect_paused` |
+| `/effects/confirm` | `{session_key, effect_id, effect_ref, tenant_id?}` | effect row (`confirmed`); idempotent for the same `effect_ref` |
+| `/effects/unknown` | `{session_key, effect_id, error, tenant_id?}` | effect row (`unknown`) |
+| `/effects/fail` | `{session_key, effect_id, error, tenant_id?}` | effect row (`failed`) |
+| `/effects/retry` | `{session_key, effect_id, tenant_id?}` | `{execute: true, effect}` (state `pending`, attempt+1, max 3) — **only from `not_found`**, i.e. after the owner reconciled · 409 `effect_requires_owner_reconcile` |
+| `/effects/get` | `{session_key, effect_id, tenant_id?}` | effect row |
+| `/approvals/consume` | `{session_key, request_id, action, payload_digest, tenant_id?, task_id?}` | approval row (`used`) · 409 `approval_*` / `grant_inactive` |
+| `/usage` | `{session_key, agent_id, cost_usd, tokens_in?, tokens_out?, tokens_cached?, tokens_cache_write?, tenant_id?, task_id?}` | budget status + `advisory: false` (broker-recorded usage is what budgets enforce) |
+| `/broker/events` | `{session_key?, event, outcome, effect_id?, params_digest?, risk?, tenant_id?}` | `{seq}` — appended to the hash-chained audit trail as `broker.<event>`, actor `broker`; rate-limited per agent (`hq.limits.broker_events_per_agent_per_minute`, default 600) → 429 `broker_audit_rate_limited` |
+
+Grammars: `session_key` `^[A-Za-z0-9:_.-]{1,200}$` (in practice `hook:hq:<id>` or `agent:<agentId>:hook:hq:<id>`);
+`action` `^[a-z][a-z0-9_.:-]{1,79}$`; `step` `^[A-Za-z0-9_.:-]{1,80}$`; `event` `^[a-z][a-z0-9_.]{1,40}$`;
+`outcome` `^[a-z][a-z0-9_:-]{0,59}$`; digests 64 lowercase hex; ids UUID.
+
+### 7.4 Session rule (H3 / H2)
+
+* Every broker call carries the acting agent's **host session key**. The CP resolves the agent's **live** binding
+  (`hq.session_bindings`: not expired/revoked, task not finished, task still assigned to the agent, agent still has tenant
+  access) and **derives `tenant_id` / `task_id` server-side**. A body `tenant_id`/`task_id` is optional; if present it must equal
+  the binding (409 `tenant_not_bound` / `task_not_bound`); an `effect_id` must belong to the bound task (409 `effect_not_bound`).
+* No `session_key` → **403 `session_binding_required`**; no live binding → **404 `session_not_bound`**.
+* Only exception: `x-hq-agent: main` **without** a binding may omit `session_key` but must then send `tenant_id` (and `task_id`
+  where the route needs one), and tenant holds / kill switch are evaluated for that tenant. A missing tenant → 422 `tenant_required`.
+* The same rule applies to the TD-A/TD-B **gateway** principals on every tenant-data route (tasks, grants/check, approvals,
+  effects, usage, preflight, knowledge, gateway/tool-events for TD-A non-main); see `store.resolve_scope`. Oversight routes
+  (`/oversight/*`, `/audit/*`) are scoped by tenant access instead (R4 M4).
+
+### 7.5 Effect protocol (H4) — what the broker MUST do
+
+1. `reserve` (idempotent; `execute:true` only for the creator). `action` = the action class **derived from the broker route**
+   (e.g. `daftra.invoice.create`), never from model text; if omitted the CP uses `step` with a trailing `[_.:-]<digits>` removed.
+   While any effect of the same `(tenant, task, action)` is `pending`, `in_flight` or `unknown`, a reserve with a **different**
+   payload or step is refused (409 `effect_unresolved`); the database enforces it with a partial unique index.
+2. `in_flight` **immediately before sending**. This is the execute permission: exactly one caller wins `pending → in_flight`
+   (whoever reserved it, plugin or broker); every other caller gets 409 and must not send. Send only after a 200.
+3. After the provider call: `confirm {effect_ref}` · `fail {error}` only for a **definite** failure (provider refused, or the
+   request provably never left) · `unknown {error}` for anything ambiguous (timeout, reset after send, 5xx after send).
+4. `unknown` / `failed` leave only through the **owner** (`/effects/reconcile`: found → confirmed, not_found → not_found).
+   Then, and only then, `retry` (from `not_found`) → back to step 2.
+5. Lease expiry: `pending` or `in_flight` past `lease_until` becomes `unknown` (on the next reserve, or the owner sweep).
+6. Gateway principals (the plugin) may still `reserve` and mark `unknown` (conservative), but `in_flight`, `confirm`, `fail` and
+   `retry` are **broker-only** (403 `effect_outcome_broker_only`); `reconcile` is owner-only. The database trigger enforces the
+   same split (`hq.is_broker()` / `hq.is_owner()`).
+
+### 7.6 Residual risk (H2, design limit — stated precisely)
+
+One TD-A gateway key lives on the TD-A host, where `main`'s `exec` can read it. With it, an attacker can still sign as any TD-A
+agent. R1.2 narrows what that buys: every non-main TD-A call on tenant data must also present a **currently live binding** for
+that agent (the CP creates bindings only for the task's assignee when it wakes the agent), so the forger is confined to tasks
+that are bound right now, inside the bound tenant, and cannot record effect outcomes, retry, or move budgets (gateway usage is
+advisory). What remains: (a) a bound session key is not a secret against a process that can read the gateway's state/logs, so
+during a live binding the forger can act as that agent on that one task (read it, request approvals, reserve/mark unknown,
+export audit events); (b) as `main` it keeps `main`'s own rights. The real fix stays DEC-05 (sandbox `main`'s exec away from the
+state dir and secrets) plus the broker-side ledger correlation.
