@@ -1,9 +1,12 @@
-"""Who is calling the HQ control plane. Exactly three principals, each with its own key:
+"""Who is calling the HQ control plane. Exactly four principals, each with its own key:
 
   owner  the app BFF, with the EXISTING service signature (SERVICE_AUTH_SECRET, app/service_auth.py) and a signed acting account
          (`x-svc-acct`, i.e. a verified owner session). Nothing changes in that mechanism; it is reused as is.
   TD-A   the core gateway (main, mizan, mimar, rawaj, ibdaa), HMAC key HQ_GATEWAY_TDA_SECRET.
   TD-B   the assurance gateway (miyar, haseen only), HMAC key HQ_GATEWAY_TDB_SECRET.
+  BROKER the executor of external effects (R1.2, R4 M8), HMAC key HQ_BROKER_SECRET, asserting the TD-A agent it executes for.
+         Limited to the routes in app/hq/router.py BROKER_ROUTES (403 broker_route_forbidden elsewhere, decided here, before body
+         validation). It needs neither gateway key.
 
 A gateway asserts the agentId that its own runtime resolved (never the model's text). The assertion is inside the signature, so a
 key for one gateway can neither sign for the other gateway nor change the asserted agent. The binding rules are enforced here AND
@@ -14,6 +17,8 @@ again in SQL (registry trust_domain, CHECK constraints, SECURITY DEFINER functio
 
 Wire format (gateway): headers x-hq-gw (TD-A|TD-B), x-hq-agent, x-hq-ts, x-hq-nonce, x-hq-sig; signature
   hex(HMAC-SHA256(key, "basht-hq-gw-v1\\n<gw>\\n<METHOD>\\n<path?query>\\n<ts>\\n<nonce>\\n<sha256(body)>\\n<agent>"))
+Broker: the same five headers with x-hq-gw: BROKER and the context string "basht-hq-broker-v1" instead of "basht-hq-gw-v1"
+(docs/hq/HQ-CONTROL-PLANE-COORDINATION.md §7).
 Same freshness window (+-60 s) and the same single-use nonce store as the BFF signature (domain-separated nonce). All failures are
 the same 401 (no oracle); policy refusals after a valid signature are 403.
 """
@@ -41,6 +46,16 @@ from ..service_auth import (BODY_READ_DEADLINE_SECONDS, MAX_BODY_BYTES, MIN_SECR
 log = logging.getLogger("safwan.hq.auth")
 
 GW_CONTEXT = "basht-hq-gw-v1"
+BROKER_CONTEXT = "basht-hq-broker-v1"
+BROKER = "BROKER"
+BROKER_SECRET = "HQ_BROKER_SECRET"
+# The broker's route allowlist, by endpoint function name in app/hq/router.py (docs/hq/HQ-CONTROL-PLANE-COORDINATION.md §7.3).
+# Every other HQ route refuses the broker with 403 broker_route_forbidden (tested route by route).
+BROKER_ROUTES = frozenset({
+    "hq_session_binding", "hq_preflight",
+    "hq_effect_reserve", "hq_effect_in_flight", "hq_effect_confirm", "hq_effect_unknown", "hq_effect_fail", "hq_effect_retry",
+    "hq_effect_get", "hq_approval_consume", "hq_usage", "hq_broker_event",
+})
 H_GW, H_AGENT, H_TS, H_NONCE, H_SIG = "x-hq-gw", "x-hq-agent", "x-hq-ts", "x-hq-nonce", "x-hq-sig"
 GW_HEADERS = (H_GW, H_AGENT, H_TS, H_NONCE, H_SIG)
 SVC_HEADERS = ("x-svc-ts", "x-svc-nonce", "x-svc-sig", "x-svc-acct")
@@ -54,14 +69,22 @@ _TS_RE = re.compile(r"[0-9]{1,12}")
 
 @dataclass(frozen=True)
 class Principal:
-    kind: str                      # "owner" | "agent"
-    gateway: str | None = None     # "TD-A" | "TD-B" for agents
-    agent_id: str | None = None
+    kind: str                      # "owner" | "agent" | "broker"
+    gateway: str | None = None     # "TD-A" | "TD-B" for agents; "TD-A" (the acted-for agent's domain) for the broker
+    agent_id: str | None = None    # agents: the asserted agent; broker: the TD-A agent it executes for
     account_id: UUID | None = None
 
     @property
     def is_owner(self) -> bool:
         return self.kind == "owner"
+
+    @property
+    def is_broker(self) -> bool:
+        return self.kind == "broker"
+
+    @property
+    def is_gateway_agent(self) -> bool:
+        return self.kind == "agent"
 
     @property
     def is_overseer(self) -> bool:
@@ -70,11 +93,19 @@ class Principal:
     @property
     def ref(self) -> str:
         """Actor reference stored in rows (created_by, decided_by, ...)."""
+        if self.is_broker:
+            return "broker"
         return f"owner:{self.account_id}" if self.is_owner else f"agent:{self.agent_id}"
 
     @property
     def short_ref(self) -> str:
+        if self.is_broker:
+            return "broker"
         return "owner" if self.is_owner else f"agent:{self.agent_id}"
+
+    @property
+    def audit_gateway(self) -> str | None:
+        return BROKER if self.is_broker else self.gateway
 
 
 def gw_canonical(gw: str, method: str, target: str, ts: int, nonce: str, body_hash: str, agent: str) -> bytes:
@@ -83,6 +114,14 @@ def gw_canonical(gw: str, method: str, target: str, ts: int, nonce: str, body_ha
 
 def gw_sign(secret: bytes, gw: str, method: str, target: str, ts: int, nonce: str, body: bytes, agent: str) -> str:
     return hmac.new(secret, gw_canonical(gw, method, target, ts, nonce, body_sha256(body), agent), hashlib.sha256).hexdigest()
+
+
+def broker_canonical(method: str, target: str, ts: int, nonce: str, body_hash: str, agent: str) -> bytes:
+    return "\n".join([BROKER_CONTEXT, BROKER, method.upper(), target, str(ts), nonce, body_hash, agent]).encode("utf-8")
+
+
+def broker_sign(secret: bytes, method: str, target: str, ts: int, nonce: str, body: bytes, agent: str) -> str:
+    return hmac.new(secret, broker_canonical(method, target, ts, nonce, body_sha256(body), agent), hashlib.sha256).hexdigest()
 
 
 def assertion_allowed(gateway: str, agent_id: str) -> bool:
@@ -104,20 +143,49 @@ def _unavailable(reason: str) -> HTTPException:
     return HTTPException(status_code=503, detail={"code": "hq_gateway_unconfigured"})
 
 
-def gateway_keys(gateway: str) -> list[bytes]:
-    """Current + optional previous key (rotation). A key that is short, shared with the other gateway, or equal to the BFF or
-    browser secret is refused: the three principals must never be interchangeable."""
-    name = GATEWAY_SECRETS[gateway]
+_ALL_KEY_NAMES = (*GATEWAY_SECRETS.values(), BROKER_SECRET)
+
+
+def _principal_keys(name: str) -> list[bytes] | None:
+    """Current + optional previous key (rotation) of `name`; None if missing/short, ValueError if equal to another principal's."""
     keys = [v.encode() for v in (os.environ.get(name), os.environ.get(name + "_PREVIOUS")) if v]
-    if not keys or len(keys[0]) < MIN_SECRET_BYTES or any(len(k) < MIN_SECRET_BYTES for k in keys):
-        raise _unavailable(f"{name} missing or too short")
-    others = {v.encode() for n in GATEWAY_SECRETS.values() if n != name
-              for v in (os.environ.get(n), os.environ.get(n + "_PREVIOUS")) if v}
+    if not keys or any(len(k) < MIN_SECRET_BYTES for k in keys):
+        return None
+    others = {v.encode() for n in _ALL_KEY_NAMES if n != name for v in (os.environ.get(n), os.environ.get(n + "_PREVIOUS")) if v}
     others |= {v.encode() for v in (os.environ.get("SERVICE_AUTH_SECRET"), os.environ.get("SERVICE_AUTH_SECRET_PREVIOUS"),
                                     os.environ.get("BROWSER_SERVICE_TOKEN")) if v}
     if any(k in others for k in keys):
-        raise _unavailable(f"{name} equals another principal's secret")
+        raise ValueError(name)
     return keys
+
+
+def gateway_keys(gateway: str) -> list[bytes]:
+    """Current + optional previous key (rotation). A key that is short, shared with the other gateway or the broker, or equal to
+    the BFF or browser secret is refused: the principals must never be interchangeable."""
+    name = GATEWAY_SECRETS[gateway]
+    try:
+        keys = _principal_keys(name)
+    except ValueError:
+        raise _unavailable(f"{name} equals another principal's secret") from None
+    if keys is None:
+        raise _unavailable(f"{name} missing or too short")
+    return keys
+
+
+def broker_keys() -> list[bytes]:
+    try:
+        keys = _principal_keys(BROKER_SECRET)
+    except ValueError:
+        keys = None
+    if keys is None:
+        log.error("hq auth unavailable: broker key missing, short or shared")
+        raise HTTPException(status_code=503, detail={"code": "hq_broker_unconfigured"})
+    return keys
+
+
+def _endpoint_name(request: Request) -> str:
+    ep = request.scope.get("endpoint")
+    return getattr(ep, "__name__", "") if ep is not None else ""
 
 
 async def _verify_gateway(request: Request, store: NonceStore | None) -> Principal:
@@ -127,10 +195,11 @@ async def _verify_gateway(request: Request, store: NonceStore | None) -> Princip
     gw, agent, ts_raw, nonce, sig = (h.get(n) for n in GW_HEADERS)
     if not gw or not agent or not ts_raw or not nonce or not sig:
         raise _deny("missing headers")
-    if gw not in GATEWAY_SECRETS or not _AGENT_RE.fullmatch(agent) or not _TS_RE.fullmatch(ts_raw) \
+    if (gw not in GATEWAY_SECRETS and gw != BROKER) or not _AGENT_RE.fullmatch(agent) or not _TS_RE.fullmatch(ts_raw) \
             or not _NONCE_RE.fullmatch(nonce) or not _SIG_RE.fullmatch(sig):
         raise _deny("malformed headers")
-    keys = gateway_keys(gw)
+    is_broker = gw == BROKER
+    keys = broker_keys() if is_broker else gateway_keys(gw)
     if collides_with_service_secret():
         raise _unavailable("SERVICE_AUTH_SECRET equals BROWSER_SERVICE_TOKEN")
     if store is None:
@@ -144,7 +213,8 @@ async def _verify_gateway(request: Request, store: NonceStore | None) -> Princip
     except TimeoutError:
         raise HTTPException(status_code=408, detail={"code": "request_timeout"}) from None
     target = request.url.path + (("?" + request.url.query) if request.url.query else "")
-    message = gw_canonical(gw, request.method, target, ts, nonce, body_sha256(body), agent)
+    message = (broker_canonical(request.method, target, ts, nonce, body_sha256(body), agent) if is_broker
+               else gw_canonical(gw, request.method, target, ts, nonce, body_sha256(body), agent))
     matched = False
     for key in keys:
         matched |= hmac.compare_digest(hmac.new(key, message, hashlib.sha256).hexdigest(), sig)
@@ -153,12 +223,21 @@ async def _verify_gateway(request: Request, store: NonceStore | None) -> Princip
     if abs(time.time() - ts) > SKEW_SECONDS:
         raise _deny("timestamp outside window at claim time")
     try:
-        fresh = await run_in_threadpool(store.claim, "hq-gw:" + nonce, NONCE_TTL_SECONDS)  # domain-separated from BFF nonces
+        fresh = await run_in_threadpool(store.claim, ("hq-broker:" if is_broker else "hq-gw:") + nonce,
+                                        NONCE_TTL_SECONDS)  # domain-separated from BFF nonces and from each other
     except Exception as exc:  # noqa: BLE001 - any store failure fails closed
         log.error("hq nonce store error: %s", type(exc).__name__)
         raise HTTPException(status_code=503, detail={"code": "service_auth_unavailable"}) from None
     if not fresh:
         raise _deny("replayed nonce")
+    if is_broker:
+        if not assertion_allowed("TD-A", agent):   # the broker executes for TD-A agents only: never miyar/haseen/owner
+            log.warning("hq broker asserted an agent outside TD-A")
+            raise HTTPException(status_code=403, detail={"code": "agent_not_in_gateway_domain"})
+        if _endpoint_name(request) not in BROKER_ROUTES:
+            log.warning("hq broker called a route outside its allowlist")
+            raise HTTPException(status_code=403, detail={"code": "broker_route_forbidden"})
+        return Principal(kind="broker", gateway="TD-A", agent_id=agent)
     if not assertion_allowed(gw, agent):
         # authenticated, but the gateway asserted an agent outside its trust domain: a policy refusal, not an auth failure
         log.warning("hq gateway %s asserted an agent outside its domain", gw)
@@ -173,7 +252,7 @@ async def require_hq_principal(
 ) -> Principal:
     if not enabled():
         raise HTTPException(status_code=404, detail={"code": "not_found"})  # double gate: the router is not mounted either
-    has_gw = any(n in request.headers for n in GW_HEADERS)
+    has_gw = any(n in request.headers for n in GW_HEADERS)  # gateways and the broker share the header names
     has_svc = any(n in request.headers for n in SVC_HEADERS)
     if has_gw and has_svc:
         raise _deny("mixed principal headers")

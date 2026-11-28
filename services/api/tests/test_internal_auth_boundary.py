@@ -132,7 +132,8 @@ SIGNED_ROUTES = {
 BROWSER_TOKEN_ROUTES = {("POST", "/internal/browser/smoke"), ("POST", "/internal/browser/read")}
 # A THIRD mechanism, present only when HQ_CONTROL_PLANE_ENABLED is set at startup (BASHT HQ control plane, local prototype,
 # docs/hq/HQ-CONTROL-PLANE-COORDINATION.md): `require_hq_principal` = the BFF signature above (owner, with a signed account) OR a
-# gateway signature (HQ_GATEWAY_TDA_SECRET / HQ_GATEWAY_TDB_SECRET asserting an agentId). Listed deliberately, route by route.
+# gateway signature (HQ_GATEWAY_TDA_SECRET / HQ_GATEWAY_TDB_SECRET asserting an agentId) OR the broker signature (HQ_BROKER_SECRET,
+# limited to app.hq.auth.BROKER_ROUTES). Listed deliberately, route by route.
 HQ_ROUTES = {
     ("GET", "/internal/v1/hq/agents"),
     ("POST", "/internal/v1/hq/agents/readiness"),
@@ -151,6 +152,7 @@ HQ_ROUTES = {
     ("POST", "/internal/v1/hq/approvals/consume"),
     ("POST", "/internal/v1/hq/effects/reserve"),
     ("POST", "/internal/v1/hq/effects/get"),
+    ("POST", "/internal/v1/hq/effects/in_flight"),
     ("POST", "/internal/v1/hq/effects/confirm"),
     ("POST", "/internal/v1/hq/effects/unknown"),
     ("POST", "/internal/v1/hq/effects/fail"),
@@ -180,6 +182,9 @@ HQ_ROUTES = {
     ("POST", "/internal/v1/hq/sessions/unbind"),
     ("POST", "/internal/v1/hq/gateway/tool-events"),
     ("POST", "/internal/v1/hq/audit/gateway-events"),
+    ("POST", "/internal/v1/hq/broker/events"),
+    ("POST", "/internal/v1/hq/oversight/scope"),
+    ("POST", "/internal/v1/hq/audit/heads"),
 }
 HQ_MOUNTED = _hq.enabled()  # evaluated like app/main.py, at import time
 # The signature dependency, and its two larger-body variants (same check; 10 MiB raw audio, 19 MiB photo JSON) — each only on

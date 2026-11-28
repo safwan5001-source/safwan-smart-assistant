@@ -22,7 +22,7 @@ from fastapi.testclient import TestClient
 from psycopg.conninfo import make_conninfo
 
 from app.db.migrate import migrate
-from app.hq.auth import Principal, gw_sign
+from app.hq.auth import Principal, broker_sign, gw_sign
 from app.hq.db import hq_transaction
 from app.hq.migrate import migrate_hq
 from app.service_auth import sign
@@ -31,6 +31,7 @@ from tests import pg_support
 SVC_SECRET = "hq-test-bff-secret-0123456789abcdef-0123456789"
 TDA_SECRET = "hq-test-td-a-secret-0123456789abcdef-012345678"
 TDB_SECRET = "hq-test-td-b-secret-0123456789abcdef-012345678"
+BROKER_SECRET = "hq-test-broker-secret-0123456789abcdef-0123456"
 OWNER_ACCOUNT = UUID("33333333-3333-4333-8333-333333333333")
 GATEWAY_OF = {"main": "TD-A", "mizan": "TD-A", "mimar": "TD-A", "rawaj": "TD-A", "ibdaa": "TD-A", "miyar": "TD-B", "haseen": "TD-B"}
 SECRET_OF = {"TD-A": TDA_SECRET, "TD-B": TDB_SECRET}
@@ -97,8 +98,9 @@ def hq_env(monkeypatch, hq_db) -> HQDatabase:
     monkeypatch.setenv("SERVICE_AUTH_SECRET", SVC_SECRET)
     monkeypatch.setenv("HQ_GATEWAY_TDA_SECRET", TDA_SECRET)
     monkeypatch.setenv("HQ_GATEWAY_TDB_SECRET", TDB_SECRET)
+    monkeypatch.setenv("HQ_BROKER_SECRET", BROKER_SECRET)
     for var in ("SERVICE_NONCE_STORE", "SERVICE_AUTH_SECRET_PREVIOUS", "BROWSER_SERVICE_TOKEN",
-                "HQ_GATEWAY_TDA_SECRET_PREVIOUS", "HQ_GATEWAY_TDB_SECRET_PREVIOUS"):
+                "HQ_GATEWAY_TDA_SECRET_PREVIOUS", "HQ_GATEWAY_TDB_SECRET_PREVIOUS", "HQ_BROKER_SECRET_PREVIOUS"):
         monkeypatch.delenv(var, raising=False)
     return hq_db
 
@@ -112,10 +114,39 @@ def make_app() -> FastAPI:
 
 
 class HQClient:
-    """Signs requests exactly as the BFF (owner) and the two gateways would."""
+    """Signs requests exactly as the BFF (owner), the two gateways and the broker would.
+
+    R1.2: gateway / broker calls on tenant data need the agent's live session binding. With `auto_session` (default) the client
+    simulates the control plane waking the agent: for a body naming a tenant AND a task it first binds a fresh `hook:hq:` key
+    for (agent, task) as the owner (only succeeds for the task's assignee with tenant access) and sends it; for a body naming
+    only a tenant it reuses the agent's latest key in that tenant. It never injects for `main`, for bodies without a tenant, or
+    when the body already has `session_key`. Tests of the binding rules themselves pass auto_session=False."""
 
     def __init__(self, client: TestClient) -> None:
         self.c = client
+        self.keys: dict[tuple[str, str, str], str] = {}
+
+    def remember(self, agent: str, tenant: str, task: str, key: str) -> None:
+        self.keys[(agent, tenant, str(task))] = key
+
+    def _auto_session(self, agent: str, path: str, body):
+        if agent == "main" or path.removeprefix(P) not in BOUND_PATHS or not isinstance(body, dict) or "session_key" in body \
+                or body.get("tenant_id") is None:
+            return body
+        tenant, task = body["tenant_id"], body.get("task_id")
+        if task is not None:
+            key = self.keys.get((agent, tenant, str(task)))
+            if key is None:
+                key = "hook:hq:auto-" + uuid4().hex[:12]
+                r = self.owner(f"{P}/sessions/bind", {"agent_id": agent, "session_key": key, "tenant_id": tenant, "task_id": task})
+                if r.status_code != 200:
+                    return body
+                self.remember(agent, tenant, task, key)
+            return {**body, "session_key": key}
+        for (a, t, _), key in reversed(list(self.keys.items())):
+            if a == agent and t == tenant:
+                return {**body, "session_key": key}
+        return body
 
     @staticmethod
     def _body(body) -> bytes:
@@ -131,11 +162,26 @@ class HQClient:
         return self.c.request(method, path, content=raw, headers=headers)
 
     def agent(self, agent: str, path: str, body=None, method: str = "POST", gw: str | None = None, secret: str | None = None,
-              nonce: str | None = None, ts: int | None = None):
+              nonce: str | None = None, ts: int | None = None, auto_session: bool = True):
+        if auto_session:
+            body = self._auto_session(agent, path, body)
         gw = gw or GATEWAY_OF.get(agent, "TD-A")
         raw, ts, nonce = self._body(body), ts or int(time.time()), nonce or secrets.token_urlsafe(24)
         sig = gw_sign((secret or SECRET_OF[gw]).encode(), gw, method, path, ts, nonce, raw, agent)
         return self.c.request(method, path, content=raw, headers={"x-hq-gw": gw, "x-hq-agent": agent, "x-hq-ts": str(ts),
+                                                                   "x-hq-nonce": nonce, "x-hq-sig": sig,
+                                                                   "content-type": "application/json"})
+
+
+    def broker(self, agent: str, path: str, body=None, method: str = "POST", secret: str | None = None, nonce: str | None = None,
+               ts: int | None = None, auto_session: bool = True):
+        """Signs as the BROKER principal (HQ_BROKER_SECRET, context basht-hq-broker-v1) executing for `agent`; it presents the
+        agent's own session key (shared with `agent()`'s auto-binding)."""
+        if auto_session:
+            body = self._auto_session(agent, path, body)
+        raw, ts, nonce = self._body(body), ts or int(time.time()), nonce or secrets.token_urlsafe(24)
+        sig = broker_sign((secret or BROKER_SECRET).encode(), method, path, ts, nonce, raw, agent)
+        return self.c.request(method, path, content=raw, headers={"x-hq-gw": "BROKER", "x-hq-agent": agent, "x-hq-ts": str(ts),
                                                                    "x-hq-nonce": nonce, "x-hq-sig": sig,
                                                                    "content-type": "application/json"})
 
@@ -146,6 +192,11 @@ def hq(hq_env) -> HQClient:
 
 
 P = "/internal/v1/hq"
+# the tenant-data routes whose bodies take `session_key` (store.resolve_scope); the only ones auto_session touches
+BOUND_PATHS = frozenset({"/tasks", "/tasks/get", "/tasks/list", "/tasks/transition", "/grants/check", "/approvals/request",
+                         "/approvals/consume", "/effects/reserve", "/effects/get", "/effects/in_flight", "/effects/confirm",
+                         "/effects/unknown", "/effects/fail", "/effects/retry", "/usage", "/preflight", "/knowledge/propose",
+                         "/knowledge/search", "/broker/events"})
 
 
 def ok(resp, status: int = 200) -> dict:
@@ -186,6 +237,28 @@ def start(hq: HQClient, task: dict, tenant: str = "alpha") -> None:
     ok(hq.owner(f"{P}/tasks/transition", {"tenant_id": tenant, "task_id": task["task_id"], "to_state": "in_progress"}))
 
 
+def bind(hq: HQClient, task: dict, agent: str | None = None, key: str | None = None, tenant: str | None = None,
+         ttl: int | None = None) -> str:
+    """Owner/CP binds `key` (default hook:hq:<random>) to the task for its assignee; returns the session key."""
+    key = key or ("hook:hq:" + uuid4().hex[:12])
+    body = {"agent_id": agent or task["assignee"], "session_key": key, "tenant_id": tenant or task["tenant_id"],
+            "task_id": task["task_id"]}
+    if ttl:
+        body["ttl_seconds"] = ttl
+    ok(hq.owner(f"{P}/sessions/bind", body))
+    hq.remember(body["agent_id"], body["tenant_id"], task["task_id"], key)
+    return key
+
+
+def session_for(hq: HQClient, agent: str, tenant: str = "alpha") -> str:
+    """A live binding of `agent` in `tenant` (a small task assigned to it, bound by the owner/CP), cached per client."""
+    cache = hq.__dict__.setdefault("_sessions", {})
+    if (agent, tenant) not in cache:
+        t = new_task(hq, tenant=tenant, assignee=agent, title=f"session {agent}")
+        cache[(agent, tenant)] = bind(hq, t)
+    return cache[(agent, tenant)]
+
+
 def grant(hq: HQClient, grantee: str, ops: list[str], tenant: str = "alpha", ttl: int = 3600, task_ids=()) -> dict:
     return ok(hq.owner(f"{P}/grants", {"tenant_id": tenant, "grantee": grantee, "operations": ops, "ttl_seconds": ttl,
                                         "task_ids": list(task_ids)}))
@@ -208,6 +281,10 @@ def agent_principal(agent: str) -> Principal:
     return Principal(kind="agent", gateway=GATEWAY_OF[agent], agent_id=agent)
 
 
+def broker_principal(agent: str) -> Principal:
+    return Principal(kind="broker", gateway="TD-A", agent_id=agent)
+
+
 __all__ = ["hq_template", "hq_login", "hq_db", "owner_sql", "hq_env", "hq", "HQClient", "HQDatabase", "P", "ok", "code", "seed",
-           "new_task", "start", "grant", "as_principal", "OWNER", "agent_principal", "make_app", "DIGEST_A", "DIGEST_B",
-           "SVC_SECRET", "TDA_SECRET", "TDB_SECRET", "OWNER_ACCOUNT", "GATEWAY_OF"]
+           "new_task", "start", "grant", "bind", "session_for", "as_principal", "OWNER", "agent_principal", "broker_principal", "make_app",
+           "DIGEST_A", "DIGEST_B", "SVC_SECRET", "TDA_SECRET", "TDB_SECRET", "BROKER_SECRET", "OWNER_ACCOUNT", "GATEWAY_OF"]

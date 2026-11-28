@@ -6,7 +6,8 @@ import psycopg
 import pytest
 
 from tests.hq_support import *  # noqa: F403
-from tests.hq_support import DIGEST_A, OWNER, P, agent_principal, as_principal, code, new_task, ok, seed
+from app.hq import store
+from tests.hq_support import DIGEST_A, OWNER, P, agent_principal, as_principal, bind, code, new_task, ok, seed, session_for
 
 SAME_ID = UUID("44444444-4444-4444-8444-444444444444")
 SAME_TITLE = "Payroll reconciliation"
@@ -32,30 +33,44 @@ def twins(hq, owner_sql):
     return hq
 
 
-def test_api_reads_never_cross_tenants(twins):
+def _twin(tenant: str) -> dict:
+    return {"tenant_id": tenant, "task_id": str(SAME_ID), "assignee": "mizan" if tenant == "alpha" else "rawaj"}
+
+
+def test_api_reads_never_cross_tenants(twins, hq_db):
     hq = twins
-    # mizan: alpha only
-    tasks = ok(hq.agent("mizan", f"{P}/tasks/list", {}))["tasks"]
+    # mizan: alpha only, and (R1.2) only from inside its bound session
+    mk = bind(hq, _twin("alpha"))
+    tasks = ok(hq.agent("mizan", f"{P}/tasks/list", {"session_key": mk}))["tasks"]
     assert [(t["tenant_id"], t["task_id"]) for t in tasks] == [("alpha", str(SAME_ID))]
-    assert ok(hq.agent("mizan", f"{P}/tasks/list", {"title": SAME_TITLE}))["tasks"][0]["tenant_id"] == "alpha"
-    assert ok(hq.agent("mizan", f"{P}/tasks/list", {"tenant_id": "beta"}))["tasks"] == []
-    r = hq.agent("mizan", f"{P}/tasks/get", {"tenant_id": "beta", "task_id": str(SAME_ID)})
-    assert r.status_code == 404                                    # same id, other tenant: not found, not "forbidden"
-    assert ok(hq.agent("mizan", f"{P}/tasks/get", {"tenant_id": "alpha", "task_id": str(SAME_ID)}))["assignee"] == "mizan"
+    assert ok(hq.agent("mizan", f"{P}/tasks/list", {"session_key": mk, "title": SAME_TITLE}))["tasks"][0]["tenant_id"] == "alpha"
+    assert code(hq.agent("mizan", f"{P}/tasks/list", {"session_key": mk, "tenant_id": "beta"})) == "tenant_not_bound"
+    assert code(hq.agent("mizan", f"{P}/tasks/list", {}, auto_session=False)) == "session_binding_required"
+    r = hq.agent("mizan", f"{P}/tasks/get", {"session_key": mk, "tenant_id": "beta", "task_id": str(SAME_ID)})
+    assert r.status_code == 409 and code(r) == "tenant_not_bound"
+    with as_principal(hq_db.runtime_dsn, agent_principal("mizan")) as conn:   # below the API: same id, other tenant = not found
+        with pytest.raises(store.HQError) as e:
+            store.get_task(conn, agent_principal("mizan"), "beta", SAME_ID)
+    assert e.value.status == 404
+    assert ok(hq.agent("mizan", f"{P}/tasks/get", {"session_key": mk}))["assignee"] == "mizan"
     assert [t["tenant_id"] for t in ok(hq.agent("mizan", f"{P}/tenants", method="GET"))["tenants"]] == ["alpha"]
     # rawaj: beta only
-    assert [t["tenant_id"] for t in ok(hq.agent("rawaj", f"{P}/tasks/list", {}))["tasks"]] == ["beta"]
+    rk = bind(hq, _twin("beta"))
+    assert [t["tenant_id"] for t in ok(hq.agent("rawaj", f"{P}/tasks/list", {"session_key": rk}))["tasks"]] == ["beta"]
     # the owner sees both
     assert sorted(t["tenant_id"] for t in ok(hq.owner(f"{P}/tasks/list", {"title": SAME_TITLE}))["tasks"]) == ["alpha", "beta"]
 
 
 def test_knowledge_search_returns_own_tenant_and_global_only(twins):
     hq = twins
-    recs = ok(hq.agent("mizan", f"{P}/knowledge/search", {"query": "Payroll"}))["records"]
+    mk = bind(hq, _twin("alpha"))
+    recs = ok(hq.agent("mizan", f"{P}/knowledge/search", {"query": "Payroll", "session_key": mk}))["records"]
     assert sorted((r["scope_kind"], r["tenant_id"]) for r in recs) == [("global", None), ("tenant", "alpha")]
     assert all("beta" not in r["body"] for r in recs)
+    assert code(hq.agent("mizan", f"{P}/knowledge/search", {"query": "secret", "tenant_id": "beta", "session_key": mk})) \
+        == "tenant_not_bound"
     assert hq.agent("mizan", f"{P}/knowledge/search", {"query": "secret", "tenant_id": "beta"}).status_code == 403
-    assert ok(hq.agent("mizan", f"{P}/knowledge/search", {"query": "secret of beta"}))["records"] == []
+    assert ok(hq.agent("mizan", f"{P}/knowledge/search", {"query": "secret of beta", "session_key": mk}))["records"] == []
 
 
 def test_same_idempotency_key_in_two_tenants_creates_two_tasks_not_a_leak(hq):
@@ -101,8 +116,8 @@ def test_cross_tenant_references_are_impossible_by_construction(twins, owner_sql
     refs = [
         "INSERT INTO hq.approvals (tenant_id, task_id, agent_id, action, payload_digest, summary, expires_at)"
         " VALUES ('beta', %(t)s, 'rawaj', 'x.y', %(d)s, '{}', now() + interval '5 minutes')",
-        "INSERT INTO hq.effects (tenant_id, idempotency_key, agent_id, task_id, step, payload_digest) VALUES ('beta',"
-        " encode(sha256(convert_to('rawaj|' || %(t)s || '|s|' || %(d)s, 'UTF8')), 'hex'), 'rawaj', %(t)s::uuid, 's', %(d)s)",
+        "INSERT INTO hq.effects (tenant_id, idempotency_key, agent_id, task_id, step, action_class, payload_digest) VALUES ('beta',"
+        " encode(sha256(convert_to('rawaj|' || %(t)s || '|s|' || %(d)s, 'UTF8')), 'hex'), 'rawaj', %(t)s::uuid, 's', 's', %(d)s)",
         "INSERT INTO hq.task_events (tenant_id, task_id, actor, kind) VALUES ('beta', %(t)s, 'owner', 'x.y')",
         "INSERT INTO hq.usage_samples (tenant_id, agent_id, task_id, cost_usd, recorded_by) VALUES ('beta', 'rawaj', %(t)s, 1, 'owner')",
         "INSERT INTO hq.tasks (tenant_id, title, created_by, parent_task_id, idempotency_key, state)"
@@ -126,14 +141,17 @@ def test_agents_propose_into_their_tenant_only_and_owner_approves(hq):
     seed(hq)
     body = {"scope_kind": "tenant", "tenant_id": "alpha", "domain": "finance", "title": "Alpha VAT calendar", "body": "Quarterly",
             "source": "ZATCA", "confidence": "high", "sensitivity": "internal"}
-    rec = ok(hq.agent("mizan", f"{P}/knowledge/propose", body))
-    assert rec["status"] == "proposed"
-    assert code(hq.agent("mizan", f"{P}/knowledge/propose", {**body, "tenant_id": "beta"})) == "tenant_forbidden"
-    assert ok(hq.agent("mimar", f"{P}/knowledge/search", {"query": "VAT calendar"}))["records"] == []  # not yet approved
+    mk = session_for(hq, "mizan")
+    rec = ok(hq.agent("mizan", f"{P}/knowledge/propose", {**body, "session_key": mk}))
+    assert rec["status"] == "proposed" and rec["tenant_id"] == "alpha"
+    assert code(hq.agent("mizan", f"{P}/knowledge/propose", {**body, "tenant_id": "beta", "session_key": mk})) == "tenant_not_bound"
+    search = lambda a, t="alpha": hq.agent(a, f"{P}/knowledge/search", {"query": "VAT calendar",  # noqa: E731
+                                                                        "session_key": session_for(hq, a, t)})
+    assert ok(search("mimar"))["records"] == []  # not yet approved
     assert hq.agent("main", f"{P}/knowledge/approve", {"pk": rec["pk"]}).status_code == 403
     ok(hq.owner(f"{P}/knowledge/approve", {"pk": rec["pk"]}))
-    assert len(ok(hq.agent("mimar", f"{P}/knowledge/search", {"query": "VAT calendar"}))["records"]) == 1
-    assert ok(hq.agent("rawaj", f"{P}/knowledge/search", {"query": "VAT calendar"}))["records"] == []
+    assert len(ok(search("mimar"))["records"]) == 1
+    assert ok(search("rawaj", "beta"))["records"] == []
 
 
 def test_effects_and_approvals_of_another_tenant_are_invisible(hq, owner_sql):
@@ -142,8 +160,13 @@ def test_effects_and_approvals_of_another_tenant_are_invisible(hq, owner_sql):
     ok(hq.owner(f"{P}/tasks/transition", {"tenant_id": "beta", "task_id": t["task_id"], "to_state": "in_progress"}))
     eff = ok(hq.agent("rawaj", f"{P}/effects/reserve", {"tenant_id": "beta", "task_id": t["task_id"], "step": "ads.publish",
                                                        "payload_digest": DIGEST_A}))["effect"]
-    assert hq.agent("mizan", f"{P}/effects/get", {"tenant_id": "beta", "effect_id": eff["effect_id"]}).status_code == 404
+    mk = session_for(hq, "mizan")
+    assert code(hq.agent("mizan", f"{P}/effects/get", {"tenant_id": "beta", "effect_id": eff["effect_id"]})) \
+        == "session_binding_required"
+    assert code(hq.agent("mizan", f"{P}/effects/get", {"session_key": mk, "tenant_id": "beta", "effect_id": eff["effect_id"]})) \
+        == "tenant_not_bound"
+    assert hq.agent("mizan", f"{P}/effects/get", {"session_key": mk, "effect_id": eff["effect_id"]}).status_code == 404
     assert code(hq.agent("mizan", f"{P}/effects/reserve", {"tenant_id": "beta", "task_id": t["task_id"], "step": "ads.publish",
-                                                          "payload_digest": DIGEST_A})) == "tenant_forbidden"
-    r = ok(hq.agent("mizan", f"{P}/preflight", {"agent_id": "mizan", "tenant_id": "beta"}))
+                                                          "payload_digest": DIGEST_A})) == "session_binding_required"
+    r = ok(hq.owner(f"{P}/preflight", {"agent_id": "mizan", "tenant_id": "beta"}))
     assert "tenant_forbidden" in r["reasons"]

@@ -10,7 +10,7 @@ import psycopg
 import pytest
 
 from tests.hq_support import *  # noqa: F403
-from tests.hq_support import DIGEST_A, OWNER, P, agent_principal, as_principal, code, new_task, ok, seed, start
+from tests.hq_support import DIGEST_A, OWNER, P, agent_principal, as_principal, code, new_task, ok, seed, session_for, start
 
 EVIDENCE = ["audit:seq:12", "daftra:journal:2026-11:44"]
 
@@ -42,7 +42,8 @@ def test_overseer_hold_pauses_effects_and_writes_an_owner_alert(hq, owner_sql):
     alert = owner_sql.execute("SELECT kind, source_agent, notify_owner, hold_id::text FROM hq.oversight_alerts").fetchall()
     assert alert == [("hold_placed", "miyar", True, hold["hold_id"])]
     pre = ok(hq.agent("mizan", f"{P}/preflight", {"agent_id": "mizan", "tenant_id": "alpha", "task_id": t["task_id"]}))
-    assert pre == {"decision": "deny", "reasons": ["oversight_hold"]}                      # codes only: no finding, no evidence
+    assert (pre["decision"], pre["reasons"]) == ("deny", ["oversight_hold"])                # codes only: no finding, no evidence
+    assert set(pre) == {"decision", "reasons", "tenant_id", "task_id"}
     res = _reserve(hq, t)
     assert res.status_code == 423 and res.json()["detail"]["reasons"] == ["oversight_hold"]
     other = new_task(hq)
@@ -54,9 +55,11 @@ def test_agent_and_tenant_scopes(hq):
     t = _setup(hq)
     ok(_hold(hq, agent="haseen", scope_kind="agent", agent_id="mizan"))
     assert _reserve(hq, t).status_code == 423
-    assert ok(hq.agent("mimar", f"{P}/preflight", {"agent_id": "mimar", "tenant_id": "alpha"}))["decision"] == "allow"
+    assert ok(hq.agent("mimar", f"{P}/preflight", {"agent_id": "mimar", "session_key": session_for(hq, "mimar")}))["decision"] \
+        == "allow"
     ok(_hold(hq, scope_kind="tenant", tenant_id="beta"))
-    assert "oversight_hold" in ok(hq.agent("rawaj", f"{P}/preflight", {"agent_id": "rawaj", "tenant_id": "beta"}))["reasons"]
+    assert "oversight_hold" in ok(hq.agent("rawaj", f"{P}/preflight", {"agent_id": "rawaj",
+                                                                       "session_key": session_for(hq, "rawaj", "beta")}))["reasons"]
 
 
 def test_ttl_bounds(hq):
@@ -87,7 +90,7 @@ def test_only_td_b_overseers_place_holds_and_main_never_touches_oversight(hq):
 def test_a_hold_grants_no_execution_powers(hq):
     t = _setup(hq)
     ok(_hold(hq, tenant_id="alpha", task_id=t["task_id"]))
-    assert code(_reserve(hq, t, agent="miyar")) == "oversight_has_no_execution_powers"
+    assert code(_reserve(hq, t, agent="miyar")) == "session_binding_required"   # (and the store refuses: test_hq_effects)
     assert hq.agent("miyar", f"{P}/kill-switch", {"scope": "*", "active": True}).status_code == 403
     assert hq.agent("miyar", f"{P}/grants", {"tenant_id": "alpha", "grantee": "mizan", "operations": ["x"], "ttl_seconds": 60}).status_code == 403
     assert hq.agent("miyar", f"{P}/approvals/decide", {"tenant_id": "alpha", "request_id": t["task_id"], "decision": "approve"}).status_code == 403

@@ -29,7 +29,7 @@ B4 will very likely add `0007` (thread table, additive). HQ's draft (annex C7 §
 | | App track (unchanged) | HQ track (new) |
 |---|---|---|
 | Files | `services/api/migrations/NNNN_*.sql` | `services/api/migrations_hq/NNNN_*.sql` |
-| Numbering | `0001..` — **owned by app batches** (B4 takes `0007`, then `0008`…) | `0001..` in its own sequence (today: `0001_hq_control_plane.sql`, `0002_hq_session_bindings_gateway_audit.sql`) |
+| Numbering | `0001..` — **owned by app batches** (B4 takes `0007`, then `0008`…) | `0001..` in its own sequence (today: `0001_hq_control_plane.sql`, `0002_hq_session_bindings_gateway_audit.sql`, `0003_hq_broker_bindings_r4_fixes.sql`) |
 | Version table | `public.schema_migrations` | `hq.schema_migrations` |
 | Objects | schema `public` | schema `hq` only |
 | Runner | `python -m app.db.migrate` (not modified) | `python -m app.hq.migrate` (reuses `discover()`; same filename, contiguity and checksum rules) |
@@ -108,9 +108,13 @@ Schema `hq`: `tenants`, `agents` (15 roles; readiness `target|lab|restricted|act
 `tasks` (13 states, per-tenant idempotency key, delegation depth ≤ 2), `task_events`, `grants`, `approvals`
 (digest-bound, single use), `effects` (at-most-once ledger), `budgets`, `usage_samples`, `kill_switch`, `knowledge_records`
 (`global|tenant`), `oversight_holds`, `oversight_alerts` + `oversight_alert_acks` and `audit_events` (append-only hash chains);
-HQ `0002` adds `session_bindings` (task ↔ hook session), `gateway_tool_events` (third append-only hash chain) and `limits`.
+HQ `0002` adds `session_bindings` (task ↔ hook session), `gateway_tool_events` (third append-only hash chain) and `limits`;
+HQ `0003` (R1.2) adds the BROKER principal (`hq.is_broker()`), the `in_flight` effect state, `effects.action_class` with one
+unresolved effect per (tenant, task, class), broker-only outcomes in `effects_guard`, advisory gateway usage, `oversight_scopes`
+(all-tenants oversight, seeded off) with tenant-scoped oversight read policies, `tasks.kind` (overseers: evidence/remediation
+requests only), per-agent audit-export quotas, `broker_event_append`, and `chain_heads()` / `chain_hash_at()` for anchoring.
 API: `/internal/v1/hq/*` (signed: owner = existing BFF HMAC; gateways TD-A/TD-B = `HQ_GATEWAY_TDA_SECRET` /
-`HQ_GATEWAY_TDB_SECRET`). Tests: `services/api/tests/test_hq_*.py`.
+`HQ_GATEWAY_TDB_SECRET`; broker = `HQ_BROKER_SECRET`, §7). Tests: `services/api/tests/test_hq_*.py`.
 
 ---
 
@@ -158,7 +162,7 @@ All routes are under `/internal/v1/hq`, `POST`, JSON body, `extra="forbid"` (unk
 | `/effects/get` | `{session_key, effect_id, tenant_id?}` | effect row |
 | `/approvals/consume` | `{session_key, request_id, action, payload_digest, tenant_id?, task_id?}` | approval row (`used`) · 409 `approval_*` / `grant_inactive` |
 | `/usage` | `{session_key, agent_id, cost_usd, tokens_in?, tokens_out?, tokens_cached?, tokens_cache_write?, tenant_id?, task_id?}` | budget status + `advisory: false` (broker-recorded usage is what budgets enforce) |
-| `/broker/events` | `{session_key?, event, outcome, effect_id?, params_digest?, risk?, tenant_id?}` | `{seq}` — appended to the hash-chained audit trail as `broker.<event>`, actor `broker`; rate-limited per agent (`hq.limits.broker_events_per_agent_per_minute`, default 600) → 429 `broker_audit_rate_limited` |
+| `/broker/events` | `{session_key, event, outcome, effect_id?, params_digest?, risk?, tenant_id?}` (`session_key` as everywhere: optional only for unbound `main`) | `{seq}` — appended to the hash-chained audit trail as `broker.<event>`, actor `broker`; rate-limited per agent (`hq.limits.broker_events_per_agent_per_minute`, default 600) → 429 `broker_audit_rate_limited` |
 
 Grammars: `session_key` `^[A-Za-z0-9:_.-]{1,200}$` (in practice `hook:hq:<id>` or `agent:<agentId>:hook:hq:<id>`);
 `action` `^[a-z][a-z0-9_.:-]{1,79}$`; `step` `^[A-Za-z0-9_.:-]{1,80}$`; `event` `^[a-z][a-z0-9_.]{1,40}$`;

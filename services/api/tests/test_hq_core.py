@@ -7,7 +7,8 @@ import pytest
 
 from app.hq import session_keys, store
 from tests.hq_support import *  # noqa: F403
-from tests.hq_support import DIGEST_A, DIGEST_B, P, agent_principal, as_principal, code, grant, new_task, ok, seed, start
+from tests.hq_support import (DIGEST_A, DIGEST_B, P, agent_principal, as_principal, code, grant, new_task, ok, seed, session_for,
+                              start)
 
 
 # ── registry ──────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -49,6 +50,7 @@ def test_task_create_is_idempotent_per_key(hq):
 
 def test_tasks_from_non_coordinators_are_proposed_and_only_owner_or_main_accept(hq):
     seed(hq)
+    session_for(hq, "mizan")           # mizan proposes from inside a bound session (R1.2); the proposal lands in the bound tenant
     t = new_task(hq, assignee="mimar", by="mizan")
     assert t["state"] == "proposed" and t["created_by"] == "agent:mizan"
     r = hq.agent("mimar", f"{P}/tasks/transition", {"tenant_id": "alpha", "task_id": t["task_id"], "to_state": "assigned"})
@@ -72,9 +74,14 @@ def test_state_machine_rejects_illegal_transitions(hq):
 def test_only_the_assignee_moves_its_task_and_overseers_never_do(hq):
     seed(hq)
     t = new_task(hq, assignee="mizan")
-    assert code(hq.agent("mimar", f"{P}/tasks/transition", {"tenant_id": "alpha", "task_id": t["task_id"], "to_state": "in_progress"})) == "not_assignee"
+    # R1.2: a non-assignee can never hold a binding to the task (the CP binds only the assignee), so it never gets that far
+    assert code(hq.agent("mimar", f"{P}/tasks/transition", {"tenant_id": "alpha", "task_id": t["task_id"], "to_state": "in_progress"})) \
+        == "session_binding_required"
+    mimar_key = session_for(hq, "mimar")
+    assert code(hq.agent("mimar", f"{P}/tasks/transition", {"session_key": mimar_key, "task_id": t["task_id"],
+                                                             "to_state": "in_progress"})) == "task_not_bound"
     assert code(hq.agent("miyar", f"{P}/tasks/transition", {"tenant_id": "alpha", "task_id": t["task_id"], "to_state": "cancelled"})) \
-        in {"tenant_forbidden", "oversight_has_no_execution_powers"}
+        in {"tenant_forbidden", "oversight_has_no_execution_powers", "session_binding_required"}
 
 
 def test_delegation_depth_is_derived_and_capped_at_two(hq, owner_sql):
@@ -226,7 +233,8 @@ def test_concurrent_consumers_use_an_approval_exactly_once(hq, hq_db):
 # ── kill switch ───────────────────────────────────────────────────────────────────────────────────────────────────────
 def test_kill_switch_scopes_and_owner_only(hq):
     seed(hq)
-    pre = lambda a="mizan", t="alpha": ok(hq.agent(a, f"{P}/preflight", {"agent_id": a, "tenant_id": t}))  # noqa: E731
+    pre = lambda a="mizan", t="alpha": ok(hq.agent(a, f"{P}/preflight", {"agent_id": a, "tenant_id": t,  # noqa: E731
+                                                                          **({} if a == "main" else {"session_key": session_for(hq, a, t)})}))
     assert pre()["decision"] == "allow"
     assert hq.agent("main", f"{P}/kill-switch", {"scope": "*", "active": True}).status_code == 403
     ok(hq.owner(f"{P}/kill-switch", {"scope": "agent:mizan", "active": True, "reason": "test"}))
@@ -241,9 +249,10 @@ def test_kill_switch_scopes_and_owner_only(hq):
 
 def test_preflight_reports_readiness_tenant_and_grant(hq):
     seed(hq)
-    r = ok(hq.agent("ibdaa", f"{P}/preflight", {"agent_id": "ibdaa", "tenant_id": "alpha"}))
+    r = ok(hq.owner(f"{P}/preflight", {"agent_id": "ibdaa", "tenant_id": "alpha"}))   # ibdaa cannot even be bound in alpha
     assert set(r["reasons"]) == {"agent_target", "tenant_forbidden"}
-    r = ok(hq.agent("mizan", f"{P}/preflight", {"agent_id": "mizan", "tenant_id": "alpha", "operation": "broker__x"}))
+    assert code(hq.agent("ibdaa", f"{P}/preflight", {"agent_id": "ibdaa", "tenant_id": "alpha"})) == "session_binding_required"
+    r = ok(hq.agent("mizan", f"{P}/preflight", {"agent_id": "mizan", "session_key": session_for(hq, "mizan"), "operation": "broker__x"}))
     assert r["reasons"] == ["no_active_grant"]
     assert hq.agent("mizan", f"{P}/preflight", {"agent_id": "mimar"}).status_code == 403
 

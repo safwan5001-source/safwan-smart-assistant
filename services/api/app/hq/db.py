@@ -1,6 +1,6 @@
 """Transaction-bound HQ principal scope (the HQ counterpart of app/db/scope.py).
 
-The verified principal is written with set_config(..., true): it cannot outlive the transaction (safe behind transaction pooling)
+The verified principal (owner, TD-A/TD-B gateway agent, or the BROKER acting for a TD-A agent) is written with set_config(..., true): it cannot outlive the transaction (safe behind transaction pooling)
 and every RLS policy / SECURITY DEFINER function in schema `hq` reads it. Only app/hq/auth.py produces a Principal, so request data
 never reaches these settings. The registry half of the gateway binding (agent's trust_domain must equal the calling gateway) is
 checked here, inside the same transaction.
@@ -33,9 +33,11 @@ def hq_transaction(conn: psycopg.Connection, principal: Principal, *, statement_
         else:
             if principal.gateway is None or principal.agent_id is None or not assertion_allowed(principal.gateway, principal.agent_id):
                 raise ScopeRefused("agent_not_in_gateway_domain")
-            conn.execute("SELECT set_config('hq.principal', 'agent', true), set_config('hq.agent_id', %s, true),"
+            if principal.kind not in ("agent", "broker") or (principal.is_broker and principal.gateway != "TD-A"):
+                raise ScopeRefused("agent_not_in_gateway_domain")   # the broker only ever executes for TD-A agents
+            conn.execute("SELECT set_config('hq.principal', %s, true), set_config('hq.agent_id', %s, true),"
                          " set_config('hq.gateway', %s, true), set_config('hq.owner_ref', '', true)",
-                         (principal.agent_id, principal.gateway))
+                         (principal.kind, principal.agent_id, principal.gateway))
             row = conn.execute("SELECT trust_domain FROM hq.agents WHERE agent_id = %s", (principal.agent_id,)).fetchone()
             if row is None or row[0] != principal.gateway:
                 raise ScopeRefused("agent_not_in_gateway_domain")

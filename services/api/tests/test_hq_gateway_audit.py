@@ -7,7 +7,7 @@ import psycopg
 import pytest
 
 from tests.hq_support import *  # noqa: F403
-from tests.hq_support import DIGEST_A, P, agent_principal, as_principal, code, new_task, ok, seed
+from tests.hq_support import DIGEST_A, P, agent_principal, as_principal, code, new_task, ok, seed, session_for
 
 
 def _record(agent="mizan", tool="broker__daftra_read_invoices", **over):
@@ -19,19 +19,25 @@ def _record(agent="mizan", tool="broker__daftra_read_invoices", **over):
     return rec
 
 
-def _send(hq, rec, agent=None):
-    return hq.agent(agent or rec.get("agent_id") or "mizan", f"{P}/gateway/tool-events", rec)
+def _send(hq, rec, agent=None, bound=True):
+    """R1.2 (R4 H2): a TD-A agent other than main exports only from a live bound session; by default the record carries one."""
+    a = agent or rec.get("agent_id") or "mizan"
+    if bound and a not in ("main", "miyar", "haseen") and "session_key" not in rec and rec.get("session_key_digest") is None:
+        rec = {**rec, "session_key": session_for(hq, a, "beta" if a == "rawaj" else "alpha")}
+    return hq.agent(a, f"{P}/gateway/tool-events", rec)
 
 
 def test_append_the_exporters_record_as_is(hq, owner_sql):
     seed(hq)
     r = ok(_send(hq, _record()))
-    assert r["duplicate"] is False and r["bound"] is False and r["tenant_id"] is None
+    assert r["duplicate"] is False and r["bound"] is True and r["tenant_id"] == "alpha"
+    assert code(_send(hq, _record(tool_call_id="call-x"), bound=False)) == "session_binding_required"   # R4 H2
     again = ok(_send(hq, _record()))                              # a retried export of the same host tool call
     assert again["duplicate"] is True and again["seq"] == r["seq"]
     row = owner_sql.execute("SELECT gateway, agent_id, tool, outcome, run_id, tool_call_id FROM hq.gateway_tool_events").fetchall()
     assert row == [("TD-A", "mizan", "broker__daftra_read_invoices", "ok", "run-1", "call-1")]
     ok(_send(hq, _record(run_id=None, tool_call_id="http-direct-operator-1", outcome="unknown")))  # E-07 operator path: no runId
+    assert ok(_send(hq, _record(agent="main", tool="hq__task_read", run_id="m1")))["bound"] is False      # main: unbound allowed
 
 
 def test_bound_session_sets_tenant_and_task_and_mismatched_claims_are_kept_as_evidence(hq):
@@ -49,13 +55,16 @@ def test_bound_session_sets_tenant_and_task_and_mismatched_claims_are_kept_as_ev
 
 
 def test_unbound_events_cannot_write_into_another_tenant(hq):
-    seed(hq)
+    """Unbound exports exist only for main (and TD-B); a reported tenant is access-checked, a task without a tenant is a claim."""
+    seed(hq, access={("main", "alpha"): "write", ("mizan", "alpha"): "write"})
     t = new_task(hq)
-    r = ok(_send(hq, _record(tenant_id="alpha", task_id=t["task_id"])))
+    m = lambda **kw: _record(agent="main", tool="hq__task_read", **kw)  # noqa: E731
+    r = ok(_send(hq, m(tenant_id="alpha", task_id=t["task_id"])))
     assert (r["tenant_id"], r["task_id"], r["claimed_task_id"]) == ("alpha", t["task_id"], None)
-    assert code(_send(hq, _record(tool_call_id="c2", tenant_id="beta"))) == "tenant_forbidden"
-    r = ok(_send(hq, _record(tool_call_id="c3", task_id=t["task_id"])))            # task without tenant: unverified claim only
+    assert code(_send(hq, m(tool_call_id="c2", tenant_id="beta"))) == "tenant_forbidden"
+    r = ok(_send(hq, m(tool_call_id="c3", task_id=t["task_id"])))                  # task without tenant: unverified claim only
     assert r["task_id"] is None and r["claimed_task_id"] == t["task_id"]
+    assert code(_send(hq, _record(tool_call_id="c4", tenant_id="alpha"), bound=False)) == "session_binding_required"
 
 
 def test_who_may_append(hq):
@@ -81,10 +90,16 @@ def test_rate_limit(hq, owner_sql):
     assert r.status_code == 429 and code(r) == "gateway_audit_rate_limited"
     assert ok(_send(hq, _record(tool_call_id="c1")))["duplicate"] is True       # a retry of a recorded call is never limited
     assert ok(_send(hq, _record(agent="mimar", tool_call_id="c9")))             # per agent
+    # R1.2 (R4 M5): no shared per-gateway quota on the append path, so one agent can never starve another
     owner_sql.execute("UPDATE hq.limits SET value = 5 WHERE name = 'gateway_events_per_gateway_per_minute'")
-    ok(_send(hq, _record(agent="rawaj", tool_call_id="r1")))
-    assert code(_send(hq, _record(agent="rawaj", tool_call_id="r2"))) == "gateway_audit_rate_limited"  # per gateway (TD-A: 5)
-    assert ok(_send(hq, _record(agent="miyar", tool_call_id="m1")))              # TD-B has its own budget
+    for i in range(3):
+        ok(_send(hq, _record(agent="rawaj", tool_call_id=f"r{i}")))
+    assert ok(_send(hq, _record(agent="mimar", tool_call_id="m2")))             # TD-A total is 8 > 5: still accepted
+    assert ok(_send(hq, _record(agent="miyar", tool_call_id="m1")))
+    # the owner can give one agent its own quota
+    owner_sql.execute("INSERT INTO hq.limits (name, value) VALUES ('gateway_events_per_minute_agent_rawaj', 4)")
+    ok(_send(hq, _record(agent="rawaj", tool_call_id="r3")))
+    assert code(_send(hq, _record(agent="rawaj", tool_call_id="r4"))) == "gateway_audit_rate_limited"
 
 
 def test_chain_is_verified_with_the_others_and_detects_tampering(hq, owner_sql):
