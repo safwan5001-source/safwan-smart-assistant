@@ -320,7 +320,7 @@ def test_checks_before_the_reservation_leave_no_row(client, engine, pg_owner, mo
         r = call(client, "/send", {"tid": t["tid"], "client_msg_id": k, **kw})
         assert r.json().get("detail", {}).get("code") == code, (str(kw)[:80], r.status_code, r.text[:300])
         assert row(pg_owner, k) is None
-    assert call(client, "/send", {"tid": t["tid"], "client_msg_id": K(6).upper(), "message": "x"}).json()["detail"]["reason"] == "bad_client_msg_id"
+    assert call(client, "/send", {"tid": t["tid"], "client_msg_id": K(0xABCDEF).upper(), "message": "x"}).json()["detail"]["reason"] == "bad_client_msg_id"
     pg_owner.execute("UPDATE basht_threads SET archived_at = now() WHERE id = %s", (UUID(hex=t["tid"]),))
     assert send(client, t["tid"], K(7)).json()["detail"] == {"code": "thread_archived"}
     assert engine.count("POST", SEND_RE) == 0
