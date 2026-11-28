@@ -420,6 +420,7 @@ def test_a_busy_accounts_table_makes_the_migration_fail_fast_instead_of_queueing
             _migrate_until(c, "0006")
             blocker.execute("BEGIN")
             blocker.execute("LOCK TABLE accounts IN ROW EXCLUSIVE MODE")  # a long-running account write
+            c.execute("SET statement_timeout = '20s'")  # a deadline for this test only: without lock_timeout it would wait (and fail here)
             started = time.monotonic()
             with pytest.raises(psycopg.errors.LockNotAvailable):
                 migrate(c)
