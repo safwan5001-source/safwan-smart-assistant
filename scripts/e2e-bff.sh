@@ -3,7 +3,8 @@
 # it does NOT prove Vercel's Service Binding itself — that is verified on a Preview deployment, see docs/B1-PREVIEW-CHECKLIST.md).
 #
 # Needs: SAFWAN_TEST_DATABASE_URL (superuser DSN of a DISPOSABLE postgres), a Python env with the API installed
-#        (PYTHON=...), and a built web app (pnpm build:web). Never point this at a real database.
+#        (PYTHON=...), a built web app (pnpm build:web) and openssl (the B4 section's fake engine runs over HTTPS with a
+#        throw-away certificate). Never point this at a real database.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${SAFWAN_TEST_DATABASE_URL:?set SAFWAN_TEST_DATABASE_URL to a disposable PostgreSQL superuser DSN}"
@@ -129,5 +130,9 @@ kill "$API_PID" 2>/dev/null || true; wait "$API_PID" 2>/dev/null || true
 start_web "$API" "$SECRET"
 R=$(curl -s -w '\n%{http_code}' "$WEB/api/health"); check "API stopped -> 503" "$(echo "$R" | tail -1)" "503"
 check "reason is 'unreachable'" "$(echo "$R" | head -1 | jget "['backend']")" "unreachable"
+
+echo "── B4 (P2-B4-3): independent conversations through the BFF — its own stack (API BASHT_THREADS=on, owner login, fake engine)"
+# create, send, a cut reply (unknown, not re-sent by the same id), the read-only reconciliation, isolation, and the flag-off contract
+if SAFWAN_TEST_DATABASE_URL="$SAFWAN_TEST_DATABASE_URL" PYTHON="$PYTHON" node apps/web/e2e/threads-bff.e2e.mjs; then pass "B4 threads BFF end to end"; else fail "B4 threads BFF end to end"; fi
 
 echo; if [ "$FAILS" -eq 0 ]; then echo "ALL CHECKS PASSED"; else echo "$FAILS CHECK(S) FAILED"; exit 1; fi

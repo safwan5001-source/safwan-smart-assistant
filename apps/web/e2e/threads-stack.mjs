@@ -1,0 +1,85 @@
+// The B4 end-to-end stack with REAL processes: a disposable PostgreSQL database (migrations as its owner, the API on a
+// restricted runtime role), uvicorn API with BASHT_THREADS=on and owner login, `next start` (the BFF), and the fake engine
+// (fake-engine.mjs) over HTTPS. Only the engine is a stand-in. Throw-away secrets, test data only; never a real service.
+//
+//   const s = await startThreadsStack({ dsn });   s.web · s.api · s.engine · s.login() · s.stop()
+// Needs: a superuser DSN of a DISPOSABLE PostgreSQL (SAFWAN_TEST_DATABASE_URL), services/api/.venv (or PYTHON), a built web
+// app (pnpm build:web), openssl.
+import { spawn, execFileSync } from "node:child_process";
+import { createServer as createNetServer } from "node:net";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { startFakeEngine } from "./fake-engine.mjs";
+
+const here = dirname(fileURLToPath(import.meta.url));
+export const root = join(here, "..", "..", "..");
+const tick = (ms) => new Promise((r) => setTimeout(r, ms));
+const freePort = () => new Promise((res) => { const s = createNetServer(); s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => res(p)); }); });
+const secret = () => randomBytes(36).toString("base64url");
+
+async function waitHttp(url, label, ms = 60_000) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < ms) { try { const r = await fetch(url); if (r.status < 500) return; } catch { /* not yet */ } await tick(250); }
+  throw new Error(`${label} did not start`);
+}
+
+export async function startThreadsStack({ dsn, threads = true, apiThreads = true }) {
+  if (!existsSync(join(here, "..", ".next", "BUILD_ID"))) throw new Error("run `pnpm build:web` first");
+  const py = process.env.PYTHON ?? join(root, "services", "api", ".venv", "bin", "python");
+  const children = [], cleanups = [];
+  const start = (label, cmd, args, opts) => {
+    const c = spawn(cmd, args, { ...opts, stdio: ["ignore", "pipe", "pipe"] });
+    let log = ""; c.stdout.on("data", (d) => (log += d)); c.stderr.on("data", (d) => (log += d));
+    c.logOf = () => log; c.label = label; children.push(c);
+    return c;
+  };
+  const pyRun = (code) => execFileSync(py, ["-I", "-c", code], { encoding: "utf8", cwd: join(root, "services", "api") }).trim();
+  const tmp = mkdtempSync(join(tmpdir(), "b4-threads-e2e-")); cleanups.push(() => rmSync(tmp, { recursive: true, force: true }));
+
+  // ── a disposable database: migrations as its owner, a LOGIN role that is only a member of safwan_app (as production) ──
+  const rand = randomBytes(4).toString("hex");
+  const db = `safwan_b4e2e_${rand}`, role = `safwan_b4e2e_login_${rand}`;
+  const ownerDsn = pyRun(`import psycopg\nfrom psycopg.conninfo import make_conninfo\npsycopg.connect(${JSON.stringify(dsn)}, autocommit=True).execute('CREATE DATABASE "${db}"')\nprint(make_conninfo(${JSON.stringify(dsn)}, dbname="${db}"))`);
+  cleanups.push(() => { try { pyRun(`import psycopg\nc=psycopg.connect(${JSON.stringify(dsn)}, autocommit=True)\nc.execute('DROP DATABASE IF EXISTS "${db}" WITH (FORCE)')\nc.execute('DROP ROLE IF EXISTS ${role}')`); } catch { /* best effort */ } });
+  execFileSync(py, ["-m", "app.db.migrate"], { cwd: join(root, "services", "api"), env: { PATH: process.env.PATH, HOME: process.env.HOME, MIGRATION_DATABASE_URL: ownerDsn }, stdio: "ignore" });
+  const runtimeDsn = pyRun(`import psycopg\nfrom psycopg.conninfo import make_conninfo\nc=psycopg.connect(${JSON.stringify(ownerDsn)}, autocommit=True)\nc.execute("CREATE ROLE ${role} LOGIN PASSWORD 'e2e' IN ROLE safwan_app NOSUPERUSER NOBYPASSRLS")\nprint(make_conninfo(${JSON.stringify(ownerDsn)}, user="${role}", password="e2e"))`);
+  const sql = (q) => pyRun(`import psycopg, json\nr=psycopg.connect(${JSON.stringify(ownerDsn)}).execute(${JSON.stringify(q)}).fetchall()\nprint(json.dumps([list(map(str, x)) for x in r]))`);
+
+  // ── the fake engine ──
+  const TOKEN = secret(), SERVICE_SECRET = secret(), OWNER_CODE = secret() + "-Owner-Code-0123456789";
+  const engine = await startFakeEngine({ certDir: tmp, token: TOKEN, threads });
+  cleanups.push(() => engine.stop());
+
+  // ── API: development mode (memory nonce store), runtime role, owner login, flag on; no proxy variables at all ──
+  const apiPort = await freePort();
+  const apiEnv = { PATH: process.env.PATH, HOME: process.env.HOME, APP_ENV: "development", SERVICE_NONCE_STORE: "memory", SERVICE_AUTH_SECRET: SERVICE_SECRET,
+    APP_DATABASE_URL: runtimeDsn, OWNER_ACCESS_CODE: OWNER_CODE, BASHT_CORE_URL: engine.url, BASHT_APP_TOKEN: TOKEN, SSL_CERT_FILE: engine.caFile,
+    ...(apiThreads ? { BASHT_THREADS: "on" } : {}) };
+  start("api", py, ["-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", String(apiPort), "--log-level", "warning"], { cwd: join(root, "services", "api"), env: apiEnv });
+  const api = `http://127.0.0.1:${apiPort}`;
+  await waitHttp(`${api}/health`, "API");
+
+  // ── web (BFF): next start, unified owner login on ──
+  const webPort = await freePort();
+  const webEnv = { PATH: process.env.PATH, HOME: process.env.HOME, BACKEND_URL: api, SERVICE_AUTH_SECRET: SERVICE_SECRET, OWNER_AUTH: "on", HEALTH_CACHE_MS: "0" };
+  start("web", join(root, "apps", "web", "node_modules", ".bin", "next"), ["start", "-p", String(webPort), "-H", "127.0.0.1"], { cwd: join(root, "apps", "web"), env: webEnv });
+  const web = `http://127.0.0.1:${webPort}`;
+  await waitHttp(`${web}/api/health`, "web");
+
+  /** Signs in through the BFF (the owner code) and returns the session cookie for direct requests. */
+  const login = async () => {
+    const r = await fetch(`${web}/api/auth/login/code`, { method: "POST", headers: { "content-type": "application/json", origin: web, "sec-fetch-site": "same-origin" }, body: JSON.stringify({ code: OWNER_CODE, remember: true }) });
+    const c = (r.headers.getSetCookie?.() ?? []).find((x) => x.startsWith("safwan_session="));
+    if (r.status !== 200 || !c) throw new Error(`login failed: ${r.status}`);
+    return c.split(";")[0];
+  };
+  const stop = async () => {
+    for (const c of children) c.kill("SIGTERM");
+    await tick(300);
+    for (const f of cleanups.reverse()) { try { await f(); } catch { /* best effort */ } }
+  };
+  return { web, api, engine, login, sql, ownerCode: OWNER_CODE, logs: () => Object.fromEntries(children.map((c) => [c.label, c.logOf().slice(-4000)])), stop };
+}
