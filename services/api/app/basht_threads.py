@@ -752,25 +752,22 @@ def patch_thread(body: PatchBody, settings: Settings = Depends(get_settings), ca
         raise _no(400, "bad_request", reason="version_required")
     if body.auto_title is not None and not _auto_titles_on():
         raise _no(400, "bad_request", reason="auto_titles_off")
-    sets: list[str] = []
-    args: list[Any] = []
+    # one assignment per column (Codex P2: archive + hide together used to assign pinned_at twice, which Postgres refuses)
+    sets: dict[str, str] = {}
+    args: dict[str, Any] = {}
     if body.title is not None:
-        sets += ["title = %s", "title_source = 'owner'"]
-        args.append(clean_title(body.title))
-    if body.archived is True:
-        sets += ["archived_at = COALESCE(archived_at, now())", "pinned_at = NULL"]
-    elif body.archived is False:
-        sets.append("archived_at = NULL")
-    if body.hidden is True:
-        sets += ["hidden_at = COALESCE(hidden_at, now())", "pinned_at = NULL"]
-    elif body.hidden is False:
-        sets.append("hidden_at = NULL")
-    if body.pinned is True and body.archived is not True and body.hidden is not True:
-        sets.append("pinned_at = COALESCE(pinned_at, now())")
-    elif body.pinned is False and "pinned_at = NULL" not in sets:
-        sets.append("pinned_at = NULL")
+        sets.update(title="%s", title_source="'owner'")
+        args["title"] = clean_title(body.title)
+    if body.archived is not None:
+        sets["archived_at"] = "COALESCE(archived_at, now())" if body.archived else "NULL"
+    if body.hidden is not None:
+        sets["hidden_at"] = "COALESCE(hidden_at, now())" if body.hidden else "NULL"
+    if body.archived is True or body.hidden is True:
+        sets["pinned_at"] = "NULL"  # archive and hide clear the pin (a pin asked for in the same patch is ignored)
+    elif body.pinned is not None:
+        sets["pinned_at"] = "COALESCE(pinned_at, now())" if body.pinned else "NULL"
     if body.read:
-        sets.append("last_read_at = now()")
+        sets["last_read_at"] = "now()"
     with _db(settings) as conn, _scoped(conn, account):
         t = find_thread(conn, account, tid, settings, include_hidden=True, lock=True)
         if t is None:
@@ -784,16 +781,17 @@ def patch_thread(body: PatchBody, settings: Settings = Depends(get_settings), ca
                 raise _no(409, "not_active")
         if versioned and body.version != t.version:
             raise _no(409, "version_conflict", version=t.version)
-        if body.auto_title is not None and t.title_source == "default":  # an excerpt never overwrites a name the owner gave
-            sets += ["title = %s", "title_source = 'auto'"]
-            args.append(clean_title(body.auto_title))
+        if body.auto_title is not None and t.title_source == "default" and "title" not in sets:  # never over a name the owner gave
+            sets.update(title="%s", title_source="'auto'")
+            args["title"] = clean_title(body.auto_title)
         if sets:
             try:
                 with conn.transaction():
                     # every change but "read" moves the version (a read is not a conflict for another device's rename)
-                    bump = ", version = version + 1" if sets != ["last_read_at = now()"] else ""
-                    r = conn.execute(f"UPDATE basht_threads SET {', '.join(sets)}{bump} WHERE id = %s RETURNING {_COLS}",
-                                     (*args, t.id)).fetchone()
+                    bump = ", version = version + 1" if set(sets) != {"last_read_at"} else ""
+                    assign = ", ".join(f"{col} = {expr}" for col, expr in sets.items())
+                    r = conn.execute(f"UPDATE basht_threads SET {assign}{bump} WHERE id = %s RETURNING {_COLS}",
+                                     (*[args[c] for c in sets if c in args], t.id)).fetchone()
             except psycopg.errors.CheckViolation as e:
                 if e.diag.constraint_name == "basht_threads_pin_limit":
                     raise _no(409, "pin_limit", message=PIN_LIMIT_TEXT) from None

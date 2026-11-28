@@ -126,8 +126,10 @@ CREATE TABLE IF NOT EXISTS basht_sends (
   -- which cascades into both tables in one statement, still goes through.
   CONSTRAINT basht_sends_thread_fkey FOREIGN KEY (account_id, thread_id) REFERENCES basht_threads (account_id, id) ON DELETE NO ACTION,
   CONSTRAINT basht_sends_supersedes_fkey FOREIGN KEY (account_id, supersedes) REFERENCES basht_sends (account_id, client_msg_id) ON DELETE NO ACTION,
-  -- a run exists exactly when the engine accepted the send
-  CONSTRAINT basht_sends_run_state CHECK ((state IN ('accepted', 'done', 'failed', 'stopped', 'interrupted')) = (run_id IS NOT NULL AND engine_boot IS NOT NULL)),
+  -- a run exists exactly when the engine accepted the send; an abandoned send keeps the run it had (abandoned from interrupted)
+  -- or has none (abandoned from unknown / rejected). run_id and engine_boot always go together.
+  CONSTRAINT basht_sends_run_state CHECK ((run_id IS NULL) = (engine_boot IS NULL) AND (state = 'abandoned'
+    OR (state IN ('accepted', 'done', 'failed', 'stopped', 'interrupted')) = (run_id IS NOT NULL))),
   -- a refusal code exactly on a rejected send
   CONSTRAINT basht_sends_refusal_state CHECK ((state = 'rejected') = (refusal IS NOT NULL))
 );
