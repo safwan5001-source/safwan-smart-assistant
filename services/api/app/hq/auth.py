@@ -1,0 +1,185 @@
+"""Who is calling the HQ control plane. Exactly three principals, each with its own key:
+
+  owner  the app BFF, with the EXISTING service signature (SERVICE_AUTH_SECRET, app/service_auth.py) and a signed acting account
+         (`x-svc-acct`, i.e. a verified owner session). Nothing changes in that mechanism; it is reused as is.
+  TD-A   the core gateway (main, mizan, mimar, rawaj, ibdaa), HMAC key HQ_GATEWAY_TDA_SECRET.
+  TD-B   the assurance gateway (miyar, haseen only), HMAC key HQ_GATEWAY_TDB_SECRET.
+
+A gateway asserts the agentId that its own runtime resolved (never the model's text). The assertion is inside the signature, so a
+key for one gateway can neither sign for the other gateway nor change the asserted agent. The binding rules are enforced here AND
+again in SQL (registry trust_domain, CHECK constraints, SECURITY DEFINER functions reading the verified principal):
+
+  * TD-A can never assert miyar/haseen; TD-B can assert ONLY miyar/haseen.
+  * nobody can assert `owner`; the owner is never an agent.
+
+Wire format (gateway): headers x-hq-gw (TD-A|TD-B), x-hq-agent, x-hq-ts, x-hq-nonce, x-hq-sig; signature
+  hex(HMAC-SHA256(key, "basht-hq-gw-v1\\n<gw>\\n<METHOD>\\n<path?query>\\n<ts>\\n<nonce>\\n<sha256(body)>\\n<agent>"))
+Same freshness window (+-60 s) and the same single-use nonce store as the BFF signature (domain-separated nonce). All failures are
+the same 401 (no oracle); policy refusals after a valid signature are 403.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import logging
+import os
+import re
+import time
+from dataclasses import dataclass
+from uuid import UUID
+
+from fastapi import Depends, HTTPException, Request
+from starlette.concurrency import run_in_threadpool
+
+from . import enabled
+from ..browser_token import collides_with_service_secret
+from ..config import Settings, get_settings
+from ..service_auth import (BODY_READ_DEADLINE_SECONDS, MAX_BODY_BYTES, MIN_SECRET_BYTES, NONCE_TTL_SECONDS, SKEW_SECONDS,
+                            NonceStore, _read_body_limited, body_sha256, get_nonce_store, require_service_call)
+
+log = logging.getLogger("safwan.hq.auth")
+
+GW_CONTEXT = "basht-hq-gw-v1"
+H_GW, H_AGENT, H_TS, H_NONCE, H_SIG = "x-hq-gw", "x-hq-agent", "x-hq-ts", "x-hq-nonce", "x-hq-sig"
+GW_HEADERS = (H_GW, H_AGENT, H_TS, H_NONCE, H_SIG)
+SVC_HEADERS = ("x-svc-ts", "x-svc-nonce", "x-svc-sig", "x-svc-acct")
+GATEWAY_SECRETS = {"TD-A": "HQ_GATEWAY_TDA_SECRET", "TD-B": "HQ_GATEWAY_TDB_SECRET"}
+OVERSIGHT_AGENTS = frozenset({"miyar", "haseen"})
+_AGENT_RE = re.compile(r"[a-z][a-z0-9_-]{1,31}")
+_NONCE_RE = re.compile(r"[A-Za-z0-9_-]{22,64}")
+_SIG_RE = re.compile(r"[0-9a-f]{64}")
+_TS_RE = re.compile(r"[0-9]{1,12}")
+
+
+@dataclass(frozen=True)
+class Principal:
+    kind: str                      # "owner" | "agent"
+    gateway: str | None = None     # "TD-A" | "TD-B" for agents
+    agent_id: str | None = None
+    account_id: UUID | None = None
+
+    @property
+    def is_owner(self) -> bool:
+        return self.kind == "owner"
+
+    @property
+    def is_overseer(self) -> bool:
+        return self.kind == "agent" and self.gateway == "TD-B" and self.agent_id in OVERSIGHT_AGENTS
+
+    @property
+    def ref(self) -> str:
+        """Actor reference stored in rows (created_by, decided_by, ...)."""
+        return f"owner:{self.account_id}" if self.is_owner else f"agent:{self.agent_id}"
+
+    @property
+    def short_ref(self) -> str:
+        return "owner" if self.is_owner else f"agent:{self.agent_id}"
+
+
+def gw_canonical(gw: str, method: str, target: str, ts: int, nonce: str, body_hash: str, agent: str) -> bytes:
+    return "\n".join([GW_CONTEXT, gw, method.upper(), target, str(ts), nonce, body_hash, agent]).encode("utf-8")
+
+
+def gw_sign(secret: bytes, gw: str, method: str, target: str, ts: int, nonce: str, body: bytes, agent: str) -> str:
+    return hmac.new(secret, gw_canonical(gw, method, target, ts, nonce, body_sha256(body), agent), hashlib.sha256).hexdigest()
+
+
+def assertion_allowed(gateway: str, agent_id: str) -> bool:
+    """Static half of the binding rule (the registry half is checked in SQL by app/hq/db.py)."""
+    if agent_id == "owner":
+        return False
+    if agent_id in OVERSIGHT_AGENTS:
+        return gateway == "TD-B"
+    return gateway == "TD-A"
+
+
+def _deny(reason: str) -> HTTPException:
+    log.warning("hq auth denied: %s", reason)  # never log headers, signatures or secrets
+    return HTTPException(status_code=401, detail={"code": "service_auth_failed"})
+
+
+def _unavailable(reason: str) -> HTTPException:
+    log.error("hq auth unavailable: %s", reason)
+    return HTTPException(status_code=503, detail={"code": "hq_gateway_unconfigured"})
+
+
+def gateway_keys(gateway: str) -> list[bytes]:
+    """Current + optional previous key (rotation). A key that is short, shared with the other gateway, or equal to the BFF or
+    browser secret is refused: the three principals must never be interchangeable."""
+    name = GATEWAY_SECRETS[gateway]
+    keys = [v.encode() for v in (os.environ.get(name), os.environ.get(name + "_PREVIOUS")) if v]
+    if not keys or len(keys[0]) < MIN_SECRET_BYTES or any(len(k) < MIN_SECRET_BYTES for k in keys):
+        raise _unavailable(f"{name} missing or too short")
+    others = {v.encode() for n in GATEWAY_SECRETS.values() if n != name
+              for v in (os.environ.get(n), os.environ.get(n + "_PREVIOUS")) if v}
+    others |= {v.encode() for v in (os.environ.get("SERVICE_AUTH_SECRET"), os.environ.get("SERVICE_AUTH_SECRET_PREVIOUS"),
+                                    os.environ.get("BROWSER_SERVICE_TOKEN")) if v}
+    if any(k in others for k in keys):
+        raise _unavailable(f"{name} equals another principal's secret")
+    return keys
+
+
+async def _verify_gateway(request: Request, store: NonceStore | None) -> Principal:
+    h = request.headers
+    if any(len(h.getlist(name)) > 1 for name in GW_HEADERS):
+        raise _deny("duplicate header")
+    gw, agent, ts_raw, nonce, sig = (h.get(n) for n in GW_HEADERS)
+    if not gw or not agent or not ts_raw or not nonce or not sig:
+        raise _deny("missing headers")
+    if gw not in GATEWAY_SECRETS or not _AGENT_RE.fullmatch(agent) or not _TS_RE.fullmatch(ts_raw) \
+            or not _NONCE_RE.fullmatch(nonce) or not _SIG_RE.fullmatch(sig):
+        raise _deny("malformed headers")
+    keys = gateway_keys(gw)
+    if collides_with_service_secret():
+        raise _unavailable("SERVICE_AUTH_SECRET equals BROWSER_SERVICE_TOKEN")
+    if store is None:
+        raise HTTPException(status_code=503, detail={"code": "service_auth_unavailable"})
+    ts = int(ts_raw)
+    if abs(time.time() - ts) > SKEW_SECONDS:
+        raise _deny("timestamp outside window")
+    try:
+        async with asyncio.timeout(BODY_READ_DEADLINE_SECONDS):
+            body = await _read_body_limited(request, MAX_BODY_BYTES)
+    except TimeoutError:
+        raise HTTPException(status_code=408, detail={"code": "request_timeout"}) from None
+    target = request.url.path + (("?" + request.url.query) if request.url.query else "")
+    message = gw_canonical(gw, request.method, target, ts, nonce, body_sha256(body), agent)
+    matched = False
+    for key in keys:
+        matched |= hmac.compare_digest(hmac.new(key, message, hashlib.sha256).hexdigest(), sig)
+    if not matched:
+        raise _deny("bad signature")
+    if abs(time.time() - ts) > SKEW_SECONDS:
+        raise _deny("timestamp outside window at claim time")
+    try:
+        fresh = await run_in_threadpool(store.claim, "hq-gw:" + nonce, NONCE_TTL_SECONDS)  # domain-separated from BFF nonces
+    except Exception as exc:  # noqa: BLE001 - any store failure fails closed
+        log.error("hq nonce store error: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail={"code": "service_auth_unavailable"}) from None
+    if not fresh:
+        raise _deny("replayed nonce")
+    if not assertion_allowed(gw, agent):
+        # authenticated, but the gateway asserted an agent outside its trust domain: a policy refusal, not an auth failure
+        log.warning("hq gateway %s asserted an agent outside its domain", gw)
+        raise HTTPException(status_code=403, detail={"code": "agent_not_in_gateway_domain"})
+    return Principal(kind="agent", gateway=gw, agent_id=agent)
+
+
+async def require_hq_principal(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+    store: NonceStore | None = Depends(get_nonce_store),
+) -> Principal:
+    if not enabled():
+        raise HTTPException(status_code=404, detail={"code": "not_found"})  # double gate: the router is not mounted either
+    has_gw = any(n in request.headers for n in GW_HEADERS)
+    has_svc = any(n in request.headers for n in SVC_HEADERS)
+    if has_gw and has_svc:
+        raise _deny("mixed principal headers")
+    if has_gw:
+        return await _verify_gateway(request, store)
+    call = await require_service_call(request, settings, store)
+    if call.account_id is None:
+        raise _deny("owner calls must carry the signed owner account")
+    return Principal(kind="owner", account_id=call.account_id)
