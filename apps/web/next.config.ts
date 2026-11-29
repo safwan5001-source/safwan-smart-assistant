@@ -28,6 +28,10 @@ const CSP = [
   "frame-ancestors 'none'",
 ].join("; ");
 
+/** The BFF routes that answer with a media file's bytes (server/basht-extras.ts, server/basht-threads.ts): nothing in them may run. */
+const MEDIA_CSP = "default-src 'none'; sandbox";
+const MEDIA_ROUTES = ["/api/basht/media", "/api/basht/threads/:tid/media"];
+
 const nextConfig: NextConfig = {
   reactStrictMode: true,
   poweredByHeader: false,
@@ -62,6 +66,9 @@ const nextConfig: NextConfig = {
       { source: "/hq-assets/:path*", headers: [{ key: "Cache-Control", value: "public, max-age=31536000, immutable" }] },
       // BFF responses are per-request and may relate to a session: never cacheable by browsers or shared caches.
       { source: "/api/:path*", headers: [{ key: "Cache-Control", value: "no-store" }] },
+      // B4-sec M-2: a BASHT media file (a photo or a file out of a reply) keeps its own sandbox policy. These rules come AFTER the
+      // site-wide one on purpose: for the same header key the LAST matching rule wins, and the route's own header loses to config.
+      ...MEDIA_ROUTES.map((source) => ({ source, headers: [{ key: "Content-Security-Policy", value: MEDIA_CSP }] })),
     ];
   },
 };

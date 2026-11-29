@@ -14,7 +14,7 @@ import { localAttachments, sendWithLocalCopy, toStoredImage } from "@/lib/local-
 import { turnOutcome } from "@/lib/turn-outcome";
 import { refreshInto } from "@/lib/history-reload";
 import { dropPending, LEGACY_TID, neverReserved, newClientMsgId, outcomeOf, putPending, retryFor, sendWithRetry, stopTargetFor, stripWebchatMarkup, threadErrorText,
-  ThreadError, threadSlots, threadsClient, type PendingSend, type SendOutcome, type ThreadActiveRun, type ThreadSlots, type ThreadsClient } from "@/lib/basht-threads";
+  ThreadError, threadSlots, STATE_TTL_MS, threadsClient, type PendingSend, type SendOutcome, type ThreadActiveRun, type ThreadSlots, type ThreadsClient } from "@/lib/basht-threads";
 
 const urlsOf = (t: { images: PreparedImage[] } | null) => (t ? t.images.map((i) => i.previewUrl) : []);
 import { setAgentPhase } from "@/lib/agent-activity";
@@ -359,6 +359,9 @@ let threadPollGen = 0;
 /** Status checks of an unknown send: read-only, every 10 s while its conversation is open, for its first 3 minutes. */
 const CHECK_MS = 10_000, CHECK_FOR_MS = 3 * 60_000;
 const UNKNOWN_POLLS_MAX = 8; // a run the engine cannot place, ~10 s: stop polling and show the history
+/** B4-sec M-5: a turn of THIS conversation running from another device: its history is re-read every 4 s (and the engine's state,
+ *  cached 15 s by the API, says when it ended), for at most the engine's own turn limit. */
+export const ELSEWHERE_MS = 4_000, ELSEWHERE_FOR_MS = 15 * 60_000;
 
 /** Assistant rows on the thread path may carry the engine's webchat markup («[embed …]», «<details>»): never shown as such. */
 export const threadRows = (rows: BashtMessage[]): BashtMessage[] =>
@@ -514,6 +517,42 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
       if (neverReserved(e)) putPending(slots, { ...p, state: "rejected", send: null, reason: "never_reserved" });
     }
   }, [client, load, poll, slots]);
+
+  // B4-sec M-5: the engine refused a send here as busy IN THIS VERY conversation while this device runs nothing in it: another
+  // device's turn is going on here. Follow it cheaply (history + the engine's state, never the run itself: its id is not ours) so
+  // its question and reply appear without a focus or a reload; it stops when the engine says nothing runs here any more.
+  const busyHere = !!tid && busyMap[tid] === tid;
+  const ownRunHere = !!slot?.activeRun;
+  useEffect(() => {
+    if (gate !== "open" || !tid || !busyHere || ownRunHere) return;
+    const started = Date.now();
+    let stopped = false, inFlight = false;
+    const timer = setInterval(async () => {
+      if (stopped || inFlight || document.visibilityState === "hidden") return;
+      inFlight = true;
+      try {
+        // PR #72 (Codex P2): "idle" ends the follow only when that read is known to postdate the busy refusal — the API cached the
+        // engine's state up to STATE_TTL_MS, so an idle cached just before the other device started would stop it too early. Known
+        // when the API says how old its read is (ageMs) and it is newer than the refusal, or when the refusal is older than the TTL.
+        let idle = false;
+        try {
+          const asked = Date.now();
+          const st = (await client.state([tid]))[tid];
+          if (st && !st.unknown && !st.hasActiveRun) {
+            const age = typeof st.ageMs === "number" ? st.ageMs : null;
+            idle = (age !== null && asked - age > started) || asked - started > STATE_TTL_MS + ELSEWHERE_MS;
+          }
+        } catch { /* keep following */ }
+        if (stopped) return;
+        await load(tid, true);
+        if (idle || Date.now() - started > ELSEWHERE_FOR_MS) {
+          stopped = true; clearInterval(timer);
+          if (idle) setBusy(tid, null);
+        }
+      } finally { inFlight = false; }
+    }, ELSEWHERE_MS);
+    return () => { stopped = true; clearInterval(timer); };
+  }, [gate, tid, busyHere, ownRunHere, client, load, setBusy]);
 
   // follow-up (a): the account's unsettled sends, read back from the API after a reload (it keeps no text: such a bubble says so)
   const restoredOnce = useRef(false);

@@ -174,14 +174,19 @@ export async function handleBashtChat(req: Request, path: string[], deps: Deps =
   const voice = route === "speak" || route === "transcribe";
   if (!(voice ? limiters.voice : write ? limiters.write : limiters.read)("owner", now)) return err("rate_limited", 429);
 
-  const relay = async (apiPath: string, method: "GET" | "POST", body?: unknown, pick?: (j: Record<string, unknown>) => unknown, timeoutMs = 15_000, account: string | null = null) => {
+  // B4-sec I-3: every API call of this door carries the owner session's account — relays, voice, engine status, media, threads and
+  // the control routes (server/basht-control.ts). There is no account only when the request came in on the legacy BASHT code
+  // (unified sign-in off). The API serves a call that acts for an account only when it is the approved owner (defence in depth).
+  const account = access.account;
+  const relay = async (apiPath: string, method: "GET" | "POST", body?: unknown, pick?: (j: Record<string, unknown>) => unknown, timeoutMs = 15_000) => {
     // 512 KiB is callBackend's hard ceiling; history pages are kept well under it (the engine also caps one page at 80 KiB)
-    // `account` only where the API filters by it (B4: approvals carry their conversation for the session's own account only)
     const r = await deps.callBackend({ path: apiPath, method, body, env: deps.env, timeoutMs, maxBytes: 512 * 1024, ...(account ? { account } : {}) });
     if (r.kind !== "ok") return err("unavailable", 503);
     if (r.status !== 200) {
       const code = (r.json as { detail?: { code?: unknown } } | null)?.detail?.code;
       if (r.status === 400 && typeof code === "string" && (MODEL_CODES.has(code) || DECIDE_CODES.has(code) || MEDIA_CODES.has(code))) return err(code, 400);
+      // B4-sec M-7: an older app's legacy «محادثة جديدة» while independent conversations are on: its own answer, not «busy»
+      if (r.status === 409 && code === "use_legacy_reset") return err(code, 409);
       const m = API_ERRORS[r.status]; return m ? err(m[1], m[0]) : err("unavailable", 502);
     }
     const j = (r.json ?? {}) as Record<string, unknown>;
@@ -189,7 +194,7 @@ export async function handleBashtChat(req: Request, path: string[], deps: Deps =
   };
 
   // B1/B2: photos on a turn, files out, «محادثة جديدة», search (server/basht-extras.ts)
-  const extra = await handleBashtExtras(req, route, { relay, deps });
+  const extra = await handleBashtExtras(req, route, { relay, deps, account });
   if (extra) return extra;
   // B4 (P2-B4-3): independent conversations, with the session's account on every call (server/basht-threads.ts). The browser
   // calls these only when the engine offers the thread capabilities; otherwise the API answers 404 and nothing else changes.
@@ -197,13 +202,13 @@ export async function handleBashtChat(req: Request, path: string[], deps: Deps =
   if (threads) return threads;
   if (req.method === "GET" && route === "voice-status") {
     // can BASHT speak right now? Same owner session as every read; any failure on the way reads as "unknown", never as an error
-    const r = await deps.callBackend({ path: "/internal/v1/basht/voice-status", method: "GET", env: deps.env, timeoutMs: 8_000 });
+    const r = await deps.callBackend({ path: "/internal/v1/basht/voice-status", method: "GET", env: deps.env, timeoutMs: 8_000, ...(account ? { account } : {}) });
     return json(r.kind === "ok" && r.status === 200 ? voiceStatusView(r.json) : { speak: "unknown" });
   }
   if (req.method === "GET" && route === "engine-status") {
     // the engine's version/build/capabilities/limits/link: re-validated here (the API already did), so nothing unexpected can reach the
     // browser even from a newer or older API. Any failure is `{ ok: false }` with 200: "no answer", never an error and never a guess.
-    const r = await deps.callBackend({ path: "/internal/v1/basht/engine-status", method: "GET", env: deps.env, timeoutMs: 8_000 });
+    const r = await deps.callBackend({ path: "/internal/v1/basht/engine-status", method: "GET", env: deps.env, timeoutMs: 8_000, ...(account ? { account } : {}) });
     return json(engineStatusWire(r.kind === "ok" && r.status === 200 ? parseEngineStatus(r.json) : unknownEngineStatus()));
   }
   if (req.method === "GET" && route === "sessions") return relay("/internal/v1/basht/sessions", "GET", undefined, (j) => ({ sessions: Array.isArray(j.sessions) ? j.sessions : [] }));
@@ -250,7 +255,7 @@ export async function handleBashtChat(req: Request, path: string[], deps: Deps =
     const text = typeof data?.text === "string" ? data.text.trim() : "";
     if (!text || text.length > MAX_SPEAK_CHARS) return err("bad_request", 400);
     const r = await (deps.streamBackend ?? realStreamBackend)({ path: "/internal/v1/basht/speak", body: { text }, accept: "audio/*, application/json",
-      signal: req.signal, timeoutMs: 80_000, maxBytes: 4 * 1024 * 1024, env: deps.env });
+      signal: req.signal, timeoutMs: 80_000, maxBytes: 4 * 1024 * 1024, env: deps.env, ...(account ? { account } : {}) });
     if (r.kind === "stream") {
       if (!SPEECH_TYPES.has(r.contentType)) { await r.body.cancel().catch(() => {}); return err("unavailable", 502); }
       return new Response(r.body, { status: 200, headers: { "Content-Type": r.contentType, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" } });
@@ -264,14 +269,14 @@ export async function handleBashtChat(req: Request, path: string[], deps: Deps =
     const bytes = await readBytes(req, MAX_AUDIO_BYTES);
     if (bytes === "too_large") return err("too_large", 413);
     if (!bytes || bytes.byteLength < MIN_AUDIO_BYTES) return err("no_speech", 422);
-    const r = await deps.callBackend({ path: "/internal/v1/basht/transcribe", method: "POST", rawBody: { bytes, type }, env: deps.env, timeoutMs: 110_000, maxBytes: 64 * 1024 });
+    const r = await deps.callBackend({ path: "/internal/v1/basht/transcribe", method: "POST", rawBody: { bytes, type }, env: deps.env, timeoutMs: 110_000, maxBytes: 64 * 1024, ...(account ? { account } : {}) });
     if (r.kind !== "ok") return err("unavailable", 503);
     if (r.status !== 200) { const d = (r.json as { detail?: { code?: unknown; reason?: unknown } } | null)?.detail; return voiceErr(d?.code, d?.reason); }
     const text = (r.json as { text?: unknown } | null)?.text;
     return typeof text === "string" && text.trim() ? json({ text: text.trim().slice(0, MAX_MESSAGE) }) : err("no_speech", 422);
   }
   // B5–B7: BASHT's scheduled tasks, usage, memory (read-only) and capabilities — same gate and limits (server/basht-control.ts)
-  const control = await handleBashtControl(req, route, deps);
+  const control = await handleBashtControl(req, route, deps, account);
   if (control) return control;
   const run = /^runs\/([0-9a-f-]{36})(\/stop)?$/.exec(route);
   if (run && RUN.test(run[1])) {
@@ -283,7 +288,7 @@ export async function handleBashtChat(req: Request, path: string[], deps: Deps =
     if (req.method === "POST" && run[2]) return relay(`/internal/v1/basht/runs/${run[1]}/stop`, "POST", {});
   }
   // B3/B4: approvals and the push link (server/basht-live.ts), behind the same gate, origin check and limiters as above
-  const live = await handleBashtLive(req, route, { relay: (p, m, b, pick, t) => relay(p, m, b, pick, t, access.account), readJson });
+  const live = await handleBashtLive(req, route, { relay, readJson });
   if (live) return live;
   return err("not_found", 404);
 }
