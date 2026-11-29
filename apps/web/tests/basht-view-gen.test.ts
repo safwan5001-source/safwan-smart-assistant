@@ -8,7 +8,10 @@ const body = (src: string, start: RegExp) => { const i = src.search(start); expe
 // Review (Codex, round 5)
 describe("keyboard send respects the photo-preparation barrier", () => {
   it("send() itself returns early while photos are being prepared (Enter calls send() directly)", () => {
-    expect(chat).toMatch(/if \(e\.key === "Enter" && !e\.shiftKey && desktop\) \{ e\.preventDefault\(\); void send\(\); \}/);
+    // B5 (P2-B5-2): Enter is decided by lib/composer-state enterPolicy inside features/chat/composer.tsx, which calls the screen's send()
+    const composer = readFileSync(new URL("../features/chat/composer.tsx", import.meta.url), "utf8");
+    expect(composer).toMatch(/=== "send"\) \{ e\.preventDefault\(\); onSend\(\); \}/);
+    expect(chat).toMatch(/<Composer [^\n]*onSend=\{\(\) => void send\(\)\}/);
     const send = body(chat, /const send = async \(\) => \{/);
     const barrier = send.search(/if \(bashtOn && pics\.preparing\) \{ setNotice\([^)]*\); return; \}/);
     const busyLine = send.search(/setBusyFor\(sendKey, true\)/); // (B4: busy per conversation)

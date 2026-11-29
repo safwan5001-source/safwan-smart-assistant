@@ -46,6 +46,7 @@ import { viewerItems, type ViewerItem } from "@/lib/viewer-items";
 import { engineRowView } from "@/lib/engine-row";
 import { buildTimeline, type TimelineItem } from "@/lib/timeline-items";
 import { ComposerImages, useComposerImages } from "./composer-images";
+import Composer from "./composer";
 import { BashtSearchResults, EarlierButton, ResetDivider, RetryBar, RunSteps, WindowBanner } from "./chat-extras";
 import { modelReadsImages } from "@/lib/image-prep";
 import { AssistantRequestError, assistantService } from "@/lib/assistant";
@@ -58,7 +59,7 @@ import { formatTime } from "@/lib/format";
 import { matches } from "@/lib/search";
 import type { Attachment, Message, Thread } from "@/lib/domain";
 import { bashtClient, BashtError, type BashtMessage } from "@/lib/basht-client";
-import { clock, createVoiceNotes, MAX_NOTE_MS, parseVoiceNote, usePlayer, useVoiceAvailability, useVoiceRecorder, voiceAvailability, voicePlayer } from "@/lib/basht-voice";
+import { createVoiceNotes, MAX_NOTE_MS, parseVoiceNote, usePlayer, useVoiceAvailability, useVoiceRecorder, voiceAvailability, voicePlayer } from "@/lib/basht-voice";
 import { isDurableVoiceFailure, useVoiceStatus } from "@/lib/voice-status";
 import { stripMediaMarkers } from "@/lib/speakable";
 import { OPEN_VOICE_EVENT, primeVoiceFromGesture } from "@/lib/voice-launch";
@@ -120,6 +121,8 @@ export default function ChatScreen() {
   const setBusyFor = (k: string, on: boolean) => setBusyKeys((s) => { const n = new Set(s); if (on) n.add(k); else n.delete(k); return n; });
   const [streaming, setStreaming] = useState<{ threadId: string; text: string } | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  /** B5: «يوقف…» from the tap until the run has really ended (F1: the button answers at once). */
+  const [stopping, setStopping] = useState(false);
   const [notice, setNotice] = useState("");
   const [preview, setPreview] = useState<Preview | null>(null);
   const picker = useRef<HTMLInputElement>(null);
@@ -681,6 +684,7 @@ export default function ChatScreen() {
   if (!hydrated) return <div className="page"><h1 className="sr-only">باشت</h1><ListSkeleton rows={4} h={56} /></div>;
 
   const live = view.kind === "main" ? basht.live : null;
+  if (stopping && !live && !(streaming && mainThread && streaming.threadId === mainThread.id)) setStopping(false); // the run ended: the button is itself again
   const liveText = live ? stripMediaMarkers(live.text, { streaming: true }) : ""; // no «MEDIA: /path» marker while it streams
   const claudeLive = streaming && mainThread && streaming.threadId === mainThread.id ? streaming : null;
   const title = view.kind === "main" ? (threadsOn ? openThread?.title ?? (tid === LEGACY_TID ? LEGACY_TITLE : "محادثة") : "باشت") : view.kind === "engine" ? others.find((s) => s.key === view.key)?.label ?? "محادثة" : archived?.title ?? "الأرشيف";
@@ -726,7 +730,6 @@ export default function ChatScreen() {
             onOpenActions={view.kind !== "archive" && bashtOn ? () => setActionsOpen(true) : undefined}
             extra={<>
               {view.kind === "main" && model.supported && <button className="icon-btn" onClick={() => { setModelOpen(true); void model.reload(); }} aria-label="النموذج والقدرات" aria-haspopup="dialog"><Icon name="spark" size={20} /></button>}
-              {view.kind === "main" && <button className="icon-btn" onClick={() => { primeVoiceFromGesture(); openVoice(true); }} aria-label="محادثة صوتية بالتناوب مع باشت — يبدأ الاستماع فورًا" title="محادثة صوتية: يبدأ الاستماع فورًا (أو اضغط مطولًا على زر باشت في الأسفل)"><Icon name="wave" size={21} /></button>}
             </>}
             onNewThread={view.kind === "main" && bashtOn && basht.gate === "open" ? () => void newThread() : undefined} newDisabled={threadsOn ? threadList.busy : basht.resetting || !!basht.live} />
           <BannerSlot kind={banner}>{bannerNode}</BannerSlot>
@@ -782,47 +785,29 @@ export default function ChatScreen() {
           </div>
 
           {view.kind === "main" ? (
-            <div className="composer">
+            <>
               <input ref={picker} type="file" multiple hidden aria-label="إضافة مرفقات من الجهاز" onChange={(e) => void addFiles(e.target.files)} />
-              {bashtOn && basht.failedTurn && !live && <RetryBar text={basht.failedTurn.text} images={basht.failedTurn.images} disabled={busy || !ready} onRetry={() => void basht.retry()} />}
-              <ComposerImages images={pics.images} preparing={pics.preparing} onRemove={pics.remove} submitting={pics.submitting}
-                modelReads={modelReadsImages(model.state?.model.id, model.models)} modelName={model.state?.model.id ? replyModelName(null, model.state.model.id, model.models) : ""} />
-              {attachments.length > 0 && (
-                <div className="row-wrap">
-                  {attachments.map((a) => (
-                    <span key={a.id} className="attach-chip"><Icon name="clip" size={16} /><span>{a.name}</span>
-                      <button className="icon-btn sm" style={{ width: 28, height: 28 }} aria-label={"إزالة المرفق " + a.name} onClick={() => setAttachments((o) => o.filter((x) => x.id !== a.id))}><Icon name="close" size={15} /></button></span>
-                  ))}
-                </div>
-              )}
-              <div className="composer-row">
-                <button className="icon-btn bordered" onClick={() => picker.current?.click()} aria-label="إرفاق ملف" title="إرفاق ملف"><Icon name="clip" size={20} /></button>
-                <textarea ref={input} className="textarea" rows={1} aria-label="اكتب رسالة" placeholder="اكتب لباشت…" value={draft} maxLength={8000}
-                  onChange={(e) => setDraft(e.target.value)} enterKeyHint="send"
-                  onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && desktop) { e.preventDefault(); void send(); } }} />
-                {noteMode
-                  ? <button className={"icon-btn bordered mic-btn " + (recorder.recording ? "recording" : "")} data-kind="engine" disabled={noteBusy || recorder.phase === "starting" || (!recorder.recording && !!live)} aria-pressed={recorder.recording}
-                      aria-label={recorder.recording ? "إنهاء التسجيل وإرسال الرسالة الصوتية" : "تسجيل رسالة صوتية لباشت (يُفرَّغ في محرك باشت)"} title="رسالة صوتية لباشت — تفريغ في محرك باشت"
-                      onClick={() => (recorder.recording ? recorder.stop() : void recordNote())}><Icon name={recorder.recording ? "stop" : "mic"} size={20} /><span className="mic-kind" aria-hidden="true">باشت</span></button>
-                  : <button className={"icon-btn bordered mic-btn " + (dictation.listening ? "recording" : "")} data-kind="dictation" disabled={!dictation.supported} aria-pressed={dictation.listening}
-                      aria-label={dictation.listening ? "إيقاف إملاء المتصفح" : "بدء إملاء المتصفح (ليس تفريغ باشت)"} title={dictation.supported ? "إملاء المتصفح — يكتب كلامك في المربع لتراجعه" : "التعرف الصوتي غير مدعوم في هذا المتصفح"}
-                      onClick={() => (dictation.listening ? dictation.stop() : dictation.start(draft, setDraft))}><Icon name={dictation.listening ? "stop" : "mic"} size={20} /><span className="mic-kind" aria-hidden="true">إملاء</span></button>}
-                {live || claudeLive
-                  ? <button className="icon-btn send-btn stop-btn" onClick={() => (live ? void basht.stop() : abortRef.current?.abort())} aria-label="إيقاف الرد" title="إيقاف الرد"><Icon name="stop" size={20} /></button>
-                  : <button className="icon-btn send-btn" onClick={() => void send()} disabled={busy || pics.preparing || autoArchived || ownerArchived || (!draft.trim() && !attachments.length && !pics.images.length)} aria-label="إرسال"><Icon name="send" size={20} style={{ transform: "scaleX(-1)" }} /></button>}
-              </div>
-              {(recorder.phase !== "idle" || noteBusy) && (
-                <div className="voice-note-bar" role="status">
-                  <span className="rec-dot" data-busy={noteBusy || recorder.starting ? "true" : undefined} aria-hidden="true" />
-                  <span className="grow">{noteBusy ? "يُفرَّغ تسجيلك في محرك باشت ثم يُرسل…" : recorder.starting ? "يفتح الميكروفون… (لم يبدأ التسجيل بعد)"
-                    : <>يسجّل رسالة صوتية لباشت <bdi className="num">{clock(recorder.elapsed)}</bdi> / 3:00 · أوقف التسجيل ليُفرَّغ في محرك باشت ويُرسل</>}</span>
-                  {recorder.phase !== "idle" && <button type="button" className="btn btn-sm" onClick={recorder.cancel} aria-label="إلغاء التسجيل">إلغاء</button>}
-                </div>
-              )}
-              {dictation.listening && <small role="status" style={{ color: "var(--ai-ink)" }}>إملاء المتصفح يستمع الآن (ليس تفريغ باشت)… تحدّث بالعربية ثم راجع النص قبل الإرسال.</small>}
-              {(notice || pics.error || basht.error || dictation.error || recorder.error) && <small role="alert" style={{ color: "var(--danger)" }}>{notice || pics.error || basht.error || dictation.error || recorder.error}</small>}
-              <small className="composer-note">محادثتك مع باشت: منفصلة عن واتساب، بذاكرة باشت المشتركة وصلاحيات المالك، والموافقات الحساسة في مساراتها. الصور تُرسل إلى باشت مضغوطة وبلا بيانات الموقع؛ المستندات تبقى على هذا الجهاز (إرسالها قريبًا).</small>
-            </div>
+              <Composer draft={draft} setDraft={setDraft} inputRef={input} onSend={() => void send()}
+                onStop={() => { setStopping(true); if (live) void basht.stop(); else abortRef.current?.abort(); }}
+                running={!!(live || claudeLive)} stopping={stopping} blocked={busy || autoArchived || ownerArchived}
+                hasAttachments={attachments.length > 0 || pics.images.length > 0} preparing={pics.preparing}
+                voice onVoice={() => { primeVoiceFromGesture(); openVoice(true); }}
+                attach={<button type="button" className="icon-btn bordered" onClick={() => picker.current?.click()} aria-label="إرفاق ملف" title="إرفاق ملف"><Icon name="clip" size={20} /></button>}
+                mic={{ noteMode, recorder, dictation, noteBusy, live: !!live, recordNote: () => void recordNote() }}
+                error={notice || pics.error || basht.error || dictation.error || recorder.error}>
+                {bashtOn && basht.failedTurn && !live && <RetryBar text={basht.failedTurn.text} images={basht.failedTurn.images} disabled={busy || !ready} onRetry={() => void basht.retry()} />}
+                <ComposerImages images={pics.images} preparing={pics.preparing} onRemove={pics.remove} submitting={pics.submitting}
+                  modelReads={modelReadsImages(model.state?.model.id, model.models)} modelName={model.state?.model.id ? replyModelName(null, model.state.model.id, model.models) : ""} />
+                {attachments.length > 0 && (
+                  <div className="row-wrap">
+                    {attachments.map((a) => (
+                      <span key={a.id} className="attach-chip"><Icon name="clip" size={16} /><span>{a.name}</span>
+                        <button className="icon-btn sm" style={{ width: 28, height: 28 }} aria-label={"إزالة المرفق " + a.name} onClick={() => setAttachments((o) => o.filter((x) => x.id !== a.id))}><Icon name="close" size={15} /></button></span>
+                    ))}
+                  </div>
+                )}
+              </Composer>
+            </>
           ) : (
             <Notice tone="info">{view.kind === "engine" ? "هذه المحادثة للقراءة فقط من التطبيق." : "أرشيف محلي على هذا الجهاز للقراءة؛ الرسائل الجديدة تُكتب في محادثة باشت."}
               {" "}<button className="btn-link" onClick={() => go({ kind: "main" })}>العودة إلى باشت</button></Notice>

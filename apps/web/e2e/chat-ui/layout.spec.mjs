@@ -40,9 +40,10 @@ for (const width of [320, 375, 390, 430]) {
     await page.setViewportSize({ width, height: 800 });
     const tid = await owner.api.thread(`عرض ${width} بعنوان طويل جدًا لاختبار القطع في الرأس`, historyRows(6));
     owner.engine.seed(tid, [{ role: "assistant", text: "| a | b | c | d | e | f | g |\n|---|---|---|---|---|---|---|\n| 1,240 | 2 | 3 | 4 | 5 | 6 | long cell text here |", at: Date.UTC(2026, 10, 28, 9, 1), provider: "anthropic", model: "claude-opus-4-5" }]);
+    await openChat(page, owner.web, tid);
     for (const scheme of ["light", "dark"]) {
-      await page.emulateMedia({ colorScheme: scheme });
-      await openChat(page, owner.web, tid);
+      await page.emulateMedia({ colorScheme: scheme }); // the app follows the system theme live (no reload)
+      await expect(page.locator("html")).toHaveAttribute("data-theme", scheme);
       await expect(page.locator(".md-table")).toBeVisible();
       expect(await pageScrollsSideways(page)).toBe(false);
       const headRight = await page.locator(".chat-head").evaluate((el) => el.scrollWidth <= el.clientWidth + 1);

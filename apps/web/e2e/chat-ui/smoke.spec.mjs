@@ -4,11 +4,11 @@ import { test, expect, openChat, pageScrollsSideways, historyRows } from "./fixt
 
 test("the conversation opens with seeded history, light and dark, without sideways scrolling", async ({ owner, page }) => {
   const tid = await owner.api.thread("دخان", historyRows(6));
+  await openChat(page, owner.web, tid);
   for (const scheme of ["light", "dark"]) {
     await page.emulateMedia({ colorScheme: scheme });
-    await openChat(page, owner.web, tid);
     await expect(page.locator("article").filter({ hasText: "إجابة تجريبية رقم 6" })).toBeVisible();
-    expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe(scheme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", scheme);
     expect(await pageScrollsSideways(page)).toBe(false);
   }
 });

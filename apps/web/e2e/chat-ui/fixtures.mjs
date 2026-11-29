@@ -45,13 +45,26 @@ export async function plainHttpCookies(context) {
   if (all.some((c) => c.secure)) await context.addCookies(all.map((c) => ({ ...c, secure: false })));
 }
 
+/**
+ * The stack is restarted for every test FILE: the BFF's per-owner read/write limits (240/30 a minute) and the API's 30 new
+ * conversations an hour are production limits, kept as they are; a fresh stack per file keeps each file well inside them.
+ */
 export const test = base.extend({
-  stack: [async ({}, provide) => {
+  stackPool: [async ({}, provide) => {
+    const pool = { current: null, file: null };
+    try { await provide(pool); } finally { if (pool.current) await pool.current.stop(); }
+  }, { scope: "worker" }],
+  stack: [async ({ stackPool }, provide, testInfo) => {
     const dsn = process.env.SAFWAN_TEST_DATABASE_URL;
     if (!dsn) throw new Error("set SAFWAN_TEST_DATABASE_URL to a disposable PostgreSQL superuser DSN");
-    const s = await startThreadsStack({ dsn, rich: true });
-    try { await provide(s); } finally { await s.stop(); }
-  }, { scope: "worker", timeout: 180_000 }],
+    if (stackPool.file !== testInfo.file) {
+      if (stackPool.current) await stackPool.current.stop();
+      stackPool.current = null;
+      stackPool.current = await startThreadsStack({ dsn, rich: true });
+      stackPool.file = testInfo.file;
+    }
+    await provide(stackPool.current);
+  }, { timeout: 180_000 }],
 
   /** A signed-in owner (the BFF's own login route) with an API helper bound to the same cookies. */
   owner: async ({ stack, page, context }, provide) => {

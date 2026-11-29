@@ -132,9 +132,10 @@ describe("«استمع»: states, labels and a stable id", () => {
 
 describe("honest labels: browser dictation vs BASHT's engine transcription", () => {
   const chat = src("features/chat/chat-screen.tsx");
+  const composer = src("features/chat/composer.tsx"); // B5 (P2-B5-2): the composer's own file
   it("the composer mic says which one it is (visible tag + accessible name)", () => {
-    expect(chat).toMatch(/data-kind="engine"[\s\S]*?يُفرَّغ في محرك باشت[\s\S]*?<span className="mic-kind" aria-hidden="true">باشت<\/span>/);
-    expect(chat).toMatch(/data-kind="dictation"[\s\S]*?ليس تفريغ باشت[\s\S]*?<span className="mic-kind" aria-hidden="true">إملاء<\/span>/);
+    expect(composer).toMatch(/data-kind="engine"[\s\S]*?يُفرَّغ في محرك باشت[\s\S]*?<span className="mic-kind" aria-hidden="true">باشت<\/span>/);
+    expect(composer).toMatch(/data-kind="dictation"[\s\S]*?ليس تفريغ باشت[\s\S]*?<span className="mic-kind" aria-hidden="true">إملاء<\/span>/);
   });
   it("the streaming bubble never shows a MEDIA marker", () => {
     expect(chat).toMatch(/const liveText = live \? stripMediaMarkers\(live\.text, \{ streaming: true \}\) : "";/);
@@ -166,6 +167,9 @@ describe("/speak cannot hang the UI", () => {
 
 describe("the wave button says it starts listening at once", () => {
   it("accessible name", () => {
-    expect(src("features/chat/chat-screen.tsx")).toContain('aria-label="محادثة صوتية بالتناوب مع باشت — يبدأ الاستماع فورًا"');
+    // B5 (D-B5-7): the voice entry moved from the header to the composer's main button (an empty composer); same name, same launch
+    expect(src("lib/composer-state.ts")).toContain('voice: "محادثة صوتية بالتناوب مع باشت — يبدأ الاستماع فورًا"');
+    expect(src("features/chat/composer.tsx")).toMatch(/else if \(primary\.kind === "voice"\) onVoice\(\);/);
+    expect(src("features/chat/chat-screen.tsx")).toMatch(/onVoice=\{\(\) => \{ primeVoiceFromGesture\(\); openVoice\(true\); \}\}/);
   });
 });

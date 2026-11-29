@@ -21,6 +21,17 @@ import { setAgentPhase } from "@/lib/agent-activity";
 
 export const APP_SESSION_KEY = "agent:main:app:owner";
 const POLL_MS = 1200;
+/** B5 (F1): the pollers' pause between two reads; «إيقاف» wakes it, so the stopped run is read at once instead of after POLL_MS. */
+const sleepers = new Set<() => void>();
+export function pollPause(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => { clearTimeout(t); sleepers.delete(done); resolve(); };
+    const t = setTimeout(done, ms);
+    sleepers.add(done);
+  });
+}
+/** Ends every pause now (the next read happens at once). */
+export function wakePoll(): void { for (const f of [...sleepers]) f(); }
 
 // The run in flight survives client-side navigation (module scope, never persisted). Only ONE polling loop may exist:
 // each new loop (or leaving the conversation / the screen) bumps the generation and the older loop exits.
@@ -170,7 +181,7 @@ export function useBashtConversation(enabled: boolean, key: string | null) {
         if (e instanceof BashtError && e.code === "unauthorized") { setLive(null); setGate("locked"); return; }
         setError(errText(e));
       }
-      await new Promise((r) => setTimeout(r, POLL_MS));
+      await pollPause(POLL_MS);
     }
   }, [load]);
 
@@ -243,7 +254,7 @@ export function useBashtConversation(enabled: boolean, key: string | null) {
     waiters.set(id, (r) => { clearTimeout(t); resolve(r); });
   }), []);
 
-  const stop = useCallback(async () => { if (activeRun) { try { await bashtClient.stop(activeRun.id); } catch (e) { setError(errText(e)); } } }, []);
+  const stop = useCallback(async () => { if (activeRun) { try { await bashtClient.stop(activeRun.id); wakePoll(); } catch (e) { setError(errText(e)); } } }, []);
   // the old cursor goes too: «عرض الرسائل السابقة» waits for the refreshed page's own cursor (a request on the discarded one
   // would land rows before a gap that paging can never fill)
   const refresh = useCallback(() => { if (keyRef.current) { viewGen.current++; olderRowsRef.current = []; setOlderRows([]); setOlder(null); setFocusId(null); void load(keyRef.current); } }, [load, setOlder]);
@@ -450,7 +461,7 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
         if (e instanceof BashtError && e.code === "unauthorized") { show(null); setGate("locked"); return; }
         if (tidRef.current === run.tid) setError(errText(e));
       }
-      await new Promise((res) => setTimeout(res, POLL_MS));
+      await pollPause(POLL_MS);
     }
   }, [client, load, slots, phase]);
 
@@ -667,7 +678,7 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
   const stop = useCallback(async () => {
     const t = tidRef.current;
     const run = t ? stopTargetFor(slots, t) : null;
-    if (run) { try { await client.stop(run.tid, run.id); } catch (e) { setError(errText(e)); } }
+    if (run) { try { await client.stop(run.tid, run.id); wakePoll(); } catch (e) { setError(errText(e)); } }
   }, [client, slots]);
   /** «إعادة المحاولة»: the OPEN conversation's own failed turn only (a new message with a new id: the earlier run really ended). */
   const retry = useCallback(async () => {

@@ -101,21 +101,27 @@
 .chat-jump { position: sticky; inset-block-end: 4px; z-index: 2; align-self: center; flex-shrink: 0; display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding: 0 16px; border-radius: 99px;
   background: var(--surface); color: var(--accent); border: 1px solid var(--accent-border); box-shadow: var(--shadow); font-size: 14px; font-weight: 600; animation: msg-in var(--t) var(--ease); }
 
-/* ── the composer ── */
-.composer { padding: 10px 12px; border-block-start: 1px solid var(--border); display: grid; gap: 8px; background: var(--surface); }
-.composer-row { display: flex; gap: 6px; align-items: flex-end; padding: 5px; border-radius: 26px; background: var(--surface-2); border: 1px solid var(--border); transition: border-color var(--t-fast), box-shadow var(--t-fast); }
-.composer-row:focus-within { border-color: var(--brand-secondary); box-shadow: 0 0 0 4px rgba(124, 58, 237, .14); }
+/* ── the composer (features/chat/composer): one floating pill — [attach/«+»] [draft] [mic] [main button] — strips above it ── */
+.composer { position: relative; z-index: var(--z-composer); padding: 6px 10px 10px; display: grid; gap: 6px; background: transparent; }
+.composer-row { display: flex; gap: 2px; align-items: flex-end; padding: 4px; min-block-size: var(--composer-h); border-radius: 27px; background: var(--field); border: 1px solid var(--field-border);
+  box-shadow: var(--elev-float); transition: border-color var(--t-fast), box-shadow var(--t-fast); }
+.composer-row:focus-within { border-color: var(--accent-border); box-shadow: var(--elev-float), 0 0 0 3px rgba(124, 58, 237, .14); }
 .composer-row .icon-btn.bordered { border-color: transparent; background: transparent; box-shadow: none; border-radius: 50%; }
-.composer-row .icon-btn.bordered:hover:not(:disabled) { background: var(--surface-3); }
-.composer .textarea { resize: none; min-height: 44px; max-height: 160px; flex: 1; border: 0; background: transparent; border-radius: 18px; padding: 10px 6px; box-shadow: none; }
-.composer .textarea:focus-visible { box-shadow: none; }
+.composer-row .icon-btn.bordered:hover:not(:disabled) { background: var(--surface-2); }
+/* the draft: 16 px (no iOS zoom), one line at rest; grows to 6 lines or 35% of the visible screen, then scrolls (lib/autosize) */
+.composer .textarea { resize: none; flex: 1; min-width: 0; min-height: 44px; max-height: min(164px, calc(var(--vvh, 100dvh) * .35)); border: 0; background: transparent; border-radius: 18px;
+  padding: 10px 6px; font-size: 16px; line-height: 24px; box-shadow: none; overflow-y: auto; field-sizing: content; }
+.composer .textarea:focus-visible { box-shadow: none; outline: none; }
+.composer-line { display: block; padding-inline: 10px; font-size: 13px; line-height: 1.5; }
+.composer-error { color: var(--danger); }
+.primary-btn { flex-shrink: 0; }
+.primary-btn[data-kind="voice"] { background: var(--accent-soft); color: var(--accent); box-shadow: none; }
+.primary-btn.stop-btn { background: var(--text); color: var(--bg); box-shadow: none; }
+.primary-btn[data-kind="stopping"]:disabled { opacity: .7; }
+.primary-btn .spinner { width: 18px; height: 18px; border-color: currentColor; border-top-color: transparent; }
 .composer-note { font-size: 12px; color: var(--muted); line-height: 1.5; }
-/* iPhone pass: the draft grows with its text (up to max-height) where supported */
-.composer .textarea { field-sizing: content; }
-/* Keyed to the draft's CONTENT, never to focus: a focus change happens between press and release of a tap (the draft blurs, a
-   button takes focus), and a note appearing/disappearing then moves the composer under the finger and the tap is lost (integration
-   fix: the mic, attach and send buttons, and a file chip's download in the timeline, all lost their first tap). */
 @media (max-width: 899px) { .composer:has(.textarea:not(:placeholder-shown)) .composer-note { display: none; } }
+@media (min-width: 900px) { .composer { padding: 8px 14px 14px; } }
 /* the composer mic says which transcription it is: BASHT's engine (voice note) or the browser's dictation */
 .mic-btn { position: relative; }
 .mic-kind { position: absolute; inset-block-end: -7px; inset-inline: 0; margin-inline: auto; inline-size: max-content; padding: 0 5px; border-radius: 99px; font-size: 9.5px; font-weight: 700; line-height: 14px; background: var(--surface); border: 1px solid var(--border); color: var(--muted); pointer-events: none; }

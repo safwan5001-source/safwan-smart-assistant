@@ -147,7 +147,9 @@ describe("the voice player (one playback at a time)", () => {
 describe("one conversation, one mic", () => {
   const chat = src("features/chat/chat-screen.tsx");
   it("the composer has ONE mic: a voice note with the engine's voice, browser dictation otherwise", () => {
-    expect(chat).toMatch(/\{noteMode\s*\? <button[\s\S]*?recordNote\(\)[\s\S]*?: <button[\s\S]*?dictation\.start\(draft, setDraft\)/);
+    // B5 (P2-B5-2): the composer moved to features/chat/composer.tsx; the screen hands it the same mode and hooks
+    expect(src("features/chat/composer.tsx")).toMatch(/\{noteMode\s*\? <button[\s\S]*?recordNote\(\)[\s\S]*?: <button[\s\S]*?dictation\.start\(draft, setDraft\)/);
+    expect(chat).toMatch(/mic=\{\{ noteMode, recorder, dictation, noteBusy, live: !!live, recordNote: \(\) => void recordNote\(\) \}\}/);
     expect(chat).toMatch(/const noteMode = voiceOn && recorder\.supported && voiceAvail\.transcribe !== "no";/);
   });
   it("a voice note goes through the same send path, is marked, and is never claimed as sent when it was not", () => {
