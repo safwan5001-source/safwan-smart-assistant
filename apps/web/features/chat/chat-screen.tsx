@@ -52,7 +52,7 @@ import Composer from "./composer";
 import PlusSheet from "./plus-sheet";
 import { useDraftLifecycle } from "./use-draft";
 import { drafts } from "@/lib/drafts";
-import { BashtSearchResults, EarlierButton, ResetDivider, RetryBar, RunSteps, WindowBanner } from "./chat-extras";
+import { BashtSearchResults, ResetDivider, RetryBar, RunSteps, WindowBanner } from "./chat-extras";
 import { modelReadsImages } from "@/lib/image-prep";
 import { AssistantRequestError, assistantService } from "@/lib/assistant";
 import { ensureClaudeSession } from "@/lib/claude-session";
@@ -71,7 +71,7 @@ import { OPEN_VOICE_EVENT, primeVoiceFromGesture } from "@/lib/voice-launch";
 import { overlayHistory } from "@/lib/overlay-history";
 import { AGENT_STATE_TEXT, agentState, phaseForBrowser, phaseForQuick, setAgentPhase, useAgentActivity } from "@/lib/agent-activity";
 import type { BrowserRef } from "@/lib/domain";
-import { focusKey, focusTarget, newFocusScroll, nextScroll } from "@/lib/chat-scroll";
+import MessageList, { type MessageListHandle } from "./message-list";
 import { pickBanner } from "@/lib/chat-banner";
 import { useNavHeight, useVisualViewport } from "@/lib/visual-viewport";
 import ChatHeader from "./chat-header";
@@ -134,7 +134,6 @@ export default function ChatScreen() {
   const photoPicker = useRef<HTMLInputElement>(null); // B5 «+»: the photo library (images only)
   const cameraPicker = useRef<HTMLInputElement>(null); // B5 «+»: the camera
   const [plusOpen, setPlusOpen] = useState(false);
-  const log = useRef<HTMLDivElement>(null);
   const dictation = useDictation();
   const recorder = useVoiceRecorder();
   const voiceAvail = useVoiceAvailability();
@@ -280,28 +279,20 @@ export default function ChatScreen() {
     setViewer(i >= 0 ? { items: g, index: i } : { items: [item], index: 0 });
   }, []);
 
-  // Follow new messages only while the owner is at the bottom: reading older messages is never yanked away by a poll; opening a
-  // conversation or sending jumps to the end (instantly — a smooth scroll over a long conversation lags on a phone).
-  const stick = useRef(true);
-  const [away, setAway] = useState(false);
-  const toBottom = () => { stick.current = true; log.current?.scrollTo({ top: log.current.scrollHeight, behavior: "instant" }); };
-  const onLogScroll = () => {
-    const el = log.current; if (!el) return;
-    const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
-    stick.current = gap < 80; setAway(gap > 400);
-  };
-  useEffect(() => { stick.current = true; }, [view]);
-  const focusScroll = useRef(newFocusScroll());
+  // B5 (P2-B5-6): following, the reading position, the search-hit scroll and «أحدث الرسائل» live in features/chat/message-list
+  const listApi = useRef<MessageListHandle>(null);
+  const loadRef = useRef(basht.loadEarlier);
+  loadRef.current = basht.loadEarlier;
+  const loadEarlier = useCallback(() => { void loadRef.current(); }, []);
+  // one hidden status region (message-list): «باشت يكتب الرد» once when a reply starts, how it ended — never the streaming text (A15)
+  const [announce, setAnnounce] = useState("");
+  const liveRun = view.kind === "main" ? basht.live?.runId ?? null : null;
+  const lastRun = useRef<string | null>(null);
   useEffect(() => {
-    // B1: a search hit / the first earlier row is scrolled to once (and stops following); picking the same hit again is a new
-    // request. Otherwise follow the newest message while the owner is at the bottom. A streaming reply never pulls the owner
-    // back to the focused row (lib/chat-scroll).
-    const next = nextScroll(focusScroll.current, focusKey(basht.focusId ?? null, basht.focusReq), (k) => !!document.getElementById("m-" + focusTarget(k)), stick.current);
-    if (next?.to === "focus") { stick.current = false; document.getElementById("m-" + focusTarget(next.id))?.scrollIntoView({ block: "center" }); }
-    else if (next?.to === "bottom") toBottom();
-  }, [items.length, archived?.messages.length, basht.messages, basht.live?.text, streaming?.text, view, basht.focusId, basht.focusReq]);
-  // B4: an «غير مؤكدة» bubble that appears (or goes) follows the same rule: seen when the owner is at the bottom
-  useEffect(() => { if (threadsOn && stick.current) toBottom(); }, [threadsOn, threadHook.pending.length]);
+    if (liveRun && liveRun !== lastRun.current) setAnnounce("باشت يكتب الرد");
+    else if (!liveRun && lastRun.current) setAnnounce(activity.phase === "stopped" ? "أُوقف الرد" : activity.phase === "reply_failed" ? "تعذّر رد باشت" : "اكتمل رد باشت");
+    lastRun.current = liveRun;
+  }, [liveRun, activity.phase]);
   // B1: a picked search hit opens once its conversation is on screen
   useEffect(() => {
     if (!jump || basht.messages === null || engineKey !== jump.key) return;
@@ -356,7 +347,7 @@ export default function ChatScreen() {
     /** The text became a send record (or a quick command ran): it leaves THIS conversation's draft at once, whatever is open now —
      *  it lives in the sent bubble (or the «غير مؤكدة» one) from here, so it can never go a second time with a new id. */
     const clearSent = () => drafts().consume(sendKey, raw);
-    setBusyFor(sendKey, true); dictation.abort(); stick.current = true;
+    setBusyFor(sendKey, true); dictation.abort(); listApi.current?.toBottom(); // a send goes to the end at once
     try {
       const quick: QuickReply = text ? await runQuickCommand(text) : { handled: false };
       // Free text needs a brain that is really reachable: otherwise nothing is recorded as sent and the draft stays.
@@ -752,8 +743,11 @@ export default function ChatScreen() {
             onNewThread={view.kind === "main" && bashtOn && basht.gate === "open" ? () => void newThread() : undefined} newDisabled={threadsOn ? threadList.busy : basht.resetting || !!basht.live} />
           <BannerSlot kind={banner}>{bannerNode}</BannerSlot>
 
-          <div className="chat-log" ref={log} onScroll={onLogScroll} role="log" aria-live="polite" aria-label="رسائل المحادثة">
-            {view.kind !== "archive" && bashtOn && basht.hasEarlier && basht.messages !== null && <EarlierButton onClick={() => void basht.loadEarlier()} busy={basht.loadingOlder} />}
+          <MessageList ref={listApi} listKey={view.kind === "main" ? "c:" + convKey : view.kind === "engine" ? "e:" + view.key : "a:" + view.id}
+            rows={view.kind === "main" ? items.length + (threadsOn ? threadHook.pending.length : 0) + (live || claudeLive ? 1 : 0) /* the reply counts once it lands */ : view.kind === "engine" ? basht.messages?.length ?? 0 : archived?.messages.length ?? 0}
+            ready={view.kind === "archive" || !bashtOn || basht.messages !== null} focusId={view.kind === "archive" ? null : basht.focusId ?? null} focusReq={basht.focusReq}
+            hasEarlier={view.kind !== "archive" && bashtOn && basht.hasEarlier && basht.messages !== null} loadingOlder={basht.loadingOlder} onLoadEarlier={loadEarlier}
+            announce={announce}>
             {view.kind === "main" && (
               <>
                 {bashtOn && basht.gate === "open" && basht.messages === null && <ListSkeleton rows={3} h={48} />}
@@ -793,8 +787,7 @@ export default function ChatScreen() {
             {view.kind === "engine" && (basht.messages === null ? <ListSkeleton rows={3} h={48} />
               : basht.messages.length ? basht.messages.map((m, i) => engineBubble(m, `r-${i}-${m.at}`, view.key)) : <Empty icon="chat" title="لا رسائل في هذه المحادثة" />)}
             {view.kind === "archive" && (archived ? archived.messages.map((m) => localBubble(archived.id, m)) : <Empty icon="archive" title="المحادثة غير موجودة" />)}
-            {away && <button type="button" className="chat-jump" aria-live="off" onClick={toBottom}><span aria-hidden="true">↓</span>أحدث الرسائل</button>}
-          </div>
+          </MessageList>
 
           {view.kind === "main" ? (
             <>

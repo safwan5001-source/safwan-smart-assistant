@@ -1,0 +1,164 @@
+"use client";
+/**
+ * B5 (P2-B5-6) the conversation's log and how it scrolls:
+ * - follows new content (a streaming reply, a bubble, a picture) while the reader is at the bottom — a ResizeObserver, one write per
+ *   change, no effect tied to the streaming text;
+ * - keeps the reading position when older messages land above it or anything above it changes size (an anchor: the first message on
+ *   screen and its offset; corrected before paint) — loading older messages never jumps (A12); no reliance on overflow-anchor;
+ * - remembers where each conversation was read (memory) and returns there;
+ * - loads older messages by itself near the top (D-B5-8), the button stays for the keyboard and VoiceOver;
+ * - «أحدث الرسائل» at the start side with a count of new rows;
+ * - the log is role=log WITHOUT live announcements (the streaming text is never read out); one hidden status region says what matters.
+ * A search hit (B1) still scrolls to its message once (lib/chat-scroll nextScroll).
+ */
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import Icon from "@/components/icon";
+import { anchorCorrection, countNew, focusKey, focusTarget, isAtBottom, jumpBehavior, jumpVisible, newFocusScroll, nextScroll, pickAnchor, positions, type Anchor } from "@/lib/chat-scroll";
+import { EarlierButton } from "./chat-extras";
+
+export type MessageListHandle = { toBottom: () => void };
+export type MessageListProps = {
+  /** The conversation on screen (its position is remembered under this key). */
+  listKey: string;
+  /** How many rows are drawn (new ones while the reader is away are counted). */
+  rows: number;
+  /** The conversation's messages are on screen (not the loading skeleton). */
+  ready: boolean;
+  /** A search hit to scroll to once (B1). */
+  focusId: string | null; focusReq: number;
+  hasEarlier: boolean; loadingOlder: boolean; onLoadEarlier: () => void;
+  /** What the hidden status region says (a reply started / ended …). */
+  announce: string;
+  children: ReactNode;
+};
+
+const reduced = () => typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+const MessageList = forwardRef<MessageListHandle, MessageListProps>(function MessageList({ listKey, rows, ready, focusId, focusReq, hasEarlier, loadingOlder, onLoadEarlier, announce, children }, ref) {
+  const log = useRef<HTMLDivElement>(null);
+  const inner = useRef<HTMLDivElement>(null);
+  const top = useRef<HTMLDivElement>(null);
+  const stick = useRef(true);
+  const anchor = useRef<Anchor | null>(null);
+  const keyRef = useRef(listKey);
+  const restore = useRef<{ key: string; sawLoading: boolean; at: number } | null>(null);
+  const userUp = useRef(false);
+  const [jump, setJump] = useState(false);
+  const [newRows, setNewRows] = useState(0);
+  const [said, setSaid] = useState("");
+  const rowsRef = useRef(rows);
+
+  const capture = useCallback(() => {
+    const el = log.current; if (!el) return;
+    const t = el.getBoundingClientRect().top;
+    const list = [...el.querySelectorAll<HTMLElement>("article[id]")].map((a) => { const r = a.getBoundingClientRect(); return { id: a.id, top: r.top, bottom: r.bottom }; });
+    anchor.current = pickAnchor(list, t);
+    positions.set(keyRef.current, { atBottom: stick.current, anchor: anchor.current });
+  }, []);
+  const toBottom = useCallback((behavior: "instant" | "smooth" = "instant") => {
+    const el = log.current; if (!el) return;
+    stick.current = true; setNewRows(0); setJump(false);
+    el.scrollTo({ top: el.scrollHeight, behavior });
+  }, []);
+  useImperativeHandle(ref, () => ({ toBottom: () => toBottom() }), [toBottom]);
+
+  /** After any change of the content: at the bottom → follow; otherwise → keep the anchor where it was. Runs before paint. */
+  const settle = useCallback(() => {
+    const el = log.current; if (!el) return;
+    const r = restore.current;
+    if (r && r.key === keyRef.current) {
+      const want = positions.get(r.key);
+      const a = want?.anchor ? document.getElementById(want.anchor.id) : null;
+      if (want && !want.atBottom && a && el.contains(a)) {
+        el.scrollTop += a.getBoundingClientRect().top - el.getBoundingClientRect().top - want.anchor!.offset;
+        stick.current = false; restore.current = null; capture(); return;
+      }
+      if (!ready) r.sawLoading = true;
+      else if (r.sawLoading || Date.now() - r.at > 3000 || !want || want.atBottom) { restore.current = null; stick.current = true; }
+      else return; // the old conversation's rows may still be drawn for a moment: wait for this one's
+    }
+    if (stick.current) { el.scrollTop = el.scrollHeight; return; }
+    const a = anchor.current;
+    const node = a ? document.getElementById(a.id) : null;
+    const d = anchorCorrection(a, node && el.contains(node) ? node.getBoundingClientRect().top : null, el.getBoundingClientRect().top);
+    if (d) el.scrollTop += d;
+  }, [ready, capture]);
+
+  // a conversation switch: back to where it was read (or the end)
+  useLayoutEffect(() => {
+    keyRef.current = listKey;
+    const p = positions.get(listKey);
+    stick.current = !p || p.atBottom;
+    anchor.current = p?.anchor ?? null;
+    restore.current = { key: listKey, sawLoading: false, at: Date.now() };
+    userUp.current = false; setNewRows(0); setJump(false); setSaid("");
+  }, [listKey]);
+  useLayoutEffect(() => { settle(); }); // every commit (rows, a bubble, the live reply)
+  useEffect(() => {
+    const el = inner.current; if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => settle());
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [settle]);
+  // new rows while away: counted for «أحدث الرسائل»
+  useEffect(() => {
+    setNewRows((n) => countNew(n, rowsRef.current, rows, stick.current));
+    rowsRef.current = rows;
+  }, [rows]);
+
+  // B1: a search hit is scrolled to ONCE, as soon as its message is on screen (lib/chat-scroll)
+  const focusScroll = useRef(newFocusScroll());
+  useEffect(() => {
+    const next = nextScroll(focusScroll.current, focusKey(focusId ?? null, focusReq), (k) => !!document.getElementById("m-" + focusTarget(k)), stick.current);
+    if (next?.to === "focus") { stick.current = false; restore.current = null; document.getElementById("m-" + focusTarget(next.id))?.scrollIntoView({ block: "center" }); capture(); }
+    else if (next?.to === "bottom" && !restore.current) toBottom();
+  }, [rows, listKey, focusId, focusReq]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // D-B5-8: older messages load by themselves near the top, once the reader has scrolled up there
+  useEffect(() => {
+    const el = top.current, root = log.current;
+    if (!el || !root || typeof IntersectionObserver === "undefined" || !hasEarlier) return;
+    const io = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting) && userUp.current && ready && !loadingOlder) onLoadEarlier(); },
+      { root, rootMargin: "600px 0px 0px 0px" });
+    io.observe(el);
+    return () => io.disconnect();
+  }, [hasEarlier, ready, loadingOlder, onLoadEarlier]);
+
+  const onScroll = () => {
+    const el = log.current; if (!el) return;
+    const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+    stick.current = isAtBottom(el.scrollHeight, el.scrollTop, el.clientHeight);
+    if (!stick.current) userUp.current = true;
+    if (stick.current && newRows) setNewRows(0);
+    setJump(jumpVisible(gap, el.clientHeight, stick.current ? 0 : newRows));
+    restore.current = null;
+    capture();
+  };
+  useEffect(() => { const el = log.current; if (el && !stick.current) setJump(jumpVisible(el.scrollHeight - el.scrollTop - el.clientHeight, el.clientHeight, newRows)); }, [newRows]);
+
+  const goLatest = () => {
+    const el = log.current; if (!el) return;
+    const n = newRows;
+    toBottom(jumpBehavior(el.scrollHeight - el.scrollTop - el.clientHeight, el.clientHeight, reduced()));
+    if (n) setSaid(n === 1 ? "رسالة جديدة واحدة" : `${n} رسائل جديدة`);
+  };
+
+  return (
+    <>
+      <div className="chat-log" ref={log} onScroll={onScroll} role="log" aria-live="off" aria-label="رسائل المحادثة">
+        <div ref={top} className="log-top" aria-hidden="true" />
+        {hasEarlier && ready && <EarlierButton onClick={onLoadEarlier} busy={loadingOlder} />}
+        <div ref={inner} className="log-inner">{children}</div>
+      </div>
+      <div className="jump-dock">
+        {jump && (
+          <button type="button" className="chat-jump" onClick={goLatest} aria-label={newRows ? `أحدث الرسائل، ${newRows} جديدة` : "أحدث الرسائل"}>
+            <Icon name="arrow-down" size={20} />{newRows > 0 && <span className="jump-count num" aria-hidden="true">{newRows > 99 ? "99+" : newRows}</span>}
+          </button>
+        )}
+      </div>
+      <div className="sr-only" role="status">{said || announce}</div>
+    </>
+  );
+});
+export default MessageList;

@@ -111,8 +111,18 @@
 .voice-tag { display: flex; align-items: center; gap: 4px; font-size: 11.5px; font-weight: 700; opacity: .85; margin-block-end: 2px; }
 .attach-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; min-height: 36px; padding: 4px 10px; border-radius: 10px; border: 1px solid var(--border-strong); background: var(--surface); font-size: 13px; }
 .attach-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.chat-jump { position: sticky; inset-block-end: 4px; z-index: 2; align-self: center; flex-shrink: 0; display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding: 0 16px; border-radius: 99px;
-  background: var(--surface); color: var(--accent); border: 1px solid var(--accent-border); box-shadow: var(--shadow); font-size: 14px; font-weight: 600; animation: msg-in var(--t) var(--ease); }
+/* the log's content column (features/chat/message-list): the bubbles align inside it; the top sentinel loads older messages */
+.log-inner { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.log-top { block-size: 1px; flex-shrink: 0; }
+.chat-log .earlier-row { min-block-size: 44px; align-items: center; }
+/* «أحدث الرسائل»: a 44 px glass circle at the START side (right in RTL), above the composer, with the count of new rows */
+.jump-dock { position: relative; block-size: 0; z-index: var(--z-jump); }
+.chat-jump { position: absolute; inset-block-end: 10px; inset-inline-start: 12px; display: grid; place-items: center; inline-size: 44px; block-size: 44px; border-radius: 50%;
+  background: var(--glass-strong); -webkit-backdrop-filter: saturate(180%) blur(16px); backdrop-filter: saturate(180%) blur(16px); color: var(--accent);
+  border: 1px solid var(--accent-border); box-shadow: var(--elev-float); animation: msg-in var(--t) var(--ease); }
+.jump-count { position: absolute; inset-block-start: -6px; inset-inline-end: -4px; min-inline-size: 20px; block-size: 20px; padding-inline: 5px; border-radius: 99px;
+  background: var(--primary); color: var(--on-primary); font-size: 11.5px; font-weight: 700; line-height: 20px; text-align: center; }
+@media (prefers-reduced-motion: reduce) { .chat-jump, .bubble { animation: none; } }
 
 /* ── the composer (features/chat/composer): one floating pill — [attach/«+»] [draft] [mic] [main button] — strips above it ── */
 .composer { position: relative; z-index: var(--z-composer); padding: 6px 10px 10px; display: grid; gap: 6px; background: transparent; }
@@ -192,8 +202,8 @@
 .threads { display: grid; gap: 2px; align-content: start; overflow-y: auto; padding: 8px; }
 
 /* ── glass: without backdrop-filter, or when the owner asks for less transparency, the four surfaces are solid ── */
-@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) { .chat-head, .chat-banner { background: var(--surface); } }
-@media (prefers-reduced-transparency: reduce) { .chat-head, .chat-banner { background: var(--surface); -webkit-backdrop-filter: none; backdrop-filter: none; } }
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) { .chat-head, .chat-banner, .chat-jump { background: var(--surface); } }
+@media (prefers-reduced-transparency: reduce) { .chat-head, .chat-banner, .chat-jump { background: var(--surface); -webkit-backdrop-filter: none; backdrop-filter: none; } }
 @media (forced-colors: active) { .chat-head, .chat-banner, .composer-row { border: 1px solid CanvasText; } }
 
 /* ── B5 drafts: «مسودة محفوظة على هذا الجهاز» when a draft came back from the device ── */

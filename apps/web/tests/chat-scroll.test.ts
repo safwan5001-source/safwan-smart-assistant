@@ -40,11 +40,15 @@ describe("chat log scroll: a focus request is honoured once", () => {
 describe("the chat screen uses the once-only focus scroll", () => {
   it("scrolls into view only on nextScroll's focus decision", async () => {
     const { readFileSync } = await import("node:fs");
-    const src = readFileSync(new URL("../features/chat/chat-screen.tsx", import.meta.url), "utf8");
-    expect(src).toMatch(/const next = nextScroll\(focusScroll\.current, focusKey\(basht\.focusId \?\? null, basht\.focusReq\),/);
+    // B5 (P2-B5-6): the log and its scrolling moved to features/chat/message-list.tsx; the screen passes the hook's focus
+    const chat = readFileSync(new URL("../features/chat/chat-screen.tsx", import.meta.url), "utf8");
+    const src = readFileSync(new URL("../features/chat/message-list.tsx", import.meta.url), "utf8");
+    expect(chat).toMatch(/focusId=\{view\.kind === "archive" \? null : basht\.focusId \?\? null\} focusReq=\{basht\.focusReq\}/);
+    expect(chat).not.toMatch(/scrollIntoView\(/);
+    expect(src).toMatch(/const next = nextScroll\(focusScroll\.current, focusKey\(focusId \?\? null, focusReq\),/);
     expect(src.match(/scrollIntoView\(/g)?.length).toBe(1);
-    expect(src).toMatch(/if \(next\?\.to === "focus"\) \{ stick\.current = false; document\.getElementById\("m-" \+ focusTarget\(next\.id\)\)\?\.scrollIntoView/);
-    expect(src).toMatch(/view, basht\.focusId, basht\.focusReq\]\);/);
+    expect(src).toMatch(/if \(next\?\.to === "focus"\) \{ stick\.current = false; restore\.current = null; document\.getElementById\("m-" \+ focusTarget\(next\.id\)\)\?\.scrollIntoView/);
+    expect(src).toMatch(/\}, \[rows, listKey, focusId, focusReq\]\);/);
   });
 });
 
@@ -64,7 +68,9 @@ describe("every deliberate focus request scrolls once, the same message included
     const { readFileSync } = await import("node:fs");
     const hook = readFileSync(new URL("../features/chat/use-basht.ts", import.meta.url), "utf8");
     expect(hook).toMatch(/const requestFocus = useCallback\(\(id: string\) => \{ setFocusId\(id\); setFocusReq\(\(n\) => n \+ 1\); \}, \[\]\);/);
-    expect(hook.match(/requestFocus\((firstShown|messageId)\)/g)?.length).toBe(3);
+    // B5 (A12): loading earlier rows no longer focuses one (the list keeps the position); search hits are the only focus requests
+    expect(hook.match(/requestFocus\((firstShown|firstRow|messageId|hitId)\)/g)?.length).toBe(3);
+    expect(hook).not.toMatch(/requestFocus\((firstShown|firstRow)\)/);
     expect(hook).toMatch(/focusId, focusReq, setFocusId/);
   });
 });

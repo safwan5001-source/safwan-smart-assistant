@@ -296,13 +296,12 @@ export function useBashtConversation(enabled: boolean, key: string | null) {
       const page = await bashtClient.historyPage(k, cursor);
       // the view it belonged to was left meanwhile, or its cursor was replaced (a refresh, a newer page): dropped
       if (keyRef.current !== k || view !== viewGen.current || !sameOlder(cursor, olderRef.current)) return;
-      // the first row drawn with an anchor (a «محادثة جديدة» divider has none: after a reset the newest page starts with one)
-      const firstShown = [...olderRows, ...(messages ?? [])].find((m) => m.id && m.kind !== "reset")?.id ?? null;
+      // B5 (A12): the reading position is kept by the message list's anchor (features/chat/message-list), not by focusing the first
+      // older row (that centred it, so the reading jumped); a search hit is the only focus request left
       setOlderRows((o) => mergeRows(page.messages, o));
       setOlder(olderOf(page));
-      if (firstShown) requestFocus(firstShown);
     } catch (e) { setError(errText(e)); } finally { setLoadingOlder(false); }
-  }, [older, loadingOlder, olderRows, messages, setOlder, requestFocus]);
+  }, [older, loadingOlder, setOlder]);
 
   /** B1 search hit: the message itself if it is on screen, else a window around it (read-only until «العودة إلى الأحدث»). */
   const jumpTo = useCallback(async (messageId: string) => {
@@ -697,12 +696,10 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
     try {
       const page = await client.history(t, cursor);
       if (tidRef.current !== t) return;
-      const firstRow = [...olderRowsRef.current, ...(messagesRef.current ?? [])].find((m) => m.id && m.kind !== "reset")?.id ?? null;
-      setOlderRows((o) => mergeRows(threadRows(page.messages), o));
+      setOlderRows((o) => mergeRows(threadRows(page.messages), o)); // B5: the message list's anchor keeps the reading position
       setEarlier(page.earlier);
-      if (firstRow) requestFocus(firstRow);
     } catch (e) { setError(errText(e)); } finally { setLoadingOlder(false); }
-  }, [client, earlier, loadingOlder, requestFocus]);
+  }, [client, earlier, loadingOlder]);
   /** A search hit: the message if it is on screen; thread history has no window around a message, so otherwise say where it is. */
   const jumpTo = useCallback(async (hitId: string) => {
     if ([...olderRowsRef.current, ...(messagesRef.current ?? [])].some((m) => m.id === hitId)) { requestFocus(hitId); return; }

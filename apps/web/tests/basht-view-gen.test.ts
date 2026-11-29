@@ -103,8 +103,13 @@ describe("a later search-hit pick supersedes an earlier window request", () => {
 // Lab (integration e2e): after «محادثة جديدة» the newest page starts with the reset divider, which has no anchor; «عرض الرسائل
 // السابقة» focused it, the focus never resolved and the reading position was lost.
 describe("«عرض الرسائل السابقة» keeps the reading position on a row that has an anchor", () => {
+  // B5 (P2-B5-6, A12): the position is kept by the message list's anchor, not by focusing (= centring) the first older row. The
+  // anchor is still a row WITH an id — an article; a «محادثة جديدة» divider is no article and has no id — so the rule holds.
   it("picks the first row with an id that is not a reset divider", () => {
     const fn = body(hook, /const loadEarlier = useCallback\(async \(\) => \{/);
-    expect(fn).toMatch(/const firstShown = \[\.\.\.olderRows, \.\.\.\(messages \?\? \[\]\)\]\.find\(\(m\) => m\.id && m\.kind !== "reset"\)\?\.id \?\? null;/);
+    expect(fn.slice(0, fn.indexOf("const jumpTo"))).not.toMatch(/requestFocus\(/);
+    const list = readFileSync(new URL("../features/chat/message-list.tsx", import.meta.url), "utf8");
+    expect(list).toMatch(/el\.querySelectorAll<HTMLElement>\("article\[id\]"\)/);
+    expect(readFileSync(new URL("../features/chat/chat-extras.tsx", import.meta.url), "utf8")).toMatch(/<div className="reset-divider" role="separator"/);
   });
 });
