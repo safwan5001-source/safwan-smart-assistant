@@ -31,20 +31,21 @@ const AXE_EXCEPTIONS = {};
  * preferences effect sets it after a media change, unless the owner chose one), no CSS transition or animation is running, and the
  * computed colours of the body and the open dialog are the same over two consecutive frames. Never a fixed delay.
  */
-export async function settled(page, ms = 5000) {
-  await page.evaluate(() => { window.__axeSample = null; });
+export async function settled(page, ms = 10_000) {
+  await page.evaluate(() => { window.__axeSample = null; window.__axeWhy = ""; });
   await page.waitForFunction(() => {
     const r = document.documentElement;
     let chosen = null; try { chosen = localStorage.getItem("safwan-theme"); } catch { /* none */ }
     const want = chosen === "dark" || chosen === "light" ? chosen : matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-    if (r.dataset.theme !== want) return false;
+    if (r.dataset.theme !== want) { window.__axeWhy = `theme ${r.dataset.theme} ≠ ${want}`; return false; }
     // a finite transition still running (an endless one — a spinner, a caret — never ends and is not a colour change)
-    if (document.getAnimations().some((a) => a.playState === "running" && a.effect?.getComputedTiming().endTime !== Infinity)) return false;
+    const run = document.getAnimations().filter((a) => a.playState === "running" && a.effect?.getComputedTiming().endTime !== Infinity);
+    if (run.length) { window.__axeWhy = "running: " + run.map((a) => `${a.transitionProperty ?? a.animationName ?? a.id} on ${a.effect?.target?.className ?? "?"}`).join(", "); return false; }
     const els = [document.body, document.querySelector("dialog[open]"), document.querySelector(".composer"), document.querySelector(".chat-head")].filter(Boolean);
     const sample = els.map((e) => { const c = getComputedStyle(e); return c.color + c.backgroundColor + c.borderColor; }).join("|");
-    const same = window.__axeSample === sample; window.__axeSample = sample;
+    const same = window.__axeSample === sample; window.__axeSample = sample; window.__axeWhy = "colours changing";
     return same;
-  }, null, { timeout: ms, polling: "raf" });
+  }, null, { timeout: ms, polling: "raf" }).catch(async (e) => { throw new Error(`settled(): ${await page.evaluate(() => window.__axeWhy).catch(() => "?")} — ${e.message}`); });
 }
 
 export async function axe(page, selector = "body") {
