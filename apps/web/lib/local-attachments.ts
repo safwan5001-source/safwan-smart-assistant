@@ -8,7 +8,7 @@ import { getOwnerScope, subscribeOwnerScope } from "./owner-scope";
 import type { PreparedImage } from "./image-prep";
 
 export type LocalEntry = AttachmentMeta & { persisted: boolean };
-export type NewAttachment = { clientMsgId: string; text: string; sentAt: number; images: StoredImage[] };
+export type NewAttachment = { clientMsgId: string; text: string; sentAt: number; images: StoredImage[]; threadId?: string };
 
 /** The prepared photo's bytes (base64, as sent) as a Blob — the same bytes the engine received. */
 export function base64ToBlob(data: string, mime: string): Blob {
@@ -69,7 +69,7 @@ export function createLocalAttachments(store: AttachmentStore, opts: { newId?: (
     },
     /** A photo message is about to be sent: known in memory at once, saved to the device in the background. */
     register(n: NewAttachment): void {
-      const meta: LocalEntry = { clientMsgId: n.clientMsgId, text: n.text, sentAt: n.sentAt, persisted: false,
+      const meta: LocalEntry = { clientMsgId: n.clientMsgId, text: n.text, sentAt: n.sentAt, persisted: false, ...(n.threadId ? { threadId: n.threadId } : {}),
         images: n.images.map(({ blob: _b, ...i }) => i) };
       entries.set(n.clientMsgId, meta);
       memory.set(n.clientMsgId, n.images);
@@ -77,7 +77,7 @@ export function createLocalAttachments(store: AttachmentStore, opts: { newId?: (
       const gen = generation;
       void chain(n.clientMsgId, async () => {
         if (gen !== generation) return; // signed out meanwhile
-        const r = await store.put({ clientMsgId: n.clientMsgId, text: n.text, sentAt: n.sentAt, images: n.images });
+        const r = await store.put({ clientMsgId: n.clientMsgId, text: n.text, sentAt: n.sentAt, images: n.images, ...(n.threadId ? { threadId: n.threadId } : {}) });
         if (gen !== generation) { if (r.ok) await store.remove(n.clientMsgId); return; } // the wipe ran while this save was in flight
         const cur = entries.get(n.clientMsgId);
         if (r.ok && cur) { memory.delete(n.clientMsgId); entries.set(n.clientMsgId, { ...cur, persisted: true }); changed(); }
@@ -182,10 +182,12 @@ export const localAttachments = (): LocalAttachments => {
  */
 export async function sendWithLocalCopy(mgr: LocalAttachments, a: { text: string; images: StoredImage[]; post: () => Promise<string>; supersedes?: string | null; now?: () => number;
   /** A DEFINITE refusal (validation, 4xx): the engine did not take the turn, so the copy is forgotten. Anything else (a network error, a timeout) may have reached it. */
-  isRefusal?: (e: unknown) => boolean }):
+  isRefusal?: (e: unknown) => boolean;
+  /** B4: the send's own client message id (= the engine's run id: the exact match is permanent) and its conversation. */
+  clientMsgId?: string; threadId?: string }):
   Promise<{ runId: string; clientMsgId: string }> {
-  const clientMsgId = mgr.newId();
-  mgr.register({ clientMsgId, text: a.text, sentAt: (a.now ?? Date.now)(), images: a.images });
+  const clientMsgId = a.clientMsgId ?? mgr.newId();
+  mgr.register({ clientMsgId, text: a.text, sentAt: (a.now ?? Date.now)(), images: a.images, ...(a.threadId ? { threadId: a.threadId } : {}) });
   try {
     const runId = await a.post();
     mgr.attachRun(clientMsgId, runId);

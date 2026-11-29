@@ -30,6 +30,9 @@ export type FeedEvent = {
   id: number; type: string; at: number | null;
   approval?: { id: string; kind: string | null; summary: string | null; expires_at: number | null; is_app?: boolean };
   approval_id?: string; seen?: boolean; name?: string | null; status?: string | null;
+  /** B4 (API flag on only): the conversation of a chat.final / chat.error, already filtered by the API for the owner's own visible
+   *  conversations ("legacy", a tid, "unknown"); absent with the flag off. */
+  thread?: string | null;
 };
 export type FeedResult =
   | { kind: "ok"; available: boolean; events: FeedEvent[]; epoch: string | null; latest: number | null; linkUp: boolean;
@@ -56,6 +59,8 @@ export type BashtReport = { polled: boolean; events: number; queued: number; can
 
 type Alert = { alert: BashtAlert; key: string; url: string; detail?: string | null; expiresAt?: number };
 const approvalUrl = (id: string) => `/notifications?tab=approvals&focus=${encodeURIComponent(id)}`;
+/** B4: a reply opens ITS conversation (`/chat?c=<tid>`, an opaque id, never a title); unknown / absent (flag off) = `/chat` as before. */
+export const replyUrl = (thread: unknown): string => (typeof thread === "string" && /^(?:legacy|[0-9a-f]{32})$/.test(thread) ? `/chat?c=${thread}` : "/chat");
 
 /** One feed record → the push it deserves (or none). Pure. */
 export function alertFor(e: FeedEvent, now: number): Alert | null {
@@ -66,7 +71,7 @@ export function alertFor(e: FeedEvent, now: number): Alert | null {
       expiresAt: exp ?? now + 30 * 60_000 };
   }
   if (e.at !== null && now - e.at > STALE_MS) return null;
-  if ((e.type === "chat.final" || e.type === "chat.error") && e.seen === false) return { alert: "reply", key: `basht:reply:${e.id}`, url: "/chat" };
+  if ((e.type === "chat.final" || e.type === "chat.error") && e.seen === false) return { alert: "reply", key: `basht:reply:${e.id}`, url: replyUrl(e.thread) };
   if (e.type === "cron.failed") return { alert: "cron_failed", key: `basht:cron:${e.id}`, url: "/tasks", detail: e.name };
   return null;
 }
@@ -157,13 +162,21 @@ export async function pollBashtEvents(store: NotifyStore, feed: Feed, now: numbe
   return rep;
 }
 
-type Backend = (o: { path: string; method: "POST"; body: unknown; timeoutMs: number; maxBytes?: number }) => Promise<{ kind: string; status?: number; json?: unknown }>;
+type Backend = (o: { path: string; method: "POST"; body: unknown; timeoutMs: number; maxBytes?: number; account?: string }) => Promise<{ kind: string; status?: number; json?: unknown }>;
 /** Feed pages are bounded by the API (200 records, 256 KiB of events); read them with the backend's 512 KiB ceiling, never the 64 KiB default. */
 export const FEED_MAX_BYTES = 512 * 1024;
-/** The feed through the API (HMAC), as the notify loop uses it. "unconfigured" never counts as offline. */
-export function apiFeed(callBackend: Backend): Feed {
+const ACCOUNT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/**
+ * The feed through the API (HMAC), as the notify loop uses it. "unconfigured" never counts as offline.
+ * B4: `account` (when a caller has an owner session's account) is signed into the call, so the API keeps an event's `thread` for THAT
+ * account's own visible conversations only. The notify loop itself has no session: it calls without one, and the API then filters
+ * for the approved owner (round-2 I-A) — exactly the request it sent before.
+ */
+export function apiFeed(callBackend: Backend, account: () => string | null | undefined = () => null): Feed {
   return async (after) => {
-    const r = await callBackend({ path: "/internal/v1/basht/events", method: "POST", body: { after }, timeoutMs: 15_000, maxBytes: FEED_MAX_BYTES });
+    const acct = account();
+    const r = await callBackend({ path: "/internal/v1/basht/events", method: "POST", body: { after }, timeoutMs: 15_000, maxBytes: FEED_MAX_BYTES,
+      ...(typeof acct === "string" && ACCOUNT.test(acct) ? { account: acct } : {}) });
     // no API / a signature the API refuses: a set-up problem, never reported to the owner as "BASHT is offline"
     if (r.kind === "unconfigured" || r.kind === "rejected") return { kind: "unconfigured" };
     if (r.kind !== "ok" || r.status !== 200) return { kind: "offline" }; // API or engine unreachable / 5xx / engine 502

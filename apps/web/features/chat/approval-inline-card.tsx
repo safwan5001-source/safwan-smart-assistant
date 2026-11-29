@@ -9,10 +9,11 @@ import { Notice } from "@/components/ui";
 import { ApprovalCard, useApprovals, useNow } from "@/features/notifications/approvals";
 import { answerable } from "@/lib/basht-approvals";
 
-export default function ApprovalInlineCard({ active }: { active: boolean }) {
+/** `thread` (independent conversations on): only the approvals raised in THIS conversation; absent = the legacy rule (the app's own). */
+export default function ApprovalInlineCard({ active, thread }: { active: boolean; thread?: string }) {
   const { view, approvals, refresh } = useApprovals(active ? 3000 : 20000);
   const now = useNow(1000);
-  const mine = answerable(approvals, now, true);
+  const mine = answerable(approvals, now, true, thread);
   const box = useRef<HTMLDivElement>(null);
   const ids = mine.map((a) => a.id).join(",");
   // a new request must be seen: bring it into view at the bottom of the conversation

@@ -94,7 +94,7 @@ describe("composer photos (review: state reconciled with the latest, previews re
     expect(src).toMatch(/await finish\(\);\s*if \(finished\) turnPreviews\.release\(urlsOf\(finished\)\);/);
     expect(src).toMatch(/turnPreviews\.release\(urlsOf\(lastTurn\)\); lastTurn = null;/);
     const composer = readFileSync(new URL("../features/chat/composer-images.tsx", import.meta.url), "utf8");
-    expect(composer).toMatch(/return \(\) => store\.dispose\(\);/);
+    expect(composer).toMatch(/return \(\) => set\.dispose\(\);/); // B4: one composer per conversation, all disposed with the screen
   });
 
   // Review (Codex, round 3)
@@ -107,7 +107,7 @@ describe("composer photos (review: state reconciled with the latest, previews re
     expect(s.getSnapshot().preparing).toBe(0);
     expect(revoked).toEqual([]);
     const composer = readFileSync(new URL("../features/chat/composer-images.tsx", import.meta.url), "utf8");
-    expect(composer).toMatch(/useEffect\(\(\) => \{ store\.activate\(\); return \(\) => store\.dispose\(\); \}, \[store\]\)/);
+    expect(composer).toMatch(/useEffect\(\(\) => \{ set\.activate\(\); return \(\) => set\.dispose\(\); \}, \[set\]\)/);
   });
 
   it("hand-off after a send takes only the photos sent with it; one attached meanwhile stays (and is not revoked)", async () => {
@@ -121,7 +121,7 @@ describe("composer photos (review: state reconciled with the latest, previews re
     expect(s.getSnapshot().images.map((i) => i.name)).toEqual(["meanwhile.jpg"]);
     expect(revoked).toEqual([]);
     const chat = readFileSync(new URL("../features/chat/chat-screen.tsx", import.meta.url), "utf8");
-    expect(chat).toMatch(/await basht\.send\(text, photos\); setDraft\(""\); pics\.clear\(photos\.map\(\(p\) => p\.id\)\);/);
+    expect(chat).toMatch(/await basht\.send\(text, photos, threadsOn \? \{ tid: sendKey \} : \{\}\); if \(stillHere\(\)\) setDraft\(""\); pics\.clear\(photos\.map\(\(p\) => p\.id\)\);/);
   });
 
   // Review (Codex, round 4): photos whose send awaits acceptance
@@ -146,7 +146,7 @@ describe("composer photos (review: state reconciled with the latest, previews re
     s.unlock([b.id]);
     expect(revoked).toEqual([a.previewUrl]); // handed off: never revoked by the composer
     const chat = readFileSync(new URL("../features/chat/chat-screen.tsx", import.meta.url), "utf8");
-    expect(chat).toMatch(/pics\.lock\(photos\.map\(\(p\) => p\.id\)\);[^\n]*\n\s*try \{ await basht\.send\(text, photos\);/);
+    expect(chat).toMatch(/pics\.lock\(photos\.map\(\(p\) => p\.id\)\);[^\n]*\n\s*try \{ await basht\.send\(text, photos, /);
     expect(chat).toMatch(/catch \(e\) \{ pics\.unlock\(photos\.map\(\(p\) => p\.id\)\);/);
   });
 

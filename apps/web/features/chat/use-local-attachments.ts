@@ -8,7 +8,7 @@
 import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import type { BashtMessage } from "@/lib/basht-client";
 import { localAttachments } from "@/lib/local-attachments";
-import { matchAttachments, pendingRecords, type MatchRow } from "@/lib/attachment-match";
+import { planLocal, type MatchRow } from "@/lib/attachment-match";
 import { createImageViews, pendingState, rowLocalState, type PendingView } from "@/lib/local-image-views";
 import { serverImage } from "@/lib/viewer-items";
 
@@ -16,7 +16,8 @@ import { serverImage } from "@/lib/viewer-items";
 export const localRowKey = (m: { id?: string | null }, i: number) => m.id ?? `idx:${i}`;
 export type PendingLocal = PendingView;
 
-export function useLocalAttachments(rows: BashtMessage[] | null, opts: { enabled: boolean; liveRunId: string | null; windowed: boolean }) {
+/** `thread` (B4, independent conversations on): the conversation on screen; its records only (lib/attachment-match planLocal). */
+export function useLocalAttachments(rows: BashtMessage[] | null, opts: { enabled: boolean; liveRunId: string | null; windowed: boolean; thread?: string }) {
   const mgr = localAttachments();
   const records = useSyncExternalStore(mgr.subscribe, mgr.getSnapshot, mgr.getSnapshot);
   // (re)reads the saved copies: once on open, and again on a history load while the last read had failed (cool-down inside; cheap otherwise)
@@ -27,13 +28,11 @@ export function useLocalAttachments(rows: BashtMessage[] | null, opts: { enabled
   const snap = useSyncExternalStore(views.current.subscribe, views.current.getSnapshot, views.current.getSnapshot);
 
   const plan = useMemo(() => {
-    const none = { matches: new Map<string, string>(), fresh: [] as ReturnType<typeof matchAttachments>["fresh"], unbind: [] as string[], pending: [] as { clientMsgId: string; text: string; sentAt: number }[] };
+    const none = { matches: new Map<string, string>(), fresh: [] as ReturnType<typeof planLocal>["fresh"], unbind: [] as string[], pending: [] as { clientMsgId: string; text: string; sentAt: number }[] };
     if (!opts.enabled || !rows || !records.length) return none;
     const mrows: MatchRow[] = rows.map((m, i) => ({ key: localRowKey(m, i), role: m.role, text: m.text, at: m.at, hasServerMedia: (m.media ?? []).some(serverImage), runId: m.runId ?? null }));
-    const r = matchAttachments(mrows, records);
-    const pending = opts.windowed ? [] : pendingRecords(mrows, records, r.matches, { now: Date.now(), liveRunIds: opts.liveRunId ? [opts.liveRunId] : [], skewFor: r.skewFor });
-    return { matches: r.matches, fresh: r.fresh, unbind: r.unbind, pending };
-  }, [rows, records, opts.enabled, opts.windowed, opts.liveRunId]);
+    return planLocal(mrows, records, { now: Date.now(), windowed: opts.windowed, liveRunId: opts.liveRunId, thread: opts.thread });
+  }, [rows, records, opts.enabled, opts.windowed, opts.liveRunId, opts.thread]);
 
   // persist what is safe to persist (a row without an engine id has a positional key: never persisted); drop bindings that no longer hold
   useEffect(() => {

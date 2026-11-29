@@ -7,14 +7,27 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import Icon from "@/components/icon";
 import { IMAGE_LIMITS, type PreparedImage } from "@/lib/image-prep";
-import { createComposerPhotos } from "@/lib/composer-photos";
+import { createComposerPhotos, type ComposerPhotos } from "@/lib/composer-photos";
 import { formatBytes } from "./message-media";
 
 /** The composer's photos (lib/composer-photos: serialized preparation reconciled with the latest state; previews revoked). */
-export function useComposerImages() {
-  const [store] = useState(() => createComposerPhotos());
+/** One composer per conversation (B4, review I1): photos picked in one conversation stay with it — they never follow the owner into
+ *  another conversation, and a photo still being sent keeps belonging to the conversation it was sent from. */
+export function createComposerSet(make: () => ComposerPhotos = () => createComposerPhotos()) {
+  const stores = new Map<string, ComposerPhotos>();
+  return {
+    of(key: string): ComposerPhotos { let s = stores.get(key); if (!s) { s = make(); stores.set(key, s); } return s; },
+    activate() { for (const s of stores.values()) s.activate(); },
+    dispose() { for (const s of stores.values()) s.dispose(); },
+  };
+}
+
+/** `key`: the conversation the composer belongs to (one key = the legacy app: exactly the old single composer). */
+export function useComposerImages(key = "main") {
+  const [set] = useState(() => createComposerSet());
+  const store = set.of(key);
   const state = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
-  useEffect(() => { store.activate(); return () => store.dispose(); }, [store]); // setup re-activates after a replayed cleanup
+  useEffect(() => { set.activate(); return () => set.dispose(); }, [set]); // setup re-activates after a replayed cleanup
   /** Splits picked files: photos are queued for BASHT, the rest is returned to the caller (kept on the device as before). */
   const take = useCallback(async (files: File[]): Promise<File[]> => store.take(files).rest as File[], [store]);
   const remove = useCallback((id: string) => store.remove(id), [store]);

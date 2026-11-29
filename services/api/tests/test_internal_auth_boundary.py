@@ -98,6 +98,7 @@ SIGNED_ROUTES = {
     ("POST", "/internal/v1/basht/threads/sends/status"),
     ("POST", "/internal/v1/basht/threads/sends/resend"),
     ("POST", "/internal/v1/basht/threads/sends/abandon"),
+    ("POST", "/internal/v1/basht/threads/sends/pending"),  # review b43 follow-up (a): the unsettled sends of visible conversations
     ("POST", "/internal/v1/basht/threads/run"),
     ("POST", "/internal/v1/basht/threads/stop"),
     ("POST", "/internal/v1/basht/threads/history"),

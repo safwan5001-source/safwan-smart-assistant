@@ -13,7 +13,9 @@ export type BashtMedia = { kind: "image" | "file" | "link"; name: string; ref?: 
 export type BashtMessage = { role: "user" | "assistant" | "system"; text: string; at: number; provider?: string | null; model?: string | null; fallback?: BashtFallback;
   id?: string | null; kind?: "reset"; media?: BashtMedia[];
   /** Optional: the run / idempotency key of an owner message, when the engine exposes it (the strongest match for a local photo copy). */
-  runId?: string | null };
+  runId?: string | null;
+  /** B4 (thread history only): the reply the engine continued on its own after a restart (shown with «تابع باشت بعد إعادة التشغيل»). */
+  resumed?: boolean };
 /** B1: a tool BASHT is using in the running turn (name only, never its arguments). */
 export type BashtStep = { tool: string; done: boolean };
 /** `errorCode`: why a failed run failed, when the engine says so (additive; only "rate_limited" is acted on, see lib/run-error). */
@@ -223,7 +225,12 @@ export function createBashtClient(fetchImpl: Fetch = (...a) => fetch(...a), opts
 }
 export const bashtClient = createBashtClient();
 /** Same-origin URL of one media item (served with the owner session, never cached by shared caches). */
-export const bashtMediaUrl = (key: string, msg: string, ref: string) =>
-  `/api/basht/media?key=${encodeURIComponent(key)}&msg=${encodeURIComponent(msg)}&ref=${encodeURIComponent(ref)}`;
+export const bashtMediaUrl = (key: string, msg: string, ref: string) => {
+  // B4: a message of an independent conversation (lib/basht-threads threadMediaKey) is served by its own route; the BFF builds
+  // nothing from the key — only the tid travels, and the API checks that the conversation is the owner's
+  const t = /^thread:((?:legacy|[0-9a-f]{32}))$/.exec(key);
+  if (t) return `/api/basht/threads/${t[1]}/media?msg=${encodeURIComponent(msg)}&ref=${encodeURIComponent(ref)}`;
+  return `/api/basht/media?key=${encodeURIComponent(key)}&msg=${encodeURIComponent(msg)}&ref=${encodeURIComponent(ref)}`;
+};
 
 export const isDefiniteRefusal = (e: unknown): boolean => e instanceof BashtError && REFUSAL_CODES.has(e.code);

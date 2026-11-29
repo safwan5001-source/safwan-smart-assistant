@@ -132,6 +132,24 @@ def _with_thread(out: dict, src: dict) -> dict:
     return out
 
 
+# B4 (flag on only): a plugin approval's severity (the D-B4-9 resume guard asks with "critical") and the tool it is about, so the app
+# can show the critical card with the tool's name (review I5). A fixed set of severities; a tool name of identifier characters only,
+# capped; anything else is dropped (never repaired). Flag off: not passed at all (the old shape).
+SEVERITIES = ("info", "low", "medium", "warning", "high", "critical")
+_TOOL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
+
+
+def _plugin_fields(out: dict, src: dict) -> dict:
+    if _threads_on():
+        sev = src.get("severity")
+        tool = src.get("toolName")
+        if isinstance(sev, str) and sev in SEVERITIES:
+            out["severity"] = sev
+        if isinstance(tool, str) and _TOOL_RE.fullmatch(tool):
+            out["tool_name"] = tool
+    return out
+
+
 def _approval(a: Any) -> dict | None:
     if not isinstance(a, dict) or not isinstance(a.get("id"), str) or not APPROVAL_ID.fullmatch(a["id"]):
         return None
@@ -139,10 +157,10 @@ def _approval(a: Any) -> dict | None:
     if not kind:
         return None
     decisions = [d for d in (a.get("decisions") if isinstance(a.get("decisions"), list) else []) if d in DECISIONS]
-    return _with_thread({"id": a["id"], "kind": kind, "summary": _short(a.get("summary"), 300), "title": _short(a.get("title"), 120),
+    return _plugin_fields(_with_thread({"id": a["id"], "kind": kind, "summary": _short(a.get("summary"), 300), "title": _short(a.get("title"), 120),
             "host": _short(a.get("host"), 20), "agent_id": _short(a.get("agentId"), 64), "session": _pick(a.get("session"), SESSIONS) or "unknown",
             "is_app": a.get("isApp") is True, "warning": _short(a.get("warning"), 200),
-            "created_at": _int(a.get("createdAt")), "expires_at": _int(a.get("expiresAt")), "decisions": decisions}, a)
+            "created_at": _int(a.get("createdAt")), "expires_at": _int(a.get("expiresAt")), "decisions": decisions}, a), a)
 
 
 def _decided(a: Any) -> dict | None:

@@ -48,10 +48,41 @@ const REASONS: Record<string, string> = {
 };
 export const reasonLabel = (r: string | null | undefined) => (r ? REASONS[r] ?? r : "");
 
-/** "anthropic/claude-sonnet-4-5" → the catalog's display name when known, else the part after the provider. */
+/**
+ * CLI runtimes the engine runs a provider's models through, and that provider. OpenClaw records a reply that such a runtime wrote with
+ * the RUNTIME as its provider (`{ provider: "claude-cli", model: "claude-sonnet-5-5" }`) while the session and the catalog keep the
+ * canonical `anthropic/claude-sonnet-5-5`: the same model. Exactly the backends OpenClaw 2026.11.10 declares (`{ id, modelProvider }` of
+ * extensions/anthropic and extensions/google), which the engine itself treats as equivalent refs (areRuntimeModelRefsEquivalent).
+ * Nothing else is an alias: two real providers serving one model id (openai/azure, openrouter) stay two models.
+ */
+const RUNTIME_PROVIDER: Record<string, string> = { "claude-cli": "anthropic", "google-gemini-cli": "google" };
+/**
+ * One model id in a comparable form: lower-case; each provider segment through RUNTIME_PROVIDER; a dated snapshot suffix of the model
+ * ("-20261001", Vertex-style "@20261001") removed — the provider's dated snapshot of the very same model, never another version or family.
+ * With `fast`, the provider's fast variant ("-fast") is removed too (the same model running fast); names keep it, so a fast run is named so.
+ */
+function canonicalId(id: string, fast = false): string {
+  const parts = id.trim().toLowerCase().split("/");
+  let m = parts.pop() ?? "";
+  const dateless = (x: string) => x.replace(/[-@]\d{8}$/, "");
+  m = dateless(m);
+  if (fast) m = dateless(m.replace(/-fast$/, ""));
+  return [...parts.map((p) => RUNTIME_PROVIDER[p] ?? p), m].join("/");
+}
+/** A canonical id names the other one: equal, or one has more provider segments in front (a bare "x" is "p/x"; "openrouter/p/x" is "p/x"). */
+const covers = (x: string, y: string) => x === y || x.endsWith("/" + y) || y.endsWith("/" + x);
+
+/** The catalog row an id names: the exact id, else the same canonical id, else one the id names bare (first match in the engine's order). */
+function catalogRow(id: string, models: BashtModel[] | null | undefined): BashtModel | undefined {
+  if (!models?.length) return undefined;
+  const c = canonicalId(id);
+  return models.find((m) => m.id === id) ?? models.find((m) => canonicalId(m.id) === c) ?? models.find((m) => canonicalId(m.id).endsWith("/" + c));
+}
+
+/** "anthropic/claude-sonnet-4-5" (or the runtime's "claude-cli/claude-sonnet-4-5") → the catalog's display name when known, else the part after the provider. */
 export function modelName(id: string | null | undefined, models: BashtModel[] | null | undefined): string {
   if (!id) return "";
-  const row = models?.find((m) => m.id === id || m.id.endsWith("/" + id));
+  const row = catalogRow(id, models);
   if (row) return row.name;
   const i = id.indexOf("/");
   return i >= 0 ? id.slice(i + 1) : id;
@@ -61,9 +92,9 @@ export function replyModelName(provider: string | null | undefined, model: strin
   if (!model) return "";
   const id = provider && !model.includes("/") ? `${provider}/${model}` : model;
   // fast mode runs the provider's fast variant (e.g. grok-3 → grok-3-fast): name it after the catalog model it belongs to
-  if (!models?.some((m) => m.id === id) && id.endsWith("-fast")) {
-    const base = models?.find((m) => m.id === id.slice(0, -5) && m.fast_mode);
-    if (base) return `${base.name} · سريع`;
+  if (id.endsWith("-fast") && !catalogRow(id, models)) {
+    const base = catalogRow(id.slice(0, -5), models);
+    if (base?.fast_mode) return `${base.name} · سريع`;
   }
   return modelName(id, models);
 }
@@ -122,14 +153,12 @@ const replyId = (provider: string | null | undefined, model: string | null | und
   return provider && !model.includes("/") ? `${provider}/${model}` : model;
 };
 /**
- * The same model: full refs compared as whole strings (the provider's fast variant "-fast" removed), where one may be the other with
- * more provider segments in front ("openrouter/anthropic/claude" is "anthropic/claude"; a bare "grok-3" is "xai/grok-3"). Two ids that
- * both name a provider must agree on all of it ("openai/gpt-x" and "azure/gpt-x" are different models).
+ * The same model: canonical ids (runtime alias → its provider, dated snapshot and the fast variant removed, case ignored) compared as
+ * whole strings, where one may be the other with more provider segments in front ("openrouter/anthropic/claude" is "anthropic/claude";
+ * a bare "grok-3" is "xai/grok-3"; "claude-cli/claude-sonnet-5-5" is "anthropic/claude-sonnet-5-5"). Two ids that both name a provider
+ * must agree on all of it ("openai/gpt-x" and "azure/gpt-x" are different models), and the model part must be equal (Sonnet ≠ Opus, 5.5 ≠ 4.5).
  */
-const sameModel = (a: string, b: string) => {
-  const x = a.replace(/-fast$/, ""), y = b.replace(/-fast$/, "");
-  return x === y || x.endsWith("/" + y) || y.endsWith("/" + x);
-};
+const sameModel = (a: string, b: string) => covers(canonicalId(a, true), canonicalId(b, true));
 
 export type HeaderModel = {
   /** Name of the model the owner (or BASHT's default) selected; "" when unknown. */

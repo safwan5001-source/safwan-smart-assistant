@@ -37,7 +37,7 @@ def off(request, monkeypatch):
 
 def test_thread_routes_do_not_exist(off):
     client = TestClient(app)
-    assert len(THREAD_ROUTES) == 20
+    assert len(THREAD_ROUTES) == 21  # + /sends/pending (review follow-up a)
     for path in THREAD_ROUTES:
         body = {"tid": "legacy", "client_msg_id": K(1), "run_id": K(1), "message": "x", "tids": ["legacy"], "q": "x", "msg": "abcdefgh",
                 "ref": "a" * 32, "model": "m", "level": "low", "mode": "on"}

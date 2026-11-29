@@ -234,3 +234,25 @@ export function pendingRecords(rows: readonly MatchRow[], records: readonly Matc
 }
 /** How long an unmatched sent photo stays visible as the owner's own message while no history row stands for it. */
 export const PENDING_MAX_AGE_MS = 6 * 60 * 60_000;
+
+/** B4: a record without `threadId` belongs to the legacy conversation (records of earlier builds). */
+export const recordThread = (c: { threadId?: string }): string => c.threadId ?? "legacy";
+/** B4: only the records of the conversation on screen. Applied BEFORE matchAttachments and pendingRecords (plan §3.6). */
+export function recordsForThread<T extends { threadId?: string }>(records: readonly T[], tid: string): T[] {
+  return records.filter((c) => recordThread(c) === tid);
+}
+export type LocalPlan = { matches: Map<string, string>; fresh: MatchResult["fresh"]; unbind: string[]; pending: MatchRecord[] };
+/**
+ * What the conversation on screen shows of the device copies: matches, persisted bindings to fix, and the pending own bubbles.
+ * `thread` (independent conversations on): the records are filtered to that conversation FIRST, for both the matching and the
+ * pending bubbles, so a photo sent in A never matches a row of B and its pending bubble never shows in B. Absent = every record
+ * (the legacy app: one conversation), exactly as before.
+ */
+export function planLocal(rows: readonly MatchRow[], records: readonly (MatchRecord & { threadId?: string })[],
+  opts: { now: number; windowed: boolean; liveRunId: string | null; thread?: string }): LocalPlan {
+  const scoped = opts.thread === undefined ? records : recordsForThread(records, opts.thread);
+  if (!scoped.length) return { matches: new Map(), fresh: [], unbind: [], pending: [] };
+  const r = matchAttachments(rows, scoped);
+  const pending = opts.windowed ? [] : pendingRecords(rows, scoped, r.matches, { now: opts.now, liveRunIds: opts.liveRunId ? [opts.liveRunId] : [], skewFor: r.skewFor });
+  return { matches: r.matches, fresh: r.fresh, unbind: r.unbind, pending };
+}

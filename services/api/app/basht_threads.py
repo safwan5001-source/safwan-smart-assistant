@@ -961,13 +961,20 @@ def send(body: SendBody, settings: Settings = Depends(get_settings), call: Servi
     return {"send": send_view(s, tid, extra)}
 
 
+NO_SEND = "no_send"
+
+
 def _thread_send(conn: psycopg.Connection, account: UUID, tid: str, k: UUID, settings: Settings, *, lock: bool = False) -> tuple[Thread, Send]:
+    """The send K of an owned, visible thread. Two DIFFERENT 404s (review B1): the thread itself is not there (hidden, another
+    account's, unknown: a bare `not_found`, like every route; and like every route while the flag is off) versus the thread is
+    there and this account has no record of K in it at all (`not_found {reason: no_send}`): only the latter proves that nothing
+    was ever reserved for K here, so the app may conclude the message was never sent."""
     t = find_thread(conn, account, tid, settings)
     if t is None:
         raise _not_found()
     s = _get_send(conn, k, lock=lock)
     if s is None or s.thread_id != t.id:
-        raise _not_found()
+        raise _no(404, "not_found", reason=NO_SEND)
     return t, s
 
 
@@ -1155,6 +1162,33 @@ def abandon(body: SendRef, settings: Settings = Depends(get_settings), call: Ser
         s = _get_send(conn, k) or s
     _audit("abandon", t.kind, status="abandoned")
     return {"send": send_view(s, tid)}
+
+
+class PendingBody(BaseModel):
+    limit: int = Field(100, ge=1, le=200)
+
+
+@router.post("/sends/pending")
+def pending_sends(body: PendingBody, settings: Settings = Depends(get_settings), call: ServiceCall = Depends(gate)):
+    """The account's sends whose fate is not settled (reserved, unknown, interrupted) in its OWN VISIBLE conversations, newest first,
+    so the app can show their «غير مؤكدة» bubbles again after a reload (review follow-up a). Read-only towards the engine (no
+    engine call at all); a stale reservation turns `unknown` first, as on every other read. Never a text: the API keeps none."""
+    account = _account(call)
+    _capable(engine_call=False)
+    with _db(settings) as conn, _scoped(conn, account):
+        ensure_legacy(conn, account, settings)
+        conn.execute("UPDATE basht_sends SET state = 'unknown', updated_at = now() WHERE state = 'reserved' AND updated_at < now() - %s",
+                     (RESERVE_STALE,))
+        rows = conn.execute(f"SELECT {', '.join('s.' + c.strip() for c in _SEND_COLS.split(','))}, t.legacy, t.id FROM basht_sends s "
+                            "JOIN basht_threads t ON t.account_id = s.account_id AND t.id = s.thread_id "
+                            "WHERE s.state IN ('reserved', 'unknown', 'interrupted') AND t.hidden_at IS NULL "
+                            "ORDER BY s.created_at DESC, s.client_msg_id LIMIT %s", (body.limit,)).fetchall()
+    out = []
+    for r in rows:
+        s = _send(r[:13])
+        out.append(send_view(s, LEGACY_TID if r[13] else r[14].hex))
+    _audit("sends_pending", "t", status="ok", count=len(out))
+    return {"sends": out}
 
 
 # ── runs ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────

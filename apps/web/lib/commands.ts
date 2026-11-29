@@ -78,7 +78,9 @@ const taskCommands = {
 };
 
 // ── chat ────────────────────────────────────────────────────────────────
-type Send = { threadId: string | null; text: string; attachments?: Attachment[]; role?: Role; browser?: BrowserRef; main?: boolean };
+type Send = { threadId: string | null; text: string; attachments?: Attachment[]; role?: Role; browser?: BrowserRef; main?: boolean;
+  /** B4: the BASHT conversation this local event belongs to (main thread only); absent = the legacy one. */
+  tid?: string };
 const titleFrom = (text: string, att?: Attachment[]) => (text.trim() || att?.[0]?.name || "مرفقات").slice(0, 48);
 const mkMessage = (text: string, attachments?: Attachment[], role?: Role, browser?: BrowserRef): Message => {
   const m: Message = { id: uid(), text: text.trim().slice(0, LIMITS.messageText), created: Date.now() };
@@ -101,6 +103,7 @@ const chatCommands = {
   "chat.send": { id: "chat.send", title: "إرسال رسالة", risk: "write", run: (p: Send): string => {
     const m = mkMessage(p.text, p.attachments, p.role, p.browser);
     if (!m.text && !m.attachments?.length) invalid("الرسالة فارغة.");
+    if (p.main && p.tid && p.tid !== "legacy" && /^[0-9a-f]{32}$/.test(p.tid)) m.tid = p.tid;
     if (!p.threadId) {
       // the BASHT conversation has exactly one local thread: reuse it instead of creating a second one
       const main = p.main ? threadsStore.getSnapshot().find((t) => t.main) : undefined;

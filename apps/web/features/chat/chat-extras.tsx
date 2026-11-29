@@ -63,7 +63,8 @@ export function RetryBar({ text, images, onRetry, disabled }: { text: string; im
  * The chat's existing search box also searches BASHT's own conversations (the owner's readable ones), through the engine's
  * search. Runs once the owner pauses typing (2+ characters); results open the conversation at that message.
  */
-export function BashtSearchResults({ query, enabled, onPick }: { query: string; enabled: boolean; onPick: (hit: BashtHit) => void }) {
+/** `search` (B4, independent conversations on): the thread search (hits carry a conversation, never an engine key); default: legacy. */
+export function BashtSearchResults({ query, enabled, onPick, search = bashtClient.search }: { query: string; enabled: boolean; onPick: (hit: BashtHit) => void; search?: (q: string) => Promise<BashtHit[]> }) {
   const [hits, setHits] = useState<BashtHit[] | null>(null);
   const [state, setState] = useState<"idle" | "loading" | "error">("idle");
   const gen = useRef(0);
@@ -73,11 +74,11 @@ export function BashtSearchResults({ query, enabled, onPick }: { query: string; 
     const mine = ++gen.current;
     const t = setTimeout(() => {
       setState("loading");
-      bashtClient.search(q).then((r) => { if (mine === gen.current) { setHits(r); setState("idle"); } },
+      search(q).then((r) => { if (mine === gen.current) { setHits(r); setState("idle"); } },
         (e: unknown) => { if (mine === gen.current) { setHits(null); setState(e instanceof BashtError && e.code === "rate_limited" ? "error" : "error"); } });
     }, 700);
     return () => clearTimeout(t);
-  }, [q, enabled]);
+  }, [q, enabled, search]);
   if (!enabled || q.length < 2) return null;
   return (
     <section className="basht-search" aria-label="نتائج البحث في محادثات باشت">
