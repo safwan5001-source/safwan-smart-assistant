@@ -211,7 +211,7 @@ describe("I6: the agent phase belongs to the run's own conversation", () => {
     await h.rerender({ tid: B }); await tick();
     text = "أول الرد";
     await act(async () => { await new Promise((r) => setTimeout(r, 1500)); }); // the next poll (1.2 s) sees the first text
-    expect(client.run.mock.calls.length).toBeGreaterThan(1);
+    expect((client.run as unknown as { mock: { calls: unknown[] } }).mock.calls.length).toBeGreaterThan(1);
     expect(h.out.current.phaseTid).toBe(A);
   });
 });
