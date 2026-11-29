@@ -191,3 +191,44 @@ export function headerModel(state: BashtModelState | null, models: BashtModel[] 
   const rawReason = useMsg ? lastMessage?.fallback?.reason ?? null : state?.fallback?.reason ?? lr?.fallback?.reason ?? lastMessage?.fallback?.reason ?? null;
   return { selected, executed, differs, reason: differs ? reasonLabel(rawReason) : "" };
 }
+
+/** The catalog's word on fast mode for the current model, when the state does not say (a conversation's state reports `enabled` only). */
+export function fastSupported(state: BashtModelState | null, models: BashtModel[] | null | undefined): boolean {
+  if (state?.fast.supported != null) return state.fast.supported;
+  const id = state?.model.id;
+  return !!id && !!catalogRow(id, models)?.fast_mode;
+}
+
+export type ChipTone = "neutral" | "accent" | "warn";
+export type Chip = { label: string; tone: ChipTone; aria: string; loading: boolean; disabled: boolean };
+/**
+ * B5 (P2-B5-5) the header's model chip (D-B5-1), from the engine's data only (the conversation's model state, the catalog, and the
+ * model that executed the last reply — headerModel). Null when the engine has no model control (the chip hides).
+ *  - reading: «…» · a conversation on BASHT's default with no model yet: «افتراضي باشت» · the default model: its name · level (neutral)
+ *  - pinned for this conversation: name · level (accent) · the last reply fell back to another model (the engine recorded a
+ *    fallback): «↪ <that model>» (warning)
+ *  - offline: the last known value, disabled
+ * The full text is in `aria` («النموذج لهذه المحادثة: …»), which always contains the visible label (WCAG 2.5.3).
+ */
+export function chipModel(state: BashtModelState | null, models: BashtModel[] | null | undefined, head: HeaderModel | null,
+  opts: { supported: boolean | null; offline?: boolean; fellBack?: boolean } = { supported: true }): Chip | null {
+  if (opts.supported === false) return null;
+  const disabled = !!opts.offline;
+  if (!state) return { label: "…", tone: "neutral", aria: "النموذج لهذه المحادثة: يُقرأ من باشت", loading: true, disabled: true };
+  const fast = fastSupported(state, models);
+  const base = summary({ ...state, fast: { ...state.fast, supported: fast } }, models ?? null);
+  const current = base || "افتراضي باشت";
+  // a warning only for a REAL fallback (the engine recorded one, on the reply or in the state): a reply that ran before the owner
+  // changed the model differs too, but that is no fallback — the sheet and the reply's own tag still say which model wrote it
+  const fell = opts.fellBack ?? true;
+  if (head?.differs && head.executed && fell) {
+    const label = `↪ ${head.executed}`;
+    return { label, tone: "warn", disabled, loading: false,
+      aria: `${label}: نُفّذ آخر رد بنموذج احتياطي ${head.executed}${head.selected ? ` بدلًا من ${head.selected}` : ""}${head.reason ? ` (${head.reason})` : ""}. النموذج لهذه المحادثة: ${current}` };
+  }
+  const pinned = state.model.source === "override";
+  const label = state.model.id ? current : "افتراضي باشت";
+  const last = head?.differs && head.executed ? `. آخر رد كتبه ${head.executed}` : "";
+  return { label, tone: pinned ? "accent" : "neutral", disabled, loading: false,
+    aria: `النموذج لهذه المحادثة: ${label}${pinned ? " (مثبّت لهذه المحادثة)" : state.model.id ? " (افتراضي باشت)" : ""}${last}` };
+}

@@ -7,13 +7,20 @@
 import Icon from "@/components/icon";
 import { Badge, Notice } from "@/components/ui";
 import type { BashtModel, BashtModelState } from "@/lib/basht-client";
-import { byProvider, capabilities, modelName, reasonLabel, replyModelName, seconds, thinkingOptions, tokens } from "@/lib/basht-model";
+import { useState } from "react";
+import { byProvider, capabilities, fastSupported, modelName, reasonLabel, replyModelName, seconds, thinkingOptions, tokens } from "@/lib/basht-model";
 import type { ModelChange } from "./use-basht-model";
 import UsageRow from "./usage-row";
 
-type Props = { models: BashtModel[] | null; state: BashtModelState | null; busy: boolean; error: string; onApply: (c: ModelChange) => void; onClose: () => void };
+/** `conversation` (B5): the open conversation's title — the change is for it only («لهذه المحادثة»); absent = the legacy app
+ *  conversation. `replying`: a reply runs now — a change applies from the next message. The sheet around it gives the title. */
+type Props = { models: BashtModel[] | null; state: BashtModelState | null; busy: boolean; error: string; onApply: (c: ModelChange) => void;
+  conversation?: string | null; replying?: boolean };
+/** More than this many models that are not recommended: the rest folds under «المزيد من النماذج (N)». */
+export const FOLD_AFTER = 6;
 
-export default function ModelPanel({ models, state, busy, error, onApply, onClose }: Props) {
+export default function ModelPanel({ models, state, busy, error, onApply, conversation, replying }: Props) {
+  const [more, setMore] = useState(false);
   const current = state?.model.id ?? null;
   const row = models?.find((m) => m.id === current) ?? null;
   const levels = state?.thinking.levels ?? [];
@@ -24,8 +31,8 @@ export default function ModelPanel({ models, state, busy, error, onApply, onClos
   const fb = state?.fallback;
 
   return (
-    <div className="sheet-card model-panel" style={{ padding: 12, overflowY: "auto" }}>
-      <div className="row"><h2 style={{ flex: 1 }}>النموذج والقدرات</h2><button className="icon-btn" onClick={onClose} aria-label="إغلاق"><Icon name="close" size={20} /></button></div>
+    <div className="model-panel">
+      {replying && <small className="model-busy" role="note">باشت يرد الآن؛ يُطبَّق التغيير من رسالتك التالية.</small>}
 
       {busy && <small role="status" className="model-busy">جارٍ التطبيق على باشت… يظهر الإعداد هنا بعد أن يؤكده المحرك.</small>}
       {!state ? <small className="muted">جارٍ قراءة إعدادات باشت…</small> : (
@@ -72,14 +79,14 @@ export default function ModelPanel({ models, state, busy, error, onApply, onClos
             </section>
           )}
 
-          {(state.fast.supported || state.fast.enabled) && (
+          {(fastSupported(state, models) || state.fast.enabled) && (
             <section className="stack" style={{ gap: 6 }} aria-labelledby="fast-h">
               <strong id="fast-h">السرعة</strong>
               <div className="seg" role="group" aria-labelledby="fast-h">
                 <button aria-pressed={state.fast.enabled === false} disabled={busy} onClick={() => onApply({ kind: "fast", value: "off" })}>عادي</button>
-                {state.fast.supported && <button aria-pressed={state.fast.enabled === true} disabled={busy} onClick={() => onApply({ kind: "fast", value: "on" })}><Icon name="bolt" size={16} />سريع</button>}
+                {fastSupported(state, models) && <button aria-pressed={state.fast.enabled === true} disabled={busy} onClick={() => onApply({ kind: "fast", value: "on" })}><Icon name="bolt" size={16} />سريع</button>}
               </div>
-              <small className="muted">{state.fast.supported ? "الوضع السريع يستخدم مسار المزوّد الأسرع لهذا النموذج." : "هذا النموذج لا يدعم الوضع السريع؛ اختر «عادي» لإلغاء إعداد سابق."}</small>
+              <small className="muted">{fastSupported(state, models) ? "الوضع السريع يستخدم مسار المزوّد الأسرع لهذا النموذج." : "هذا النموذج لا يدعم الوضع السريع؛ اختر «عادي» لإلغاء إعداد سابق."}</small>
             </section>
           )}
 
@@ -89,7 +96,12 @@ export default function ModelPanel({ models, state, busy, error, onApply, onClos
               <button role="radio" aria-checked={state.model.source !== "override"} className="model-row" disabled={busy} onClick={() => onApply({ kind: "model", value: "default" })}>
                 <span className="stack" style={{ gap: 2 }}><strong>افتراضي باشت</strong><small className="muted">النموذج الأساسي في إعدادات باشت، مع النماذج الاحتياطية.</small></span>
               </button>
-              {models === null ? <small className="muted">جارٍ تحميل القائمة…</small> : byProvider(models).map((g) => (
+              {models === null ? <small className="muted">جارٍ تحميل القائمة…</small> : (() => {
+                // more than FOLD_AFTER models that are not recommended: those fold (the current one always shows)
+                const extra = models.filter((m) => !m.recommended && m.id !== current);
+                const fold = extra.length > FOLD_AFTER && !more;
+                const shown = fold ? models.filter((m) => m.recommended || m.id === current) : models;
+                return <>{byProvider(shown).map((g) => (
                 <div key={g.provider} className="stack" style={{ gap: 6 }}>
                   <small className="muted model-group">{g.provider}</small>
                   {g.rows.map((m) => {
@@ -107,11 +119,14 @@ export default function ModelPanel({ models, state, busy, error, onApply, onClos
                   })}
                 </div>
               ))}
+              {fold && <button type="button" className="btn btn-sm" onClick={() => setMore(true)}>المزيد من النماذج ({extra.length})</button>}
+              </>;
+              })()}
             </div>
           </section>
 
           {error && <Notice tone="warn" role="alert">{error}</Notice>}
-          <small className="muted">التغيير يخص محادثة التطبيق فقط، ويحتفظ بسياقها وبذاكرة باشت المشتركة. لا يغيّر واتساب ولا إعدادات باشت العامة.
+          <small className="muted">{conversation ? "التغيير يخص هذه المحادثة فقط" : "التغيير يخص محادثة التطبيق فقط"}، ويحتفظ بسياقها وبذاكرة باشت المشتركة. لا يغيّر واتساب ولا إعدادات باشت العامة ولا المحادثات الأخرى.
             {row && !row.fast_mode && " الوضع السريع غير مدعوم في هذا النموذج."}</small>
         </div>
       )}

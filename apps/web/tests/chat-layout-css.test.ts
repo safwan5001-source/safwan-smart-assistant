@@ -22,7 +22,11 @@ describe("chat layout: the log is THE flexible row (review P1)", () => {
     expect(log).toMatch(/flex:\s*1 1 0/);
     expect(log).toMatch(/min-height:\s*0/);
   });
-  it("the executed-model strip is a plain block (no grid placement of its own)", () => {
-    expect(rule(".model-exec")).not.toMatch(/grid-/);
+  // B5 (P2-B5-5): the executed-model strip is gone; what it said (the last reply ran on another model) is the chip's warning tone,
+  // the «↪ نموذج احتياطي» line under the reply and the model sheet. It must not come back as a strip that shifts the log.
+  it("no executed-model strip above the log; the chip carries the fallback as a warning", () => {
+    expect(css).not.toMatch(/\.model-exec/);
+    expect(css).toContain('.model-chip[data-tone="warn"] { background: var(--warn-soft); color: var(--warn);');
+    expect(readFileSync(join(resolve(__dirname, ".."), "features/chat/chat-screen.tsx"), "utf8")).not.toMatch(/className="model-exec"/);
   });
 });

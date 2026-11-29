@@ -31,7 +31,9 @@ import ModelPanel from "./model-panel";
 import MessageBody from "./message-body";
 import ListenButton from "./listen-button";
 import { useBashtModel } from "./use-basht-model";
-import { replyModelName, summary as modelSummary, reasonLabel, headerModel } from "@/lib/basht-model";
+import { chipModel, replyModelName, reasonLabel, headerModel } from "@/lib/basht-model";
+import ModelChip from "./model-chip";
+import BottomSheet from "@/components/bottom-sheet";
 import { APP_SESSION_KEY, useBashtConversation, useBashtThread } from "./use-basht";
 import ThreadList, { ArchivedBanner, BusyElsewhere, PendingSendBubble, ResumedTag, THREAD_TEXT } from "./thread-list";
 import { useThreadList } from "./use-thread-list";
@@ -617,10 +619,13 @@ export default function ChatScreen() {
 
   // M: the app conversation's model, read from the engine (refreshed after each reply and each change; never polled)
   const model = useBashtModel(bashtOn && basht.gate === "open", !!basht.live, threadsOn ? tid : undefined);
-  const modelLine = model.supported ? modelSummary(model.state, model.models) : "";
   // B04: the model that really executed the last reply, next to the selected one. Unknown stays unknown (nothing is claimed).
   const lastReplyRow = useMemo(() => [...(basht.messages ?? [])].reverse().find((m) => m.role === "assistant" && m.model && m.provider !== "openclaw") ?? null, [basht.messages]);
   const head = useMemo(() => headerModel(model.supported ? model.state : null, model.models, lastReplyRow), [model.supported, model.state, model.models, lastReplyRow]);
+  // B5 (D-B5-1): the header's chip — this conversation's model as the engine reports it; the fallback shows here as a warning
+  // (it replaced the «آخر رد نفّذه» strip), under the reply («↪ نموذج احتياطي») and in the sheet
+  const chip = view.kind === "main" && bashtOn && basht.gate === "open" ? chipModel(model.state, model.models, head, { supported: model.supported, offline: !engineUp,
+    fellBack: !!(lastReplyRow?.fallback?.to || model.state?.fallback?.to || model.state?.model.source === "fallback") }) : null;
   // Perf: the timeline's bubbles are rebuilt only when the messages (or the model names they show) change. A keystroke, a poll of
   // the live reply or a status update reuses the same elements, so React skips every existing bubble (measured, iPhone emulation:
   // 90 → 15 component renders per keystroke with a 50-message page, 465 → 15 with 300). A bubble that reads other state must add it here.
@@ -704,7 +709,7 @@ export default function ChatScreen() {
   const claudeLive = streaming && mainThread && streaming.threadId === mainThread.id ? streaming : null;
   const title = view.kind === "main" ? (threadsOn ? openThread?.title ?? (tid === LEGACY_TID ? LEGACY_TITLE : "محادثة") : "باشت") : view.kind === "engine" ? others.find((s) => s.key === view.key)?.label ?? "محادثة" : archived?.title ?? "الأرشيف";
   const busyTitle = threadsOn && threadHook.busyIn && threadHook.busyIn !== "other" ? threadList.byTid(threadHook.busyIn)?.title ?? (threadHook.busyIn === LEGACY_TID ? LEGACY_TITLE : null) : null;
-  const sub = live ? (live.text ? "يكتب الرد…" : "يفكّر…") : view.kind === "main" ? AGENT_STATE_TEXT[agent].label + (modelLine && agent !== "offline" ? " · " + modelLine : "") : view.kind === "engine" ? "للقراءة فقط" : "أرشيف محلي · للقراءة";
+  const sub = live ? (live.text ? "يكتب الرد…" : "يفكّر…") : view.kind === "main" ? AGENT_STATE_TEXT[agent].label : view.kind === "engine" ? "للقراءة فقط" : "أرشيف محلي · للقراءة";
 
   // B5: ONE banner under the header, by a fixed priority (lib/chat-banner)
   const lockedForm = view.kind === "main" && bashtOn && basht.gate === "locked" && auth && !auth.owner_auth;
@@ -743,18 +748,10 @@ export default function ChatScreen() {
           <ChatHeader title={title} status={sub} tone={live ? "live" : view.kind === "main" ? AGENT_STATE_TEXT[agent].tone : "muted"}
             onOpenThreads={desktop ? undefined : () => setSheet(true)}
             onOpenActions={view.kind !== "archive" && bashtOn ? () => setActionsOpen(true) : undefined}
-            extra={<>
-              {view.kind === "main" && model.supported && <button className="icon-btn" onClick={() => { setModelOpen(true); void model.reload(); }} aria-label="النموذج والقدرات" aria-haspopup="dialog"><Icon name="spark" size={20} /></button>}
-            </>}
+            chip={chip && <ModelChip chip={chip} onOpen={() => { setModelOpen(true); void model.reload(); }} />}
             onNewThread={view.kind === "main" && bashtOn && basht.gate === "open" ? () => void newThread() : undefined} newDisabled={threadsOn ? threadList.busy : basht.resetting || !!basht.live} />
           <BannerSlot kind={banner}>{bannerNode}</BannerSlot>
 
-          {view.kind === "main" && !live && head.executed && (
-            <div className="model-exec" role="note" data-differs={head.differs ? "true" : undefined}
-              title={head.differs ? `نُفّذ آخر رد بنموذج ${head.executed} بدلًا من المحدَّد ${head.selected}${head.reason ? ` (${head.reason})` : ""}` : `نفّذ آخر رد: ${head.executed}`}>
-              {head.differs ? <><span aria-hidden="true">↪ </span>نُفّذ بنموذج آخر: <bdi>{head.executed}</bdi>{head.selected ? <> بدلًا من <bdi>{head.selected}</bdi></> : null}{head.reason ? ` · ${head.reason}` : ""}</> : <>آخر رد نفّذه: <bdi>{head.executed}</bdi></>}
-            </div>
-          )}
           <div className="chat-log" ref={log} onScroll={onLogScroll} role="log" aria-live="polite" aria-label="رسائل المحادثة">
             {view.kind !== "archive" && bashtOn && basht.hasEarlier && basht.messages !== null && <EarlierButton onClick={() => void basht.loadEarlier()} busy={basht.loadingOlder} />}
             {view.kind === "main" && (
@@ -845,10 +842,11 @@ export default function ChatScreen() {
       <ThreadActions open={actionsOpen} onClose={() => setActionsOpen(false)} title={title} refresh={() => { refreshHealth(); basht.refresh(); }}
         thread={threadsOn && view.kind === "main" ? openThread ?? null : null} list={threadsOn ? threadList : null} onOpen={goThread} onResetLegacy={threadHook.resetLegacy} />
 
-      <Modal open={modelOpen} onClose={() => setModelOpen(false)} label="النموذج والقدرات" variant="sheet">
-        <ModelPanel models={model.models} state={model.state} busy={model.busy} error={model.error}
-          onApply={(c) => { void model.apply(c).then((e) => { if (!e) toast(threadsOn ? "تم التطبيق على هذه المحادثة" : "تم التطبيق على محادثة باشت"); }); }} onClose={() => setModelOpen(false)} />
-      </Modal>
+      <BottomSheet open={modelOpen && view.kind === "main"} onClose={() => setModelOpen(false)} label="النموذج والقدرات" title="النموذج" size="large"
+        subtitle={threadsOn ? <>لهذه المحادثة فقط · <bdi>{title}</bdi></> : "لمحادثة التطبيق"}>
+        <ModelPanel models={model.models} state={model.state} busy={model.busy} error={model.error} conversation={threadsOn ? title : null} replying={!!basht.live}
+          onApply={(c) => { void model.apply(c).then((e) => { if (!e) toast(threadsOn ? "تم التطبيق على هذه المحادثة" : "تم التطبيق على محادثة باشت"); }); }} />
+      </BottomSheet>
 
       <Modal open={voice} onClose={closeVoice} label="محادثة صوتية مع باشت" variant="voice">
         <VoicePanel live={liveVoice} autostart={voiceAuto} onClose={closeVoice}

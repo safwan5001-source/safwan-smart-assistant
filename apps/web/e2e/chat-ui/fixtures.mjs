@@ -27,10 +27,11 @@ export const AXE_FILE = (() => {
  */
 const AXE_EXCEPTIONS = {};
 export async function axe(page, selector = "body") {
+  await page.waitForTimeout(700); // a theme switch or a sheet that just opened settles first (colours transition)
   if (!(await page.evaluate(() => "axe" in window))) await page.addScriptTag({ path: AXE_FILE });
   const r = await page.evaluate(async (sel) => {
     const out = await axe.run(document.querySelector(sel) ?? document, { runOnly: { type: "tag", values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"] }, resultTypes: ["violations"] });
-    return out.violations.map((v) => ({ id: v.id, impact: v.impact, nodes: v.nodes.slice(0, 3).map((n) => n.target.join(" ")) }));
+    return out.violations.map((v) => ({ id: v.id, impact: v.impact, nodes: v.nodes.slice(0, 3).map((n) => n.target.join(" ") + " :: " + n.html.slice(0, 160) + " :: " + (n.failureSummary ?? "").slice(-160)) }));
   }, selector);
   return r.filter((v) => (v.impact === "serious" || v.impact === "critical") && !AXE_EXCEPTIONS[v.id]);
 }

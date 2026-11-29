@@ -56,8 +56,21 @@
 .chat-head .who-name { display: block; font-weight: 700; font-size: 16px; line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .chat-status { display: flex; align-items: center; min-width: 0; font-size: 12px; line-height: 1.45; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .chat-status .state-dot { flex-shrink: 0; }
-.model-exec { overflow-wrap: anywhere; padding: 6px 14px; font-size: 12.5px; line-height: 1.5; color: var(--muted); border-block-end: 1px solid var(--border); }
-.model-exec[data-differs="true"] { color: var(--warn); background: var(--warn-soft); font-weight: 600; }
+/* the model chip (features/chat/model-chip, D-B5-1): 34 px to the eye, a 44 px target; the fallback reads as a warning */
+.model-chip { position: relative; display: inline-flex; align-items: center; gap: 4px; flex-shrink: 1; min-width: 0; max-inline-size: 148px; block-size: 34px; padding-inline: 12px 8px;
+  border-radius: 99px; background: var(--surface-2); color: var(--text); border: 1px solid var(--border); font-size: 13px; font-weight: 600; }
+@media (min-width: 390px) { .model-chip { max-inline-size: 164px; } }
+.model-chip::after { content: ""; position: absolute; inset: -5px -2px; }
+.model-chip-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; unicode-bidi: plaintext; } /* a Latin name keeps its start; the ellipsis cuts the end */
+.model-chip svg { flex-shrink: 0; color: var(--muted); }
+.model-chip[data-tone="accent"] { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border); }
+.model-chip[data-tone="accent"] svg { color: var(--accent); }
+.model-chip[data-tone="warn"] { background: var(--warn-soft); color: var(--warn); border-color: var(--warn); }
+.model-chip[data-tone="warn"] svg { color: var(--warn); }
+.model-chip[data-loading="true"] { color: var(--muted); }
+.model-chip:disabled { opacity: .6; }
+.model-panel { display: grid; gap: 12px; }
+@media (max-width: 380px) { .model-chip { max-inline-size: 118px; } }
 @media (min-width: 900px) {
   .chat { grid-template-columns: 300px minmax(0, 1fr); height: calc(100dvh - var(--topbar-h) - 120px); }
   .chat-side { display: grid; grid-template-rows: auto auto 1fr; gap: 10px; padding: 12px; border-inline-end: 1px solid var(--border); min-height: 0; background: var(--surface-2); }
