@@ -1,0 +1,84 @@
+// B5 chat-ui tests: the shared Playwright fixtures. Each worker starts the REAL B4 stack once (threads-stack.mjs: a disposable
+// PostgreSQL database, the API with BASHT_THREADS=on, `next start`, the fake engine in rich mode). Only the engine is a stand-in;
+// every model, level and status the screen shows comes from the engine's (fake) answers through the real API and BFF.
+//
+// Needs SAFWAN_TEST_DATABASE_URL (a DISPOSABLE PostgreSQL superuser DSN), services/api/.venv (or PYTHON) and a built web app.
+import { existsSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { test as base, expect } from "@playwright/test";
+import { root, startThreadsStack } from "../threads-stack.mjs";
+import { historyRows } from "../chat-fixtures.mjs";
+
+export { expect };
+export const tick = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** axe-core's own file, from the lockfile's copy (a devDependency of the web app). */
+export const AXE_FILE = (() => {
+  const local = join(root, "apps", "web", "node_modules", "axe-core", "axe.min.js");
+  if (existsSync(local)) return local;
+  const base = join(root, "node_modules", ".pnpm");
+  const d = readdirSync(base).find((x) => x.startsWith("axe-core@"));
+  return d ? join(base, d, "node_modules", "axe-core", "axe.min.js") : null;
+})();
+
+/**
+ * WCAG 2.1 A/AA through axe-core; returns the serious and critical violations only. Exceptions are listed here BY NAME with the
+ * reason, never silently: none today.
+ */
+const AXE_EXCEPTIONS = {};
+export async function axe(page, selector = "body") {
+  if (!(await page.evaluate(() => "axe" in window))) await page.addScriptTag({ path: AXE_FILE });
+  const r = await page.evaluate(async (sel) => {
+    const out = await axe.run(document.querySelector(sel) ?? document, { runOnly: { type: "tag", values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"] }, resultTypes: ["violations"] });
+    return out.violations.map((v) => ({ id: v.id, impact: v.impact, nodes: v.nodes.slice(0, 3).map((n) => n.target.join(" ")) }));
+  }, selector);
+  return r.filter((v) => (v.impact === "serious" || v.impact === "critical") && !AXE_EXCEPTIONS[v.id]);
+}
+
+/** The page scrolls sideways? (a table scrolling inside its own box is allowed: only the page itself is checked) */
+export const pageScrollsSideways = (page) => page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1);
+
+/** WebKit does not send a `Secure` cookie over plain http://127.0.0.1 (Chromium does): the test stack is plain HTTP, so the session
+ *  cookie the BFF set is re-added without the flag in the test browser only. The app's cookie policy is unchanged. */
+export async function plainHttpCookies(context) {
+  const all = await context.cookies();
+  if (all.some((c) => c.secure)) await context.addCookies(all.map((c) => ({ ...c, secure: false })));
+}
+
+export const test = base.extend({
+  stack: [async ({}, provide) => {
+    const dsn = process.env.SAFWAN_TEST_DATABASE_URL;
+    if (!dsn) throw new Error("set SAFWAN_TEST_DATABASE_URL to a disposable PostgreSQL superuser DSN");
+    const s = await startThreadsStack({ dsn, rich: true });
+    try { await provide(s); } finally { await s.stop(); }
+  }, { scope: "worker", timeout: 180_000 }],
+
+  /** A signed-in owner (the BFF's own login route) with an API helper bound to the same cookies. */
+  owner: async ({ stack, page, context }, provide) => {
+    const headers = { origin: stack.web, "sec-fetch-site": "same-origin" };
+    const r = await context.request.post(`${stack.web}/api/auth/login/code`, { headers, data: { code: stack.ownerCode, remember: true } });
+    if (r.status() !== 200) throw new Error(`login ${r.status()}`);
+    await plainHttpCookies(context);
+    page.on("pageerror", (e) => console.log("pageerror:", e.message));
+    const api = {
+      post: async (p, b) => (await context.request.post(`${stack.web}/api/basht/${p}`, { headers, data: b ?? {} })).json(),
+      get: async (p) => (await context.request.get(`${stack.web}/api/basht/${p}`)).json(),
+      /** A new conversation with `rows` of seeded history; returns its tid. */
+      thread: async (title, rows = []) => {
+        const t = await api.post("threads", { title });
+        if (rows.length) stack.engine.seed(t.thread.tid, rows);
+        return t.thread.tid;
+      },
+    };
+    await provide({ api, web: stack.web, engine: stack.engine });
+  },
+});
+
+export { historyRows };
+
+/** Opens /chat (optionally a conversation) and waits until the conversation screen is ready. */
+export async function openChat(page, web, tid) {
+  await page.goto(`${web}/chat${tid ? `?c=${tid}` : ""}`);
+  await page.getByRole("textbox", { name: "اكتب رسالة" }).waitFor({ timeout: 30_000 });
+  if (tid) await page.waitForURL((u) => !u.search.includes("c="), { timeout: 15_000 }).catch(() => {});
+}
