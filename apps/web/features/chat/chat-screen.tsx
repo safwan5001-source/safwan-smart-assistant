@@ -14,7 +14,7 @@
  *   owner's message), and the live voice session in the voice panel. Without it: browser dictation, one mic button either way.
  */
 import { useRouter, useSearchParams } from "next/navigation";
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { startTransition, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import Icon from "@/components/icon";
 import Modal from "@/components/modal";
 import { BrandMark, ChatSkeleton, Empty, ListSkeleton, Notice } from "@/components/ui";
@@ -370,6 +370,8 @@ export default function ChatScreen() {
     return r.status === "executed" ? r.data : null;
   };
 
+  /** Conversations with a send in flight — set at the tap itself, before the screen re-renders (a second tap never sends twice). */
+  const sendingIn = useRef(new Set<string>());
   const send = async () => {
     const raw = drafts().get(convKey); // B5: the conversation's own draft (lib/drafts)
     const text = raw.trim();
@@ -379,11 +381,17 @@ export default function ChatScreen() {
     if ((!text && !attachments.length && !photos.length) || busy || view.kind !== "main") return;
     // review I2: this send belongs to the conversation it was made from, whatever is open when its answer comes back
     const sendKey = convKey;
+    if (sendingIn.current.has(sendKey)) return;
+    sendingIn.current.add(sendKey);
+    // perf (verifier round 2): the tap's own task ends here — the send's work and the screen's re-render run in the next task, so a
+    // phone never shows one long task at the tap (the text sent is the draft as it was at the tap: `raw`)
+    await new Promise<void>((r) => setTimeout(r, 0));
     const stillHere = () => convKeyRef.current === sendKey;
     /** The text became a send record (or a quick command ran): it leaves THIS conversation's draft at once, whatever is open now —
      *  it lives in the sent bubble (or the «غير مؤكدة» one) from here, so it can never go a second time with a new id. */
     const clearSent = () => drafts().consume(sendKey, raw);
-    setBusyFor(sendKey, true); dictation.abort(); listApi.current?.toBottom(); // a send goes to the end at once
+    // the busy look is a transition: React renders it in slices, never as one long task (the ref above already blocks a second send)
+    startTransition(() => setBusyFor(sendKey, true)); dictation.abort(); listApi.current?.toBottom(); // a send goes to the end at once
     try {
       const quick: QuickReply = text ? await runQuickCommand(text) : { handled: false };
       // Free text needs a brain that is really reachable: otherwise nothing is recorded as sent and the draft stays.
@@ -466,7 +474,7 @@ export default function ChatScreen() {
           } finally { setStreaming(null); abortRef.current = null; }
         }
       } else clearSent();
-    } finally { setBusyFor(sendKey, false); }
+    } finally { setBusyFor(sendKey, false); sendingIn.current.delete(sendKey); }
   };
 
   /** A voice note: recorded here, transcribed by the engine, then sent to BASHT as the owner's message (marked as a voice note).

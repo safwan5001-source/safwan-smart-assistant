@@ -199,7 +199,7 @@ code, kbd, .mono { font-family: var(--font-mono); }
 /* The keyboard hides the bottom bar. Where the conversation follows the visual viewport (B5, lib/visual-viewport: data-vv), only while the
    keyboard really takes the screen (data-kb) — a focus change alone (a tap on a composer button) never moves the composer under the
    finger; without visualViewport, on focus as before. */
-body:has(.chat-page[data-kb="open"]) .bottom-nav, body:has(.composer textarea:focus):not(:has([data-vv="on"])) .bottom-nav { display: none; }
+body:has(.chat-page[data-kb="open"]) .bottom-nav { display: none; }
 /* B5 (D-B5-2): on a phone the conversation has its own header; the app's top bar is hidden on /chat ONLY (app-shell sets the class) */
 @media (max-width: 899px) { .route-chat .topbar { display: none; } }
 

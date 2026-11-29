@@ -3,7 +3,7 @@
  * B5 (P2-B5-1) the iPhone keyboard. iOS Safari does not shrink `100dvh` when the keyboard opens; it shrinks (and scrolls) the VISUAL
  * viewport. The conversation root follows the visual viewport instead: `--vvh` (its height) and `--vv-top` (its offsetTop) are set on
  * the root, and `data-kb="open"` while the keyboard takes more than KB_MIN_PX of the screen. Without `window.visualViewport` nothing is
- * set and the CSS falls back to `100dvh` / `0`, exactly as before. One update per animation frame.
+ * set and the CSS falls back to `100dvh` / `0`, and `data-kb="open"` follows the composer's focus. One update per animation frame.
  */
 import { useEffect, type RefObject } from "react";
 
@@ -37,7 +37,15 @@ export function useVisualViewport(ref: RefObject<HTMLElement | null>, { enabled 
     const el = ref.current;
     const vv = typeof window !== "undefined" ? window.visualViewport : null;
     if (!el) return;
-    if (!enabled || !vv) { applyViewportVars(el, null); delete el.dataset.vv; return; }
+    if (!enabled) { applyViewportVars(el, null); delete el.dataset.vv; return; }
+    if (!vv) {
+      // no visual viewport: the keyboard is taken as open while the composer is focused (perf, verifier round 2 — this was a
+      // `:has(.composer textarea:focus)` rule on the page and on <body>, re-checked on every change of the conversation's DOM)
+      applyViewportVars(el, null); delete el.dataset.vv;
+      const typing = () => { const t = document.activeElement; if (t instanceof HTMLTextAreaElement && t.closest(".composer") && el.contains(t)) el.dataset.kb = "open"; else delete el.dataset.kb; };
+      el.addEventListener("focusin", typing); el.addEventListener("focusout", typing);
+      return () => { el.removeEventListener("focusin", typing); el.removeEventListener("focusout", typing); delete el.dataset.kb; };
+    }
     el.dataset.vv = "on"; // the layout follows the keyboard (data-kb), not the focus
     let frame = 0;
     const update = () => {

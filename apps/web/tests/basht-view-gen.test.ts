@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 
 const hook = readFileSync(new URL("../features/chat/use-basht.ts", import.meta.url), "utf8");
 const chat = readFileSync(new URL("../features/chat/chat-screen.tsx", import.meta.url), "utf8");
-const body = (src: string, start: RegExp) => { const i = src.search(start); expect(i, String(start)).toBeGreaterThan(-1); return src.slice(i, i + 1400); };
+const body = (src: string, start: RegExp, len = 1400) => { const i = src.search(start); expect(i, String(start)).toBeGreaterThan(-1); return src.slice(i, i + len); };
 
 // Review (Codex, round 5)
 describe("keyboard send respects the photo-preparation barrier", () => {
@@ -12,7 +12,7 @@ describe("keyboard send respects the photo-preparation barrier", () => {
     const composer = readFileSync(new URL("../features/chat/composer.tsx", import.meta.url), "utf8");
     expect(composer).toMatch(/=== "send"\) \{ e\.preventDefault\(\); onSend\(\); \}/);
     expect(chat).toMatch(/<Composer [^\n]*onSend=\{\(\) => void send\(\)\}/);
-    const send = body(chat, /const send = async \(\) => \{/);
+    const send = body(chat, /const send = async \(\) => \{/, 2400); // (B5 round 2: the tap yields first — a longer head)
     const barrier = send.search(/if \(bashtOn && pics\.preparing\) \{ setNotice\([^)]*\); return; \}/);
     const busyLine = send.search(/setBusyFor\(sendKey, true\)/); // (B4: busy per conversation)
     expect(barrier).toBeGreaterThan(-1);

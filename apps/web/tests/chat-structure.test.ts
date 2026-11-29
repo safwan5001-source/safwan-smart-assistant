@@ -81,14 +81,25 @@ describe("the iPhone keyboard: the root follows the visual viewport", () => {
     const r2 = createRoot(document.createElement("div"));
     await act(async () => { r2.render(createElement(D)); });
     expect(el2.getAttribute("style")).toBeNull(); // no visualViewport: the CSS fallback (100dvh) stays
+    // …and the keyboard is taken as open while the composer is focused (the old :has(textarea:focus) rule, now an attribute)
+    document.body.appendChild(el2);
+    el2.innerHTML = '<form class="composer"><textarea></textarea></form><button>x</button>';
+    el2.querySelector("textarea")!.focus();
+    expect(el2.dataset.kb).toBe("open");
+    el2.querySelector("button")!.focus();
+    expect(el2.dataset.kb).toBeUndefined();
     await act(async () => { r2.unmount(); });
+    el2.remove();
   });
   it("the CSS sizes the phone root from the vars, with the old 100dvh as the fallback", () => {
     const css = src("features/chat/chat.css");
     expect(css).toMatch(/\.chat-page \{ position: fixed; inset-inline: 0; inset-block-start: var\(--vv-top, 0px\); block-size: var\(--vvh, 100dvh\);/);
-    expect(css).toMatch(/\.chat-page\[data-kb="open"\], \.chat-page:not\(\[data-vv\]\):has\(\.composer textarea:focus\) \{ padding-block-end: 0; \}/);
+    expect(css).toMatch(/\.chat-page\[data-kb="open"\] \{ padding-block-end: 0; \}/);
+    // perf (verifier round 2): no `:has(… textarea:focus)` — re-checked on every DOM change of the conversation; the fallback is JS
+    expect(css + src("app/globals.css")).not.toMatch(/:has\([^)]*:focus/);
+    expect(src("lib/visual-viewport.ts")).toMatch(/el\.addEventListener\("focusin", typing\); el\.addEventListener\("focusout", typing\);/);
     // the bottom bar goes with the KEYBOARD (data-kb) where the viewport is followed; on focus only without it (no layout jump on a tap)
-    expect(src("app/globals.css")).toContain('body:has(.chat-page[data-kb="open"]) .bottom-nav, body:has(.composer textarea:focus):not(:has([data-vv="on"])) .bottom-nav { display: none; }');
+    expect(src("app/globals.css")).toContain('body:has(.chat-page[data-kb="open"]) .bottom-nav { display: none; }');
   });
 });
 
