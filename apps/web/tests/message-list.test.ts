@@ -26,7 +26,9 @@ describe("the anchor keeps the reading position", () => {
     const list = src("features/chat/message-list.tsx");
     expect(list).toMatch(/if \(stick\.current\) \{ el\.scrollTop = el\.scrollHeight; return; \}/);
     expect(list).toMatch(/const d = anchorCorrection\(a, [^;]+\);\s*if \(d\) el\.scrollTop \+= d;/);
-    expect(list).toMatch(/useLayoutEffect\(\(\) => \{ settle\(\); \}\);/);
+    // every commit schedules ONE settle for the frame (requestAnimationFrame: before that frame's paint)
+    expect(list).toMatch(/const schedule = useCallback\(\(\) => \{ if \(!frame\.current\) frame\.current = requestAnimationFrame\(\(\) => \{ frame\.current = 0; settleRef\.current\(\); \}\); \}, \[\]\);/);
+    expect(list).toMatch(/useLayoutEffect\(\(\) => \{ schedule\(\); \}\);/);
     expect(list).toMatch(/new ResizeObserver\(\(\) => settle\(\)\)/);
     expect(list).toMatch(/if \(log\.current\) ro\.observe\(log\.current\);/); // the keyboard shrinking the log keeps its end in view
   });
@@ -91,3 +93,15 @@ describe("announcements: the log is silent, one status region speaks", () => {
     expect(src("features/chat/chat.css")).not.toMatch(/scroll-behavior:\s*smooth/);
   });
 });
+
+describe("perf: the finished reply keeps the live reply's DOM", () => {
+  it("the live reply and the reply row share the key r-<run>, with the body in the same slot", () => {
+    const chat = src("features/chat/chat-screen.tsx");
+    expect(chat).toMatch(/m\.role === "assistant" && m\.runId \? `r-\$\{m\.runId\}`/);
+    expect(chat).toMatch(/<article key=\{"r-" \+ live\.runId\} className="bubble assistant streaming" aria-busy="true">/);
+    // the engine row: heading, who, «resumed», voice, BODY · the live reply: heading, who, false, false, BODY
+    expect(chat).toMatch(/<span className="who"><BrandMark size="xs" \/>باشت<\/span>\s*\{false\}\{false/);
+    expect(chat).toMatch(/\{\[\.\.\.timeline,/);
+  });
+});
+

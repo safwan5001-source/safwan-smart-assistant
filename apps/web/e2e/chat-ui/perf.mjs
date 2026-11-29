@@ -36,6 +36,17 @@ const RENDER_COUNTER = () => {
   };
 };
 
+/** Waits IN the page for a CSS condition with a MutationObserver — no Playwright polling inside the measured window (its injected
+ *  locator queries run on the page's main thread and were counted as the app's script time and long tasks). */
+const until = (page, cond, ms = 60_000) => page.evaluate(([c, limit]) => new Promise((resolve, reject) => {
+  // { sel, min } — at least `min` matches · { sel, absent: true } — none (no eval: the app's CSP has no 'unsafe-eval')
+  const ok = () => { const n = document.querySelectorAll(c.sel).length; return c.absent ? n === 0 : n >= (c.min ?? 1); };
+  if (ok()) { resolve(); return; }
+  const t = setTimeout(() => { mo.disconnect(); reject(new Error("timeout: " + JSON.stringify(c))); }, limit);
+  const mo = new MutationObserver(() => { if (ok()) { clearTimeout(t); mo.disconnect(); resolve(); } });
+  mo.observe(document.body, { subtree: true, childList: true, attributes: true, characterData: true });
+}), [cond, ms]);
+
 const s = await startThreadsStack({ dsn, rich: true });
 const browser = await chromium.launch({ executablePath: chromiumPath, args: ["--no-sandbox"] });
 const out = { measuredAt: new Date().toISOString(), browser: "chromium " + browser.version(), device: "iPhone 13 emulation 390×844" };
@@ -117,7 +128,7 @@ try {
   await row.waitFor();
   const s0 = await scriptMs();
   await row.click();
-  await page.locator("article").nth(45).waitFor({ timeout: 30_000 });
+  await until(page, { sel: "article", min: 46 }, 30_000);
   await tick(300);
   out.open50 = { scriptMs: Math.round((await scriptMs()) - s0), cpuThrottle: 4 };
 
@@ -125,9 +136,10 @@ try {
   await page.goto(`${s.web}/chat?c=${tLive}`); await box.waitFor(); await tick(1000);
   await page.evaluate(() => { window.__lt = []; new PerformanceObserver((l) => { for (const e of l.getEntries()) window.__lt.push(e.duration); }).observe({ type: "longtask" }); });
   await box.fill("اكتب تقريرًا طويلًا #stream");
-  await page.getByRole("button", { name: "إرسال", exact: true }).click();
-  await page.getByRole("button", { name: /إيقاف الرد/ }).waitFor({ timeout: 15_000 });
-  await page.getByRole("button", { name: /إيقاف الرد/ }).waitFor({ state: "detached", timeout: 60_000 });
+  await page.locator(".primary-btn[data-kind=send]").click();
+  await until(page, { sel: ".primary-btn[data-kind=stop]" }, 15_000);
+  await until(page, { sel: ".primary-btn[data-kind=stop], .primary-btn[data-kind=stopping]", absent: true }, 60_000);
+  await tick(1500); // the end of the turn (history, list, model reads) is part of the stream's window
   const lt = await page.evaluate(() => window.__lt);
   out.stream = { longTasksOver50: lt.filter((d) => d > 50).length, maxLongTaskMs: Math.round(Math.max(0, ...lt)), cpuThrottle: 4 };
   await cdp.send("Emulation.setCPUThrottlingRate", { rate: 1 });

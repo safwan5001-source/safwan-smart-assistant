@@ -51,15 +51,21 @@ const MessageList = forwardRef<MessageListHandle, MessageListProps>(function Mes
   const capture = useCallback(() => {
     const el = log.current; if (!el) return;
     const t = el.getBoundingClientRect().top;
-    const list = [...el.querySelectorAll<HTMLElement>("article[id]")].map((a) => { const r = a.getBoundingClientRect(); return { id: a.id, top: r.top, bottom: r.bottom }; });
+    // perf: rows are in reading order — measure them only until the first one on screen (not all 300)
+    const list: { id: string; top: number; bottom: number }[] = [];
+    for (const a of el.querySelectorAll<HTMLElement>("article[id]")) { const r = a.getBoundingClientRect(); list.push({ id: a.id, top: r.top, bottom: r.bottom }); if (r.bottom > t + 1) break; }
     anchor.current = pickAnchor(list, t);
     positions.set(keyRef.current, { atBottom: stick.current, anchor: anchor.current });
   }, []);
+  // one settle per frame (see below): every commit and every «go to the end» asks for it; it runs before that frame's paint
+  const settleRef = useRef<() => void>(() => {});
+  const frame = useRef(0);
+  const schedule = useCallback(() => { if (!frame.current) frame.current = requestAnimationFrame(() => { frame.current = 0; settleRef.current(); }); }, []);
   const toBottom = useCallback((behavior: "instant" | "smooth" = "instant") => {
     const el = log.current; if (!el) return;
-    stick.current = true; setNewRows(0); setJump(false);
-    el.scrollTo({ top: el.scrollHeight, behavior });
-  }, []);
+    stick.current = true; setNewRows((n) => (n ? 0 : n)); setJump((j) => (j ? false : j));
+    if (behavior === "smooth") el.scrollTo({ top: el.scrollHeight, behavior }); else schedule(); // no forced layout inside a click
+  }, [schedule]);
   useImperativeHandle(ref, () => ({ toBottom: () => toBottom() }), [toBottom]);
 
   /** After any change of the content: at the bottom → follow; otherwise → keep the anchor where it was. Runs before paint. */
@@ -96,7 +102,11 @@ const MessageList = forwardRef<MessageListHandle, MessageListProps>(function Mes
     const t = setTimeout(() => { if (restore.current?.key === listKey) restore.current = null; }, 3000);
     return () => clearTimeout(t);
   }, [listKey]);
-  useLayoutEffect(() => { settle(); }); // every commit (rows, a bubble, the live reply)
+  // every commit (rows, a bubble, the live reply) — coalesced to ONE settle per frame, in requestAnimationFrame: still before that
+  // frame's paint (no visible jump), but several commits of one frame (a poll, the model, the list) force layout once, not each time
+  settleRef.current = settle;
+  useLayoutEffect(() => { schedule(); });
+  useEffect(() => () => { if (frame.current) cancelAnimationFrame(frame.current); }, []);
   useEffect(() => {
     const el = inner.current; if (!el || typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(() => settle());
@@ -115,7 +125,9 @@ const MessageList = forwardRef<MessageListHandle, MessageListProps>(function Mes
   useEffect(() => {
     const next = nextScroll(focusScroll.current, focusKey(focusId ?? null, focusReq), (k) => !!document.getElementById("m-" + focusTarget(k)), stick.current);
     if (next?.to === "focus") { stick.current = false; restore.current = null; document.getElementById("m-" + focusTarget(next.id))?.scrollIntoView({ block: "center" }); capture(); }
-    else if (next?.to === "bottom" && !restore.current) toBottom();
+    // a cleared focus («العودة إلى الأحدث», a send) returns to the end; a reader already following needs nothing here — the frame's
+    // settle keeps the end in view (perf: no forced layout and no extra render on every new row)
+    else if (next?.to === "bottom" && !restore.current && !stick.current) toBottom();
   }, [rows, listKey, focusId, focusReq]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // D-B5-8: older messages load by themselves near the top, once the reader has scrolled up there

@@ -67,3 +67,15 @@ test("a streaming reply is followed at the bottom; a reader who scrolled up stay
   expect(await gap(page)).toBeLessThan(80);
   await expect(jump).toHaveCount(0);
 });
+
+test("perf: when the reply ends, its text keeps the DOM it streamed into (no second layout of the whole reply)", async ({ owner, page }) => {
+  const tid = await owner.api.thread("نفس العقدة", historyRows(4));
+  await openChat(page, owner.web, tid);
+  await page.getByRole("textbox", { name: "اكتب رسالة" }).fill("اكتب تقريرًا #stream");
+  await page.getByRole("button", { name: "إرسال", exact: true }).click();
+  await page.locator(".bubble.streaming .md-body").waitFor({ timeout: 15_000 });
+  await page.locator(".bubble.streaming .md-body").evaluate((el) => { el.dataset.mark = "live"; });
+  await expect(page.locator(".bubble.streaming")).toHaveCount(0, { timeout: 40_000 });
+  const reply = page.locator("article.bubble.assistant[id]").last();
+  await expect(reply.locator(".md-body")).toHaveAttribute("data-mark", "live"); // the same node: kept, not rebuilt
+});

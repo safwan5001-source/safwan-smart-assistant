@@ -163,7 +163,9 @@ describe("one conversation, one mic", () => {
   it("«استمع» is on BASHT's replies only, and the live session speaks in the same conversation", () => {
     // the stable engine row id (a reply being played keeps its state when earlier rows load above it)
     expect(chat).toMatch(/\{m\.role === "assistant" && <ListenButton id=\{m\.id \|\| key\} text=\{m\.text\} \/>\}/);
-    expect(chat).toMatch(/engineBubble\(it\.m, it\.m\.id \? `e-\$\{it\.m\.id\}` : `e-\$\{it\.i\}-\$\{it\.at\}`, engineKey, it\.i\)/);
+    // B5 perf: a reply is keyed by its run (the live bubble of that run shares the key), else by its engine id; index + time last
+    expect(chat).toMatch(/engineBubble\(it\.m, rowKey\(it\.m, it\.i, it\.at\), engineKey, it\.i\)/);
+    expect(chat).toMatch(/const rowKey = \(m: BashtMessage, i: number, at: number\) => \(m\.role === "assistant" && m\.runId \? `r-\$\{m\.runId\}` : m\.id \? `e-\$\{m\.id\}` : `e-\$\{i\}-\$\{at\}`\);/);
     // self-contained: the button reads the shared player and the engine's availability itself (safe inside a memoized timeline)
     const btn = src("features/chat/listen-button.tsx");
     expect(btn).toMatch(/usePlayer\(\)/); expect(btn).toMatch(/speakGate\(avail, status\)\.show/);

@@ -632,8 +632,12 @@ export default function ChatScreen() {
   // 90 → 15 component renders per keystroke with a 50-message page, 465 → 15 with 300). A bubble that reads other state must add it here.
   // engine rows are keyed by their engine id (stable when earlier rows load above them: a reply being played keeps its «إيقاف»);
   // index + time only for a row without an id
+  /** A row's React key: BASHT's reply by its RUN (the live bubble of that run has the same key, so when the turn ends the reply's
+   *  DOM — an 8k-character text — is kept, not built again: perf, B5), else the engine id, else index + time. Stable when earlier
+   *  rows load above (a reply being played keeps its «إيقاف»). */
+  const rowKey = (m: BashtMessage, i: number, at: number) => (m.role === "assistant" && m.runId ? `r-${m.runId}` : m.id ? `e-${m.id}` : `e-${i}-${at}`);
   const timeline = useMemo(() => items.map((it) => (it.kind === "local" ? localBubble(mainThread!.id, it.m)
-    : it.kind === "pending" ? pendingBubble(it.p) : engineBubble(it.m, it.m.id ? `e-${it.m.id}` : `e-${it.i}-${it.at}`, engineKey, it.i))),
+    : it.kind === "pending" ? pendingBubble(it.p) : engineBubble(it.m, rowKey(it.m, it.i, it.at), engineKey, it.i))),
     // engineBubble also reads basht.focusId (the focused search hit), engineKey (whose media it fetches) and the local photo copies
     [items, model.models, basht.focusId, engineKey, localMedia.byRow, localMedia.loadingRows]); // eslint-disable-line react-hooks/exhaustive-deps -- the bubble builders only read stable callbacks besides these
 
@@ -773,23 +777,24 @@ export default function ChatScreen() {
                         <span><Icon name={s.icon} size={16} />{s.label}</span><small>{s.hint}</small></button>))}</div>
                   </div>
                 )}
-                {timeline}
-                {threadsOn && threadHook.pending.map((p) => (
+                {/* ONE keyed list: the history, the unsettled sends and the live turn. The live reply is keyed by its run like the reply row
+                    that replaces it, with its body in the same slot, so the finished reply keeps its DOM (no second layout of the text) */}
+                {[...timeline,
+                  ...(threadsOn ? threadHook.pending.map((p) => (
                   <PendingSendBubble key={"s-" + p.clientMsgId} p={p} now={Date.now()} busy={busy || !!live} acting={threadHook.acting.has(p.clientMsgId)}
                     onView={() => threadHook.refresh()} onSendNow={() => void threadHook.sendNow(p.clientMsgId)} onIgnore={() => void threadHook.ignore(p.clientMsgId)}
                     onCopy={() => { drafts().append(convKey, p.text); toast("أُضيف النص إلى المسودة"); requestAnimationFrame(() => input.current?.focus()); }} />
-                ))}
-                {live && (
-                  <>
-                    <article className="bubble user"><MsgHeading who="أنت" at={live.at} />{parseVoiceNote(live.prompt).voice && <span className="voice-tag"><Icon name="mic" size={13} />رسالة صوتية</span>}{parseVoiceNote(live.prompt).text}<LiveImages images={live.images} onOpen={(its, i) => setViewer({ items: its, index: i })} /></article>
-                    <article className="bubble assistant streaming" aria-busy="true">
+                  )) : []),
+                  ...(live ? [
+                    <article key={"lu-" + live.runId} className="bubble user"><MsgHeading who="أنت" at={live.at} />{parseVoiceNote(live.prompt).voice && <span className="voice-tag"><Icon name="mic" size={13} />رسالة صوتية</span>}{parseVoiceNote(live.prompt).text}<LiveImages images={live.images} onOpen={(its, i) => setViewer({ items: its, index: i })} /></article>,
+                    <article key={"r-" + live.runId} className="bubble assistant streaming" aria-busy="true">
                       <MsgHeading who="باشت" at={0} />
                       <span className="who"><BrandMark size="xs" />باشت</span>
+                      {false}{false /* the reply row's «resumed» and voice slots: the body stays in the same place */}
                       {liveText ? <MessageBody text={liveText} /> : <span className="muted"><span className="typing" aria-hidden="true"><i /><i /><i /></span> باشت يفكّر…</span>}
                       <RunSteps steps={live.steps} />
-                    </article>
-                  </>
-                )}
+                    </article>,
+                  ] : [])]}
                 {bashtOn && basht.gate === "open" && <ApprovalInlineCard active={!!live} thread={threadsOn ? tid : undefined} />}
                 {claudeLive && (
                   <article className="bubble assistant streaming" aria-busy="true">
