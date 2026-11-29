@@ -22,7 +22,7 @@ vi.mock("@/lib/basht-threads", async (orig) => {
 
 import { useBashtThread } from "@/features/chat/use-basht";
 import { useBashtModel } from "@/features/chat/use-basht-model";
-import { createComposerSet } from "@/features/chat/composer-images";
+import { createComposerSet, useComposerImages } from "@/features/chat/composer-images";
 import { createThreadSlots, modelStateOf, ThreadError, type SendView, type ThreadsClient } from "@/lib/basht-threads";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -202,6 +202,20 @@ describe("I2 / I6: an answer belongs to the conversation it was sent from", () =
   });
 });
 
+describe("I6: the agent phase belongs to the run's own conversation", () => {
+  it("A's reply starting to stream while B is open labels the phase with A, not with B", async () => {
+    let text = "";
+    const client = fakeClient({ run: vi.fn(async () => ({ status: "running" as const, text, failed: false, steps: [], state: "accepted" as const, interrupted: false, resumed: null, located: true })) });
+    const h = await mountThread(client);
+    await act(async () => { await h.out.current.send("سؤال"); });
+    await h.rerender({ tid: B }); await tick();
+    text = "أول الرد";
+    await act(async () => { await new Promise((r) => setTimeout(r, 1500)); }); // the next poll (1.2 s) sees the first text
+    expect(client.run.mock.calls.length).toBeGreaterThan(1);
+    expect(h.out.current.phaseTid).toBe(A);
+  });
+});
+
 describe("follow-up (a): unsettled sends survive a reload", () => {
   it("they are read once and shown in THEIR conversation, without text (the API keeps none) and without «أرسل الآن»", async () => {
     const client = fakeClient({ pendingSends: vi.fn(async () => [view({ tid: B, state: "unknown" }), view({ clientMsgId: "a4e6f1b2-0c3d-4e5f-8a9b-0c1d2e3f4a5b", tid: A, state: "interrupted" })]) });
@@ -235,6 +249,16 @@ describe("m4 / mutant M6: the model panel never carries one conversation's setti
 });
 
 describe("I1: composer photos belong to their conversation", () => {
+  it("the rendered composer switches with the conversation and keeps each one's own content", async () => {
+    const r = render((p: { key: string }) => useComposerImages(p.key), { key: A });
+    unmounts.push(r.unmount);
+    await act(async () => { r.out.current.setError("صورة كبيرة"); });
+    expect(r.out.current.error).toBe("صورة كبيرة");
+    await r.rerender({ key: B });
+    expect(r.out.current.error).toBe("");
+    await r.rerender({ key: A });
+    expect(r.out.current.error).toBe("صورة كبيرة");
+  });
   it("one store per conversation: what is in A's composer is not in B's, and A keeps it", async () => {
     const set = createComposerSet();
     const a = set.of(A), b = set.of(B);

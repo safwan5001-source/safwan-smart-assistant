@@ -273,6 +273,11 @@ describe("photos by conversation (kills the mutant «no threadId filter before p
     expect(planLocal([], [recA], { now: NOW + 5000, windowed: false, liveRunId: null, thread: T2 }).pending).toEqual([]);
     expect(planLocal([], [recA], { now: NOW + 5000, windowed: false, liveRunId: null, thread: T1 }).pending.map((p) => p.clientMsgId)).toEqual([K]);
   });
+  it("with photos pending in BOTH conversations, B shows only its own (the filter runs before pendingRecords, not only before matching)", () => {
+    const recB = { ...recA, clientMsgId: K2, runId: K2, threadId: T2 };
+    expect(planLocal([], [recA, recB], { now: NOW + 5000, windowed: false, liveRunId: null, thread: T2 }).pending.map((p) => p.clientMsgId)).toEqual([K2]);
+    expect(planLocal([], [recA, recB], { now: NOW + 5000, windowed: false, liveRunId: null, thread: T1 }).pending.map((p) => p.clientMsgId)).toEqual([K]);
+  });
   it("«تمام» in A and in B: B's row never gets A's photo", () => {
     expect(planLocal(rowsB, [{ ...recA, runId: undefined, uncertain: true }], { now: NOW + 5000, windowed: false, liveRunId: null, thread: T2 }).matches.size).toBe(0);
   });
