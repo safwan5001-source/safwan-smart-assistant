@@ -100,7 +100,7 @@ export async function ownerAuthConfig(deps: OwnerDeps): Promise<AuthConfig> {
   return value;
 }
 
-/** The owner's account id when the request carries a valid owner session, else null. */
+/** The owner's account id when the request carries a valid session of the approved owner (B4-sec I-3), else null. */
 export async function ownerSessionAccount(req: Request, deps: OwnerDeps): Promise<string | null> {
   return (await checkOwnerSession(req, deps)).account;
 }
@@ -116,7 +116,10 @@ export async function checkOwnerSession(req: Request, deps: OwnerDeps): Promise<
   if (!lookups(clientIp(req), now)) return { account: null, outage: true };
   const r = await deps.callBackend({ path: "/internal/v1/auth/session", method: "POST", body: { session: secret }, env: deps.env, timeoutMs: 5_000, maxBytes: 4096 });
   if (r.kind !== "ok") return { account: null, outage: true }; // outage: not signed in, and not cached
-  const account = r.status === 200 && typeof (r.json as { account_id?: unknown })?.account_id === "string" ? (r.json as { account_id: string }).account_id : null;
+  // B4-sec I-3: the door opens for the APPROVED OWNER only — the API's own owner rule (basht_is_owner / auth_ensure_owner), said as
+  // `owner: true` next to the account. A valid session of any other account (or an API that does not say so) is "not signed in".
+  const j = (r.status === 200 ? r.json : null) as { account_id?: unknown; owner?: unknown } | null;
+  const account = j?.owner === true && typeof j.account_id === "string" ? j.account_id : null;
   seen.delete(key);
   seen.set(key, { until: now + SESSION_CACHE_MS, account });
   while (seen.size > CACHE_MAX) seen.delete(seen.keys().next().value as string); // evict the least recently used, never the whole cache

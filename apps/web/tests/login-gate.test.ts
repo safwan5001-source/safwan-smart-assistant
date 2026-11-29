@@ -17,7 +17,7 @@ const GOOD = "G".repeat(43), BAD = "B".repeat(43);
 const ok = (status: number, json: unknown): Reply => ({ kind: "ok", status, json });
 const api = (path: string, body: Record<string, unknown>): Reply => {
   if (path.endsWith("/config")) return ok(200, { owner_auth: true, passkeys: false });
-  if (path.endsWith("/session")) return body.session === GOOD ? ok(200, { account_id: "a" }) : ok(400, { detail: { code: "unauthorized" } });
+  if (path.endsWith("/session")) return body.session === GOOD ? ok(200, { account_id: "a", owner: true }) : ok(400, { detail: { code: "unauthorized" } });
   return ok(404, {});
 };
 const page = (path: string, cookie?: string) => new NextRequest(BASE + path, { headers: cookie ? { cookie: `${SESSION_COOKIE}=${sessionCookieValue(cookie, { SERVICE_AUTH_SECRET: "s".repeat(48) })}` } : {} });

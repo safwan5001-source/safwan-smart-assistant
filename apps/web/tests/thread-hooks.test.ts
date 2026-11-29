@@ -270,3 +270,42 @@ describe("I1: composer photos belong to their conversation", () => {
     expect(createComposerSet().of("main")).not.toBe(a); // (the legacy app: one key, "main")
   });
 });
+
+describe("B4-sec M-5: a turn of THIS conversation from another device shows up without a focus", () => {
+  const busyIn = (where: string) => vi.fn(async (): Promise<SendView> => { throw new ThreadError("busy", { busyThread: where }, false, 409); });
+  it("busy in the open conversation (not this device's run): its history and state are re-read until the engine says it ended", async () => {
+    let running = true;
+    const state = vi.fn(async (tids: string[]) => Object.fromEntries(tids.map((t) => [t, { unknown: false, exists: true, archived: false, archiveReason: null, lastActivityAt: null, hasActiveRun: running }])));
+    const history = vi.fn(async () => ({ messages: [], earlier: null }));
+    const client = fakeClient({ sendOnce: busyIn(A), state, history } as Partial<ThreadsClient>);
+    const h = await mountThread(client);
+    vi.useFakeTimers();
+    await act(async () => { await h.out.current.send("سؤال").catch(() => {}); });
+    expect(h.out.current.busyIn).toBe(A);
+    const reads = history.mock.calls.length;
+    await act(async () => { await vi.advanceTimersByTimeAsync(4_000); });
+    expect(state).toHaveBeenCalledWith([A]);
+    expect(history.mock.calls.length).toBe(reads + 1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(8_000); });
+    expect(history.mock.calls.length).toBe(reads + 3);
+    running = false;
+    await act(async () => { await vi.advanceTimersByTimeAsync(4_000); });
+    expect(h.out.current.busyIn).toBeNull(); // ended: the busy line goes, the final history is on screen
+    const after = history.mock.calls.length;
+    await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
+    expect(history.mock.calls.length).toBe(after); // and it stops
+  });
+  it("busy in ANOTHER conversation: nothing is polled here", async () => {
+    const state = vi.fn(async () => ({}));
+    const history = vi.fn(async () => ({ messages: [], earlier: null }));
+    const client = fakeClient({ sendOnce: busyIn(B), state, history } as Partial<ThreadsClient>);
+    const h = await mountThread(client);
+    vi.useFakeTimers();
+    await act(async () => { await h.out.current.send("سؤال").catch(() => {}); });
+    expect(h.out.current.busyIn).toBe(B);
+    const reads = history.mock.calls.length;
+    await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
+    expect(state).not.toHaveBeenCalled();
+    expect(history.mock.calls.length).toBe(reads);
+  });
+});

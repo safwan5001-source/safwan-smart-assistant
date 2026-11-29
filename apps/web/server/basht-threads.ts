@@ -15,7 +15,7 @@ import "server-only";
  */
 import { readConfig } from "./backend";
 import { signedHeaders } from "./service-signature";
-import { checkImages, MAX_MEDIA_BYTES, MAX_SEND_MEDIA_BODY } from "./basht-extras";
+import { checkImages, MAX_MEDIA_BYTES, MAX_SEND_MEDIA_BODY, THREAD_MAX_IMAGE_BYTES } from "./basht-extras";
 import type { Deps } from "./basht-chat";
 
 const API = "/internal/v1/basht/threads";
@@ -47,7 +47,9 @@ const REASONS = new Set(["bad_tid", "bad_client_msg_id", "bad_message", "too_man
   "reconcile_incomplete", "already_received", "other_thread", "precheck_failed", "state", "closed", "attempts", "successor_taken", "engine",
   "already_sent", "no_answer", "unexpected_answer", "ack_lost", "ack_timeout", "not_written", "precheck_refused", "unrecorded",
   // review b43: B1 «no record of this id in this conversation» (the only proof of "never sent"), m9 a refused title
-  "no_send", "bad_title"]);
+  "no_send", "bad_title",
+  // B4-sec I-1: a refused TCP connection to the engine (nothing written): a definite not_written
+  "connect_refused"]);
 const SEND_STATES = new Set(["reserved", "accepted", "rejected", "unknown", "superseded", "done", "failed", "stopped", "interrupted", "abandoned"]);
 
 const HEADERS = { "Cache-Control": "no-store", "Content-Type": "application/json; charset=utf-8", "X-Content-Type-Options": "nosniff" } as const;
@@ -60,6 +62,9 @@ const obj = (v: unknown): Record<string, unknown> => (v && typeof v === "object"
 const tidOr = (v: unknown): string | null => (typeof v === "string" && TID.test(v) ? v : null);
 const idOr = (v: unknown): string | null => (typeof v === "string" && UUID.test(v) ? v : null);
 const text = (v: unknown, max: number): string => (typeof v === "string" ? v.slice(0, max) : "");
+/** B4-sec M-3: a title must show something: not empty once format characters (U+200F, U+200B, U+2066…: \p{Cf}) and whitespace
+ *  are set aside (the API applies the same rule). It is stored as typed otherwise. */
+const titleOk = (t: string) => !!t && t.length <= MAX_TITLE && t.replace(/[\p{Cf}\s]/gu, "") !== "";
 
 export function threadView(v: unknown): Record<string, unknown> | null {
   const t = obj(v);
@@ -162,6 +167,10 @@ async function threadMedia(ctx: ThreadsCtx, body: { tid: string; msg: string; re
   finally { clearTimeout(timer); }
 }
 
+/** Photos refused here, before the API (nothing reserved): a definite refusal, 400 bad_request or 413 too_large with the reason
+ *  (B4-sec M-1: one over the conversation's 6 MiB is answered here, never sent on to come back as an unreadable answer). */
+const imageRefusal = (code: string) => (code === "bad_request" ? err("bad_request", 400) : err("too_large", 413, { reason: code }));
+
 /** Returns a Response for a `threads` route, or null when `route` is not one. */
 export async function handleBashtThreads(req: Request, route: string, ctx: ThreadsCtx): Promise<Response | null> {
   if (route !== "threads" && !route.startsWith("threads/")) return null;
@@ -185,6 +194,8 @@ export async function handleBashtThreads(req: Request, route: string, ctx: Threa
         return err(r.status === 422 ? "bad_request" : code, status, extra);
       }
       if (r.status === 404) return err("not_found", 404);
+      // B4-sec M-1: the API answers 413 only BEFORE anything is reserved (its body limit, or its photo check): a definite refusal
+      if (r.status === 413) return err("too_large", 413);
       return o.send ? err("outcome_unknown", 502) : err("unavailable", 502);
     }
     // 401/403 on the internal hop: the session carries no account the API accepts (or a signature problem): never "sent"
@@ -209,7 +220,7 @@ export async function handleBashtThreads(req: Request, route: string, ctx: Threa
       const data = await ctx.readJson(req);
       if (!data) return err("bad_request", 400);
       const title = typeof data.title === "string" ? data.title.trim() : undefined;
-      if (title !== undefined && (!title || title.length > MAX_TITLE)) return err("bad_request", 400);
+      if (title !== undefined && !titleOk(title)) return err("bad_request", 400, { reason: "bad_title" });
       if (data.tid !== undefined && (typeof data.tid !== "string" || !/^[0-9a-f]{32}$/.test(data.tid))) return err("bad_request", 400);
       return api("create", { ...(data.tid ? { tid: data.tid } : {}), ...(title ? { title } : {}) }, (j) => {
         const t = threadView(j.thread); return t ? ok({ thread: t, created: j.created === true }) : err("unavailable", 502);
@@ -252,7 +263,7 @@ export async function handleBashtThreads(req: Request, route: string, ctx: Threa
       if (data.version !== undefined) { if (num(data.version) === null || (data.version as number) < 1) return err("bad_request", 400); body.version = data.version; }
       if (data.title !== undefined) {
         const t = typeof data.title === "string" ? data.title.trim() : "";
-        if (!t || t.length > MAX_TITLE) return err("bad_request", 400);
+        if (!titleOk(t)) return err("bad_request", 400, { reason: "bad_title" });
         body.title = t;
       }
       for (const k of ["pinned", "archived", "hidden", "read"] as const) {
@@ -273,8 +284,8 @@ export async function handleBashtThreads(req: Request, route: string, ctx: Threa
     if (typeof k !== "string" || !UUID.test(k) || message.length > MAX_MESSAGE) return err("bad_request", 400);
     let images: { mime: string; data: string }[] = [];
     if (data.images !== undefined && !(Array.isArray(data.images) && data.images.length === 0)) {
-      const checked = checkImages(data.images);
-      if ("error" in checked) return err(checked.error === "bad_request" ? "bad_request" : "too_large", checked.error === "bad_request" ? 400 : 413);
+      const checked = checkImages(data.images, THREAD_MAX_IMAGE_BYTES);
+      if ("error" in checked) return imageRefusal(checked.error);
       images = checked.images;
     }
     if (!message.trim() && !images.length) return err("bad_request", 400);
@@ -292,8 +303,8 @@ export async function handleBashtThreads(req: Request, route: string, ctx: Threa
       if (message.length > MAX_MESSAGE) return err("bad_request", 400);
       let images: { mime: string; data: string }[] = [];
       if (data.images !== undefined && !(Array.isArray(data.images) && data.images.length === 0)) {
-        const checked = checkImages(data.images);
-        if ("error" in checked) return err("bad_request", 400);
+        const checked = checkImages(data.images, THREAD_MAX_IMAGE_BYTES);
+        if ("error" in checked) return imageRefusal(checked.error);
         images = checked.images;
       }
       return api("sends/resend", { tid, client_msg_id: k, message, ...(images.length ? { images } : {}) }, sendAnswer, { timeoutMs: SEND_MS, send: true });

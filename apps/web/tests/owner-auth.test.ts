@@ -28,7 +28,7 @@ const backend = vi.fn(async ({ path, body }: Call) => {
   const p = path.replace("/internal/v1/auth/", "");
   switch (p) {
     case "config": return ok(200, api.config);
-    case "session": return api.sessions.has(body.session as string) ? ok(200, { account_id: ACCOUNT }) : no("unauthorized");
+    case "session": return api.sessions.has(body.session as string) ? ok(200, { account_id: ACCOUNT, owner: true }) : no("unauthorized");
     case "login/code": return body.code === api.code ? ok(200, { session: SECRET }) : no("unauthorized");
     case "logout": case "logout-all": return ok(200, {});
     case "passkeys/list": return ok(200, { passkeys: [{ id: KEY_ID, name: "iPhone", created_at: "2026-11-01T00:00:00Z", last_used_at: null }] });

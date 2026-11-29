@@ -82,6 +82,8 @@ export const THREAD_ERROR_TEXT: Record<string, string> = {
   use_legacy_reset: "إعادة ضبط المحادثة الأساسية من قائمتها فقط.",
   link_down: "الاتصال بالمحرك منقطع الآن.",
   outcome_unknown: "لم نتأكد هل وصلت الرسالة.",
+  // B4-sec M-1: a photo over the conversation's limit (6 MB each, 14 MB together): refused before anything was sent
+  too_large: "الصورة أكبر من الحد المسموح في المحادثة (6 ميجابايت للصورة)؛ لم تُرسل الرسالة.",
 };
 export const threadErrorText = (code: string) => THREAD_ERROR_TEXT[code] ?? THREAD_ERROR_TEXT.unavailable;
 export const SEND_BUBBLE_TEXT = {
