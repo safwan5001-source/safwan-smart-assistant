@@ -583,6 +583,7 @@ def _engine_features() -> tuple[str, ...]:
 ATTACHMENT_KEYS = ("maxImages", "maxImageBytes", "maxTotalImageBytes", "maxFileBytes", "maxInlineBytes")
 LINK_STATES = ("off", "connecting", "up", "down")
 SIGNING_MODES = ("off", "optional", "required")
+WRITE_LINK_PROFILES = ("A", "B")  # D-B4-10 (engine /status writeLinkProfile)
 _VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,31}")
 _COMMIT_RE = re.compile(r"[0-9a-f]{7,12}")
 MAX_COUNT = 1_000_000
@@ -642,6 +643,21 @@ def _engine_status_view(j: Any) -> dict[str, Any]:
         if isinstance(sg.get("active"), bool):
             sv["active"] = sg["active"]
         out["signing"] = sv
+    from .config import get_settings
+    if get_settings().basht_threads:
+        # B4 (flag on only; off: exactly the old view): the write link's permission profile (D-B4-10) and whether the D-B4-9 resume
+        # guard is configured in the gateway (a boolean read of its config; "configured" is not "loaded"). Fixed values only.
+        if j.get("writeLinkProfile") in WRITE_LINK_PROFILES:
+            out["writeLinkProfile"] = j["writeLinkProfile"]
+        th = j.get("threads")
+        if isinstance(th, dict):
+            tv: dict[str, Any] = {}
+            if th.get("writeLink") in LINK_STATES:
+                tv["writeLink"] = th["writeLink"]
+            rg = th.get("resumeGuard")
+            if isinstance(rg, dict) and (rg.get("configured") is None or isinstance(rg.get("configured"), bool)) and "configured" in rg:
+                tv["resumeGuard"] = {"configured": rg["configured"]}
+            out["threads"] = tv
     return out
 
 

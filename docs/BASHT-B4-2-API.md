@@ -41,9 +41,10 @@ or a hidden thread = **404**, never 403) → the engine.
 | `create` | `tid?` (idempotent retry), `title?` | `{thread, created}`; title «محادثة · <day> <month>» (Asia/Riyadh) unless named; **no engine call: the conversation starts on the engine default model**. Limits: 500 non-hidden (409 `thread_limit`), 30 per hour (429), `tid` of another account 409 `tid_taken` |
 | `patch` | `tid`, `version?`, `title?`, `auto_title?`, `pinned?`, `archived?`, `hidden?`, `read?` | Title/archive/hide need `version` (409 `version_conflict {version}`); pin/unpin/read do not and are idempotent; 409 `pin_limit` with «يمكن تثبيت 5 محادثات كحد أقصى. ألغِ تثبيت إحداها أولًا»; archive and hide clear the pin, restore never re-pins; the legacy thread: 409 `legacy_not_hideable`. No delete exists. |
 | `send` | `tid`, `client_msg_id`, `message`, `images?` (≤ 8, ≤ 6 MiB each, ≤ 14 MiB) | `{send}` (always 200 once a row exists; `existing: true` for a repeat). See §3. |
-| `sends/status` | `tid`, `client_msg_id` | `{send, reconcile?}`; a stale reservation becomes `unknown`; an `unknown` one is reconciled read-only |
+| `sends/status` | `tid`, `client_msg_id` | `{send, reconcile?}`; a stale reservation becomes `unknown`; an `unknown` one is reconciled read-only. (review b43 B1) An owned, visible conversation with NO record of that id answers 404 `{code: not_found, reason: no_send}` (also on resend/abandon) — the only answer from which the app may conclude "never reserved, so never sent"; a hidden/unknown conversation and the flag off stay a bare 404 |
 | `sends/resend` | as `send` | the owner's «أرسل الآن» only: `{send, resent}` (for a refused send: the successor send) or 409 `resend_not_allowed {reason}` |
 | `sends/abandon` | `tid`, `client_msg_id` | «تجاهل»: from `unknown`/`rejected`/`interrupted` |
+| `sends/pending` | `limit ≤ 200` | (review b43, follow-up a) the account's `reserved`/`unknown`/`interrupted` sends in its own VISIBLE conversations, newest first; a stale reservation turns `unknown` first; no engine call, never a text |
 | `run` / `stop` | `tid`, `run_id` | readable only through an owned `basht_sends` row of that thread (404 otherwise); the engine's run view (§3.3) + `state` |
 | `history` | `tid`, `limit ≤ 100`, `before?` | rows as legacy `/history`, plus `runId` on replies and `resumed: true` on the engine-continued reply |
 | `media` | `tid`, `msg`, `ref` | bytes (the legacy `/media` rules) |
@@ -195,6 +196,14 @@ quieter moment.
 | old API (batch 3) | as today | as today | as today (no thread routes used; legacy `/send` gains the engine's global cap) |
 | new API, flag off | as today | as today | as today (thread ids not passed on) |
 | new API, flag on | 404 `threads_unavailable` before any call; `/new` works | same | threads work; legacy `/new` → 409 `use_legacy_reset` |
+
+## 6.1 Review of the app step (b43-app): additive API changes
+
+- `no_send` (above), `sends/pending` (above).
+- Approvals and `approval.requested` events (flag on only) pass a plugin approval's `severity` (one of info/low/medium/warning/high/critical)
+  and `tool_name` (identifier characters, ≤ 64); anything else is dropped. Flag off: the old shape.
+- `/engine-status` (flag on only) passes `writeLinkProfile` (`A`|`B`) and `threads: {writeLink?, resumeGuard?: {configured: true|false|null}}`.
+- No migration. Tests: `tests/test_basht_threads_review_b43.py` (PG16 and PG18).
 
 ## 7. Deviations from the plan (with reasons)
 
