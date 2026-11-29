@@ -108,7 +108,7 @@ def test_code_login_creates_the_single_owner_once_and_a_resolvable_session(clien
     b = call(client, "/login/code", {"code": CODE, "remember": True}).json()
     assert a["account_id"] == b["account_id"]
     assert env.execute("SELECT count(*) FROM accounts").fetchone()[0] == 1
-    assert call(client, "/session", {"session": a["session"]}).json() == {"account_id": a["account_id"]}
+    assert call(client, "/session", {"session": a["session"]}).json() == {"account_id": a["account_id"], "owner": True}
     days = [float(r[0]) for r in env.execute("SELECT extract(epoch FROM expires_at - created_at) / 86400 FROM sessions ORDER BY expires_at")]
     assert days == [0.5, 30.0]
     assert "session" not in json.dumps(env.execute("SELECT token_hash FROM sessions LIMIT 1").fetchone()[0].hex())

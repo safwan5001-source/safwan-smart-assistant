@@ -34,7 +34,8 @@ from starlette.concurrency import run_in_threadpool
 from .audit import audit_log
 from .basht_core import ENV_VAR as URL_VAR
 from .basht_signing import engine_request, ensure_signed
-from .service_auth import MAX_AUDIO_BODY_BYTES, ServiceCall, require_service_call, require_service_call_audio
+from .auth.owner import owner_service_call, owner_service_call_audio
+from .service_auth import MAX_AUDIO_BODY_BYTES, ServiceCall
 
 TOKEN_VAR = "BASHT_APP_TOKEN"
 MIN_TOKEN = 32
@@ -243,7 +244,7 @@ def _run_view(j: dict) -> dict:
 
 
 @router.get("/sessions")
-def sessions(_: ServiceCall = Depends(require_service_call)):
+def sessions(_: ServiceCall = Depends(owner_service_call)):
     j = _guard(lambda: _call("GET", "/sessions"))
     rows = j.get("sessions") if isinstance(j.get("sessions"), list) else []
     out = [{"key": _text(r.get("key"), 260), "label": _text(r.get("label"), 80), "channel": _text(r.get("channel"), 32),
@@ -262,7 +263,7 @@ class HistoryBody(BaseModel):
 
 
 @router.post("/history")
-def history(body: HistoryBody, _: ServiceCall = Depends(require_service_call)):
+def history(body: HistoryBody, _: ServiceCall = Depends(owner_service_call)):
     """POST with a JSON body: the BFF only ever calls fixed /internal/v1/* paths (no query strings, see apps/web/server/backend.ts)."""
     if not _KEY_RE.fullmatch(body.key):
         raise HTTPException(status_code=400, detail={"code": "bad_request"})
@@ -319,7 +320,7 @@ class SendBody(BaseModel):
 
 
 @router.post("/send")
-def send(body: SendBody, _: ServiceCall = Depends(require_service_call)):
+def send(body: SendBody, _: ServiceCall = Depends(owner_service_call)):
     msg = body.message.strip()
     if not msg:
         raise HTTPException(status_code=422, detail={"code": "empty_message"})
@@ -339,14 +340,14 @@ def send(body: SendBody, _: ServiceCall = Depends(require_service_call)):
 
 
 @router.get("/runs/{run_id}")
-def run(run_id: str, _: ServiceCall = Depends(require_service_call)):
+def run(run_id: str, _: ServiceCall = Depends(owner_service_call)):
     if not _RUN_RE.fullmatch(run_id):
         raise HTTPException(status_code=404, detail={"code": "not_found"})
     return _run_view(_guard(lambda: _call("GET", f"/runs/{run_id}")))
 
 
 @router.post("/runs/{run_id}/stop")
-def stop(run_id: str, _: ServiceCall = Depends(require_service_call)):
+def stop(run_id: str, _: ServiceCall = Depends(owner_service_call)):
     if not _RUN_RE.fullmatch(run_id):
         raise HTTPException(status_code=404, detail={"code": "not_found"})
     _guard(lambda: _call("POST", f"/runs/{run_id}/stop", {}))
@@ -366,14 +367,14 @@ def _model_guard(fn):
 
 
 @router.get("/models")
-def models(_: ServiceCall = Depends(require_service_call)):
+def models(_: ServiceCall = Depends(owner_service_call)):
     j = _model_guard(lambda: _call("GET", "/models"))
     rows = [m for m in (_model_row(r) for r in (j.get("models") if isinstance(j.get("models"), list) else [])) if m]
     return {"models": rows[:200], "fetched_at": _int(j.get("fetchedAt"))}
 
 
 @router.get("/model")
-def model(_: ServiceCall = Depends(require_service_call)):
+def model(_: ServiceCall = Depends(owner_service_call)):
     j = _model_guard(lambda: _call("GET", "/model"))
     m = j.get("model") if isinstance(j.get("model"), dict) else {}
     t = j.get("thinking") if isinstance(j.get("thinking"), dict) else {}
@@ -421,7 +422,7 @@ def _set(kind: str, path: str, body: dict, value: str) -> dict:
 
 
 @router.post("/model")
-def set_model(body: ModelBody, _: ServiceCall = Depends(require_service_call)):
+def set_model(body: ModelBody, _: ServiceCall = Depends(owner_service_call)):
     want = body.model.strip()
     if want != "default" and not _MODEL_RE.fullmatch(want):
         raise HTTPException(status_code=400, detail={"code": "bad_request"})
@@ -431,7 +432,7 @@ def set_model(body: ModelBody, _: ServiceCall = Depends(require_service_call)):
 
 
 @router.post("/thinking")
-def set_thinking(body: ThinkingBody, _: ServiceCall = Depends(require_service_call)):
+def set_thinking(body: ThinkingBody, _: ServiceCall = Depends(owner_service_call)):
     level = body.level.strip()
     if not _LEVEL_RE.fullmatch(level):
         raise HTTPException(status_code=400, detail={"code": "bad_request"})
@@ -440,7 +441,7 @@ def set_thinking(body: ThinkingBody, _: ServiceCall = Depends(require_service_ca
 
 
 @router.post("/fast")
-def set_fast(body: FastBody, _: ServiceCall = Depends(require_service_call)):
+def set_fast(body: FastBody, _: ServiceCall = Depends(owner_service_call)):
     _set("fast", "/fast", {"mode": body.mode}, body.mode)
     return {"mode": body.mode}
 
@@ -564,7 +565,7 @@ def _engine_status_raw() -> tuple[Any, bool, bool, int]:
 
 
 @router.get("/voice-status")
-def voice_status(_: ServiceCall = Depends(require_service_call)):
+def voice_status(_: ServiceCall = Depends(owner_service_call)):
     """Never an error to the UI: any failure, an unconfigured or an older engine answers 200 `{speak: "unknown"}`."""
     raw, failed, _fresh, _age = _engine_status_raw()
     return {"speak": "unknown"} if failed else _voice_status_view(raw)
@@ -662,7 +663,7 @@ def _engine_status_view(j: Any) -> dict[str, Any]:
 
 
 @router.get("/engine-status")
-def engine_status(_: ServiceCall = Depends(require_service_call)):
+def engine_status(_: ServiceCall = Depends(owner_service_call)):
     """Never an error to the UI: an unconfigured, unreachable or older engine answers 200 `{"ok": false}` (= no answer, nothing guessed)."""
     raw, failed, _fresh, age_ms = _engine_status_raw()
     view = {"ok": False} if failed else _engine_status_view(raw)
@@ -688,7 +689,7 @@ class SpeakBody(BaseModel):
 
 
 @router.post("/speak")
-def speak(body: SpeakBody, _: ServiceCall = Depends(require_service_call)):
+def speak(body: SpeakBody, _: ServiceCall = Depends(owner_service_call)):
     """The text spoken in BASHT's own voice, as audio bytes (one chunk of a reply; the app chunks long replies)."""
     text = body.text.strip()
     if not text:
@@ -711,7 +712,7 @@ def speak(body: SpeakBody, _: ServiceCall = Depends(require_service_call)):
 
 
 @router.post("/transcribe")
-async def transcribe(request: HttpRequest, _: ServiceCall = Depends(require_service_call_audio)):
+async def transcribe(request: HttpRequest, _: ServiceCall = Depends(owner_service_call_audio)):
     """A voice note (raw audio body, signed) -> the engine's transcript. The audio is passed through and never kept."""
     ctype = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
     if ctype not in AUDIO_TYPES:

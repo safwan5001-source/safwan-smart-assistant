@@ -24,7 +24,8 @@ from pydantic import BaseModel, Field
 from . import basht_chat as bc
 from .audit import audit_log
 from .basht_signing import engine_request
-from .service_auth import ServiceCall, require_service_call, require_service_call_media
+from .auth.owner import owner_service_call, owner_service_call_media
+from .service_auth import ServiceCall
 
 router = APIRouter(prefix="/internal/v1/basht", include_in_schema=False)
 
@@ -120,7 +121,7 @@ def _decoded_size(data: str) -> int:
 
 
 @router.post("/send-media")
-def send_media(body: SendMediaBody, _: ServiceCall = Depends(require_service_call_media)):
+def send_media(body: SendMediaBody, _: ServiceCall = Depends(owner_service_call_media)):
     msg = body.message.strip()
     total = 0
     for img in body.images:
@@ -175,7 +176,7 @@ def _filename(headers) -> str:
 
 
 @router.post("/media")
-def media(body: MediaBody, _: ServiceCall = Depends(require_service_call)):
+def media(body: MediaBody, _: ServiceCall = Depends(owner_service_call)):
     if not bc._KEY_RE.fullmatch(body.key) or not _ID_RE.fullmatch(body.msg) or not _REF_RE.fullmatch(body.ref):  # noqa: SLF001
         raise HTTPException(status_code=400, detail={"code": "bad_request"})
     q = f"/media?key={quote(body.key, safe='')}&msg={quote(body.msg, safe='')}&ref={body.ref}"
@@ -197,7 +198,7 @@ def media(body: MediaBody, _: ServiceCall = Depends(require_service_call)):
 
 # ── «محادثة جديدة» and search ───────────────────────────────────────────────────────────────────────────────────────────────
 @router.post("/new")
-def new_conversation(_: ServiceCall = Depends(require_service_call)):
+def new_conversation(_: ServiceCall = Depends(owner_service_call)):
     # B4 (F-I9): while independent conversations are on (API flag AND an engine with them), «محادثة جديدة» creates a conversation
     # and the legacy context is reset only through /threads/legacy/reset (an older cached app gets this refusal, never a silent
     # reset of the legacy conversation); status unreadable: 503. Flag off: exactly as before (the engine's status is not even read).
@@ -225,7 +226,7 @@ class SearchBody(BaseModel):
 
 
 @router.post("/search")
-def search(body: SearchBody, _: ServiceCall = Depends(require_service_call)):
+def search(body: SearchBody, _: ServiceCall = Depends(owner_service_call)):
     q = "".join(ch if ch >= " " and ch != "\x7f" else " " for ch in body.q).strip()
     if not q:
         raise HTTPException(status_code=400, detail={"code": "bad_request"})

@@ -360,8 +360,12 @@ def default_title(now: datetime | None = None) -> str:
 
 
 def clean_title(v: str) -> str:
+    """Stored as typed (whitespace runs collapsed). Refused: empty, over 80, control characters, and (B4-sec M-3) a title with
+    nothing visible in it: only format characters (U+200F, U+200B, U+2066…: category Cf) and whitespace."""
     t = " ".join(v.split())
     if not 1 <= len(t) <= 80 or any(unicodedata.category(ch) == "Cc" for ch in t):
+        raise _no(400, "bad_request", reason="bad_title")
+    if all(ch.isspace() or unicodedata.category(ch) == "Cf" for ch in t):
         raise _no(400, "bad_request", reason="bad_title")
     return t
 
@@ -369,9 +373,19 @@ def clean_title(v: str) -> str:
 # ── the engine ───────────────────────────────────────────────────────────────────────────────────────────────────────────────
 @dataclass(frozen=True)
 class Answer:
-    """One engine answer: the HTTP status and the JSON body; status None = no HTTP answer at all (timeout, reset, refused)."""
+    """One engine answer: the HTTP status and the JSON body; status None = no HTTP answer at all (timeout, reset, refused).
+    `refused` (B4-sec I-1): the TCP connection itself was refused (ECONNREFUSED at connect): not one byte of the request was sent."""
     status: int | None
     body: Any
+    refused: bool = False
+
+
+def _connect_refused(e: BaseException) -> bool:
+    """ECONNREFUSED, which TCP reports only for a connection attempt that never got established (the peer answered the SYN with
+    a reset): nothing of the request can have been written. A reset, a timeout or a broken pipe AFTER connecting is never this.
+    urllib wraps the socket error in URLError(reason); http.client opens the connection lazily, inside the request."""
+    reason = e.reason if isinstance(e, URLError) and not isinstance(e, HTTPError) else e
+    return isinstance(reason, ConnectionRefusedError)
 
 
 def engine_json(method: str, path: str, body: dict | None = None, *, timeout: float = READ_TIMEOUT, deadline: float | None = None) -> Answer:
@@ -402,8 +416,8 @@ def engine_json(method: str, path: str, body: dict | None = None, *, timeout: fl
         except Exception:  # noqa: BLE001 - an unreadable error body is still that status
             raw = b""
         status = e.code
-    except (URLError, TimeoutError, OSError, ValueError):
-        return Answer(None, None)
+    except (URLError, TimeoutError, OSError, ValueError) as e:
+        return Answer(None, None, refused=_connect_refused(e))
     if len(raw) > bc.MAX_BYTES:
         return Answer(status, None)
     try:
@@ -456,6 +470,10 @@ def classify_send(a: Answer, client_msg_id: str, tid: str) -> Outcome:
     """THE send classification (plan §3.3 N7 + the engine's closed list). Accepted only for a well-formed 202 for exactly this id
     and thread; a definite refusal only for a code AND status of the closed list; EVERYTHING else is unknown."""
     j = a.body if isinstance(a.body, dict) else {}
+    if a.status is None and a.refused:
+        # B4-sec I-1: the engine could not even be connected to (a deploy or restart window): nothing was written, so this is the
+        # engine's own definite refusal `not_written` (resendable as a NEW send), never `unknown`
+        return Outcome("rejected", refusal="not_written", extra={"reason": "connect_refused"})
     if a.status == 202:
         boot, sha = j.get("boot"), j.get("sessionSha256")
         if (j.get("ok") is True and j.get("runId") == client_msg_id and j.get("thread") == tid and j.get("ack") in ACKS
@@ -486,7 +504,9 @@ def classify_send(a: Answer, client_msg_id: str, tid: str) -> Outcome:
 # ── message checks (before anything is reserved: a refusal here leaves no row) ─────────────────────────────────────────────
 class ImageIn(BaseModel):
     mime: str = Field(min_length=1, max_length=40)
-    data: str = Field(min_length=4, max_length=9_000_000)
+    # B4-sec M-1: bounded by the route's body limit (19 MiB), not below it: a photo over the per-image limit is refused by
+    # check_message as 413 too_large (image_too_large), a definite refusal, never as a 422
+    data: str = Field(min_length=4, max_length=MAX_SEND_BODY)
 
 
 def command_refusal(text: str) -> bool:
@@ -1032,6 +1052,21 @@ def _reconcile(conn: psycopg.Connection, account: UUID, tid: str, s: Send) -> bo
     return False
 
 
+def _session_before(conn: psycopg.Connection, t: Thread, s: Send) -> bytes | None:
+    """B4-sec I-1: the engine session that `s` was sent into, when the API never learnt it (no answer: only an ACCEPTED send stores
+    one). It is the session of this conversation's most recent send ACCEPTED BEFORE `s` was reserved (under RLS, inside _scoped).
+    The engine's resend route compares it with the conversation's CURRENT session: unchanged = the session `s` would have landed in
+    (its reconciliation is then conclusive); reset or replaced since = it still refuses (session_changed).
+    Only a first dispatch of its own id (attempt 1, not a successor) is used: its answer came within SEND_DEADLINE of its reservation,
+    and `s` could only be reserved after that (one dispatch in flight per account; a stale one is older than RESERVE_STALE). A
+    same-id resend or a successor keeps the ORIGINAL created_at, so its session may have been read after `s`, possibly after a reset
+    that `s` predates: never used. No such send: None (the engine then refuses, as before)."""
+    r = conn.execute("SELECT engine_session_sha256 FROM basht_sends WHERE thread_id = %s AND client_msg_id <> %s AND created_at <= %s "
+                     "AND engine_session_sha256 IS NOT NULL AND attempt = 1 AND supersedes IS NULL ORDER BY created_at DESC LIMIT 1",
+                     (t.id, s.client_msg_id, s.created_at)).fetchone()
+    return bytes(r[0]) if r else None
+
+
 @router.post("/sends/resend")
 def resend(body: SendBody, settings: Settings = Depends(get_settings), call: ServiceCall = Depends(gate_media)):
     """The owner's «أرسل الآن» button ONLY (never automatic), within 24 h, never after a final refusal (plan §4, review I-1/I-2):
@@ -1095,6 +1130,7 @@ def resend(body: SendBody, settings: Settings = Depends(get_settings), call: Ser
                         attempt = 1
                     else:
                         k2 = None
+                        session = s.engine_session_sha256 or _session_before(conn, t, s)
                         attempt = conn.execute("UPDATE basht_sends SET state = 'reserved', attempt = attempt + 1, updated_at = clock_timestamp() "
                                                "WHERE client_msg_id = %s RETURNING attempt", (k,)).fetchone()[0]
             except psycopg.errors.CheckViolation as e:
@@ -1113,8 +1149,7 @@ def resend(body: SendBody, settings: Settings = Depends(get_settings), call: Ser
             if s2 is None:
                 return {**_unrecorded(k2, tid, o, extra), "resent": o.state == "accepted"}
             return {"send": send_view(s2, tid, extra), "resent": o.state == "accepted"}
-        payload = {**_engine_send_body(body, str(k)), "originalAt": _ms(s.created_at),
-                   "sessionSha256": s.engine_session_sha256.hex() if s.engine_session_sha256 else None}
+        payload = {**_engine_send_body(body, str(k)), "originalAt": _ms(s.created_at), "sessionSha256": session.hex() if session else None}
         payload.pop("clientMsgId")
         a = engine_json("POST", f"/threads/{tid}/sends/{k}/resend", payload, timeout=SEND_TIMEOUT, deadline=SEND_DEADLINE)
         if a.status == 409 and _err(a) == "resend_not_allowed":

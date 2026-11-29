@@ -839,7 +839,9 @@ def test_events_carry_a_thread_only_for_the_owners_visible_conversations(client,
     engine.on("GET", r"/events\?after=0", lambda c: (200, {"ok": True, "epoch": "abcdef", "latest": 3, "events": evs}))
     got = [e["thread"] for e in call(client, "/internal/v1/basht/events", {}).json()["events"]]
     assert got == [t["tid"], "unknown", "unknown"]
-    assert [e["thread"] for e in call(client, "/internal/v1/basht/events", {}, OTHER).json()["events"]] == ["unknown"] * 3
+    assert [e["thread"] for e in call(client, "/internal/v1/basht/events", {}, OWNER).json()["events"]] == [t["tid"], "unknown", "unknown"]
+    # B4-sec I-3: a call acting for a non-owner account is refused outright (it used to get every thread as "unknown")
+    assert call(client, "/internal/v1/basht/events", {}, OTHER).status_code == 404
 
 
 def test_the_scoped_transactions_are_read_committed(engine, pg_owner, monkeypatch):
@@ -892,7 +894,9 @@ def test_the_event_feed_without_an_account_is_filtered_for_the_approved_owner(cl
     engine.on("GET", r"/events\?after=0", lambda c: (200, {"ok": True, "epoch": "abcdef", "latest": 4, "events": evs}))
     feed = lambda acct=None: [e["thread"] for e in call(client, "/internal/v1/basht/events", {}, acct).json()["events"]]  # noqa: E731
     assert feed() == [t["tid"], "unknown", "unknown", "legacy"]
-    assert feed(OTHER) == ["unknown"] * 4  # an explicit account is filtered for that account, never for the owner
+    assert feed(OWNER) == [t["tid"], "unknown", "unknown", "legacy"]  # an explicit account is filtered for that account
+    # B4-sec I-3: a non-owner account is refused outright, before the engine (it used to get every thread as "unknown")
+    assert call(client, "/internal/v1/basht/events", {}, OTHER).status_code == 404
     monkeypatch.delenv("OWNER_ACCESS_CODE")
     assert feed() == ["unknown"] * 4
     monkeypatch.setenv("OWNER_ACCESS_CODE", "owner-code-0123456789-ABCDEFGHIJKLmnop")
@@ -1031,3 +1035,205 @@ def test_a_lone_surrogate_in_the_text_is_400(client, engine, pg_owner):
         r = call(client, path, {"tid": t["tid"], "client_msg_id": K(1), "message": "a\ud800b"})
         assert r.status_code == 400 and r.json()["detail"] == {"code": "bad_request", "reason": "bad_message"}, path
     assert row(pg_owner, K(1)) is None and engine.count("POST", SEND_RE) == 0
+
+
+# ── B4-sec I-1: the same-id «أرسل الآن» after an API→bridge loss, in a conversation that already had a turn ─────────────────────
+RESEND_RE = r"/threads/(?P<tid>[^/]+)/sends/(?P<k>[^/]+)/resend"
+S1, S2 = "ab" * 32, "cd" * 32
+
+
+def _real_resend_rule(engine, current: dict):
+    """The engine's resend route (src/app-bridge-threads.js) for an id it has NO record of (the request never reached it): the
+    session the API names is compared with the conversation's current one; none named while one exists = session_changed (BUG-5);
+    the reconciliation finds nothing; then it dispatches."""
+    def handler(c):
+        want, cur = c["body"]["sessionSha256"], current.get(c["m"]["tid"])
+        created_since = want is None and cur is not None
+        if cur != want and not created_since:
+            return 409, {"ok": False, "error": "resend_not_allowed", "reason": "session_changed"}
+        if created_since:
+            return 409, {"ok": False, "error": "resend_not_allowed", "reason": "session_changed"}
+        return 202, {"ok": True, "runId": c["m"]["k"], "thread": c["m"]["tid"], "ack": "started", "boot": BOOT, "sessionSha256": cur, "resent": True}
+    engine.on("POST", RESEND_RE, handler)
+
+
+def _accept_with(session: str):
+    return lambda c: (202, {"ok": True, "runId": c["body"]["clientMsgId"], "thread": c["m"]["tid"], "ack": "started", "boot": BOOT, "sessionSha256": session})
+
+
+def test_i1_same_id_resend_after_a_lost_send_in_a_thread_with_a_turn_dispatches_once(client, engine, pg_owner):
+    """D3-sameid: a thread with one accepted turn, then a send dropped between the API and the bridge (unknown, the engine never saw
+    it). «أرسل الآن» names the session of the earlier accepted turn: the engine's check passes and the message runs exactly once."""
+    t = new_thread(client)
+    current = {t["tid"]: S1}
+    engine.on("POST", SEND_RE, _accept_with(S1))
+    assert send(client, t["tid"], K(1)).json()["send"]["state"] == "accepted"
+    engine.on("POST", SEND_RE, no_answer)
+    assert send(client, t["tid"], K(2), "الثانية").json()["send"]["state"] == "unknown"
+    assert row(pg_owner, K(2))["engine_session_sha256"] is None
+    _real_resend_rule(engine, current)
+    r = resend(client, t["tid"], K(2), "الثانية").json()
+    assert r["resent"] is True and r["send"]["state"] == "accepted", r
+    rc = [c for c in engine.calls if c["path"].endswith("/resend")]
+    assert len(rc) == 1 and rc[0]["body"]["sessionSha256"] == S1
+    assert resend(client, t["tid"], K(2), "الثانية").json()["detail"] == {"code": "resend_not_allowed", "reason": "state"}
+    assert engine.count("POST", RESEND_RE) == 1 and row(pg_owner, K(2))["engine_session_sha256"] == bytes.fromhex(S1)
+
+
+def test_i1_a_thread_really_reset_since_is_still_refused(client, engine, pg_owner):
+    t = new_thread(client)
+    engine.on("POST", SEND_RE, _accept_with(S1))
+    send(client, t["tid"], K(1))
+    engine.on("POST", SEND_RE, no_answer)
+    send(client, t["tid"], K(2))
+    _real_resend_rule(engine, {t["tid"]: S2})  # the engine replaced the conversation's session since: never resent blindly
+    assert resend(client, t["tid"], K(2)).json()["detail"] == {"code": "resend_not_allowed", "reason": "session_changed"}
+    assert row(pg_owner, K(2))["state"] == "unknown"
+    assert [c["body"]["sessionSha256"] for c in engine.calls if c["path"].endswith("/resend")] == [S1]
+
+
+def _named(engine, k: str):
+    return [c["body"]["sessionSha256"] for c in engine.calls if c["path"].endswith(f"/sends/{k}/resend")]
+
+
+def test_i1_only_an_earlier_first_dispatch_of_the_same_thread_names_the_session(client, engine, pg_owner):
+    """Never another conversation's session, and never one learnt AFTER the lost send was reserved: a later send, a successor (it
+    keeps the refused send's created_at) or a same-id resend accepted later may have seen a session that postdates a reset the lost
+    send predates. Each case: the engine is asked with no session (and refuses, as before the fix)."""
+    current: dict = {}
+    _real_resend_rule(engine, current)
+    # another conversation of the same owner had a turn: never used
+    t, u = new_thread(client), new_thread(client)
+    current.update({t["tid"]: S2, u["tid"]: S2})
+    engine.on("POST", SEND_RE, _accept_with(S2))
+    send(client, u["tid"], K(1))
+    engine.on("POST", SEND_RE, no_answer)
+    send(client, t["tid"], K(2))
+    assert resend(client, t["tid"], K(2)).json()["detail"]["reason"] == "session_changed" and _named(engine, K(2)) == [None]
+    # a send accepted AFTER the lost one
+    t = new_thread(client)
+    current[t["tid"]] = S2
+    send(client, t["tid"], K(3))
+    engine.on("POST", SEND_RE, _accept_with(S2))
+    send(client, t["tid"], K(4))
+    assert resend(client, t["tid"], K(3)).json()["detail"]["reason"] == "session_changed" and _named(engine, K(3)) == [None]
+    # a successor accepted after the lost send, although its created_at (the refused original's) is earlier
+    t = new_thread(client)
+    current[t["tid"]] = S2
+    engine.on("POST", SEND_RE, lambda c: (409, {"ok": False, "error": "busy"}))
+    send(client, t["tid"], K(5))
+    engine.on("POST", SEND_RE, no_answer)
+    send(client, t["tid"], K(6))
+    engine.on("POST", SEND_RE, _accept_with(S2))
+    assert resend(client, t["tid"], K(5)).json()["send"]["state"] == "accepted"
+    assert resend(client, t["tid"], K(6)).json()["detail"]["reason"] == "session_changed" and _named(engine, K(6)) == [None]
+    # a same-id resend accepted after the lost send (attempt 2, the original created_at)
+    t = new_thread(client)
+    current[t["tid"]] = None
+    engine.on("POST", SEND_RE, no_answer)
+    send(client, t["tid"], K(7))
+    send(client, t["tid"], K(8))
+    current[t["tid"]] = S2  # K(7)'s resend is the conversation's first turn (no session before it): accepted, it names S2
+    engine.on("POST", RESEND_RE, lambda c: (202, {"ok": True, "runId": c["m"]["k"], "thread": c["m"]["tid"], "ack": "started", "boot": BOOT, "sessionSha256": S2}))
+    assert resend(client, t["tid"], K(7)).json()["send"]["state"] == "accepted" and row(pg_owner, K(7))["engine_session_sha256"] == bytes.fromhex(S2)
+    _real_resend_rule(engine, current)
+    assert resend(client, t["tid"], K(8)).json()["detail"]["reason"] == "session_changed" and _named(engine, K(8)) == [None]
+    # the control: an earlier first dispatch of the SAME conversation does name its session
+    t = new_thread(client)
+    current[t["tid"]] = S1
+    engine.on("POST", SEND_RE, _accept_with(S1))
+    send(client, t["tid"], K(10))
+    engine.on("POST", SEND_RE, no_answer)
+    send(client, t["tid"], K(11))
+    assert resend(client, t["tid"], K(11)).json()["send"]["state"] == "accepted" and _named(engine, K(11)) == [S1]
+    # another account cannot even reach the send (RLS: 404), so it never borrows a session either
+    assert resend(client, t["tid"], K(11), account=OTHER).status_code == 404
+
+
+def test_i1_the_latest_earlier_session_is_named(client, engine, pg_owner):
+    """The engine replaced the session between two accepted turns (S1, then S2): the lost send after them names S2, the current one."""
+    t = new_thread(client)
+    _real_resend_rule(engine, {t["tid"]: S2})
+    engine.on("POST", SEND_RE, _accept_with(S1))
+    send(client, t["tid"], K(1))
+    engine.on("POST", SEND_RE, _accept_with(S2))
+    send(client, t["tid"], K(2))
+    engine.on("POST", SEND_RE, no_answer)
+    send(client, t["tid"], K(3))
+    assert resend(client, t["tid"], K(3)).json()["send"]["state"] == "accepted" and _named(engine, K(3)) == [S2]
+
+
+@pytest.mark.parametrize("exc", [ConnectionRefusedError(111, "Connection refused")])
+def test_i1_a_refused_connection_is_a_definite_not_written(client, engine, pg_owner, exc):
+    """Nothing can have been written when the TCP connection itself was refused: a definite refusal (`not_written`), so «أرسل الآن»
+    goes as a NEW send (a successor) — never «may have been delivered»."""
+    from urllib.error import URLError
+    t = new_thread(client)
+    for k, err in ((K(1), URLError(exc)), (K(2), exc)):
+        engine.on("POST", SEND_RE, lambda c, e=err: e)
+        s = send(client, t["tid"], k).json()["send"]
+        assert s["state"] == "rejected" and s["refusal"] == "not_written" and s["reason"] == "connect_refused" and "resend_until" in s, s
+        assert row(pg_owner, k)["state"] == "rejected"
+    engine.on("POST", SEND_RE, engine.accept)
+    r = resend(client, t["tid"], K(1)).json()
+    assert r["send"]["client_msg_id"] == str(bt.successor(UUID(K(1)))) and r["send"]["state"] == "accepted"
+
+
+def test_i1_every_other_transport_failure_stays_unknown(client, engine, pg_owner):
+    import socket
+    import ssl
+    from urllib.error import URLError
+    t = new_thread(client)
+    for n, err in enumerate((URLError("connection reset"), URLError(ConnectionResetError(104, "reset")), URLError(BrokenPipeError(32, "pipe")),
+                             URLError(socket.timeout("timed out")), TimeoutError("t"), URLError(ssl.SSLError("tls")), ConnectionResetError(104, "x"),
+                             URLError(OSError(113, "No route to host")), URLError(socket.gaierror(-3, "dns"))), start=1):
+        engine.on("POST", SEND_RE, lambda c, e=err: e)
+        s = send(client, t["tid"], K(n)).json()["send"]
+        assert s["state"] == "unknown" and "refusal" not in s, (err, s)
+    # the resend of an unknown send hitting a refused connection: a refusal of the RESEND only, the original stays unknown
+    engine.on("POST", RESEND_RE, lambda c: URLError(ConnectionRefusedError(111, "refused")))
+    r = resend(client, t["tid"], K(1)).json()
+    assert r["resent"] is False and r["send"]["state"] == "unknown" and r["send"]["resend_refusal"] == "not_written"
+
+
+# ── B4-sec M-1: an oversize photo is a definite 413, and no 422 ever echoes what was sent ─────────────────────────────────────────
+def test_m1_a_photo_over_the_thread_limit_is_a_small_413_and_leaves_no_row(client, engine, pg_owner):
+    t = new_thread(client)
+    data = "QUFB" * 2_500_000  # 10,000,000 base64 chars = 7.5 MB decoded: over the write link's 6 MiB
+    for path in ("/send", "/sends/resend"):
+        r = call(client, path, {"tid": t["tid"], "client_msg_id": K(1), "message": "صورة", "images": [{"mime": "image/jpeg", "data": data}]})
+        assert r.status_code == 413 and r.json()["detail"] == {"code": "too_large", "reason": "image_too_large"}, (path, r.status_code, r.text[:200])
+        assert len(r.content) < 1024
+    assert row(pg_owner, K(1)) is None and engine.count("POST", SEND_RE) == 0
+
+
+def test_m1_no_422_echoes_the_input(client, engine, pg_owner):
+    t = new_thread(client)
+    secret = "SECRETINPUT" * 5
+    for path, body in (("/send", {"tid": t["tid"], "client_msg_id": secret, "message": "x"}),
+                       ("/create", {"title": secret * 5}),
+                       ("/send", {"tid": t["tid"], "client_msg_id": K(2), "message": "x", "images": [{"mime": secret, "data": "AAAA"}]}),
+                       ("/send", {"tid": t["tid"], "client_msg_id": K(2), "message": {"nested": secret}})):
+        r = call(client, path, body)
+        assert r.status_code == 422, (path, r.status_code)
+        assert secret not in r.text and all("input" not in e for e in r.json()["detail"]), r.text[:300]
+        assert all({"type", "loc", "msg"} <= set(e) for e in r.json()["detail"])
+    # the legacy routes too (app-wide)
+    r = call(client, "/internal/v1/basht/send", {"message": secret * 1000})
+    assert r.status_code == 422 and secret not in r.text
+
+
+# ── B4-sec M-3: a title with nothing visible in it ───────────────────────────────────────────────────────────────────────────
+@pytest.mark.parametrize("title", ["\u200f", "\u200b\u200f ", "\u2066\u2069", " \ufeff ", "\u202e", "\u00a0\u200d\u00a0", "\u180e", "\u200b \u200f"])
+def test_m3_a_title_of_only_format_and_space_characters_is_refused(client, engine, pg_owner, title):
+    r = call(client, "/create", {"title": title})
+    assert r.status_code == 400 and r.json()["detail"] == {"code": "bad_request", "reason": "bad_title"}, repr(title)
+    t = new_thread(client)
+    r = call(client, "/patch", {"tid": t["tid"], "title": title, "version": t["version"]})
+    assert r.status_code == 400 and r.json()["detail"]["reason"] == "bad_title"
+    assert pg_owner.execute("SELECT count(*) FROM basht_threads WHERE title = %s", (" ".join(title.split()),)).fetchone()[0] == 0
+
+
+def test_m3_visible_titles_with_marks_are_stored_as_typed(client, engine, pg_owner):
+    for title in ("\u200fمرحبا", "a\u200b", "\u202eabc", "\U0001f600"):
+        assert new_thread(client, title=title)["title"] == title

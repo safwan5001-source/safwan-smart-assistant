@@ -53,6 +53,8 @@ from ..service_auth import (
     ServiceCall,
     get_nonce_store,
     require_service_call,
+    require_service_call_audio,
+    require_service_call_media,
 )
 from .sessions import (
     create_session,
@@ -170,10 +172,73 @@ def refuse(code: str) -> HTTPException:
 
 
 def _session_account(conn: psycopg.Connection, session: str) -> UUID:
+    """The account of a valid session of the APPROVED OWNER (B4-sec I-3): a session of any other account (the product cannot make
+    one: code login and passkeys both resolve to the owner) is refused exactly like an unknown one, so no door opens for it."""
     account = resolve_session(conn, session, pepper=session_pepper())
     if account is None:
         raise refuse("unauthorized")
+    if not is_approved_owner(conn, account):
+        audit_log.record("auth.session", status="not_owner")
+        raise refuse("unauthorized")
     return account
+
+
+def is_approved_owner(conn: psycopg.Connection, account: UUID) -> bool:
+    """THE owner rule (auth_ensure_owner, 0005; basht_is_owner, 0007): the oldest account that is not disabled. Only this one bit
+    leaves the database; the owner's id is never read here. basht_is_owner when 0007 is applied (read-only); otherwise
+    auth_ensure_owner(), which can only create an account when there is none at all — impossible once `account` exists (checked
+    first, under its own RLS scope)."""
+    with owner_transaction(conn, verified_account_id(account)):
+        if conn.execute("SELECT 1 FROM accounts WHERE id = %s AND disabled_at IS NULL", (account,)).fetchone() is None:
+            return False
+        if conn.execute("SELECT to_regprocedure('public.basht_is_owner(uuid)') IS NOT NULL").fetchone()[0]:
+            return conn.execute("SELECT basht_is_owner(%s)", (account,)).fetchone()[0] is True
+        return conn.execute("SELECT auth_ensure_owner()").fetchone()[0] == account
+
+
+# B4-sec I-3 (defence in depth behind the BFF door): a signed call that ACTS FOR an account (x-svc-acct: the BFF forwards the owner
+# session's account) is served only for the approved owner. A call without an account (the notify loop, a door still on its own
+# legacy code) is unchanged. A positive answer is kept briefly per account (polling a reply must not cost a lookup per request).
+OWNER_CACHE_S = 5.0
+_owner_lock = threading.Lock()
+_owner_ok: dict[UUID, float] = {}
+
+
+def require_owner_account(call: ServiceCall, settings: Settings) -> ServiceCall:
+    account = call.account_id
+    if account is None:
+        return call
+    now = time.monotonic()
+    with _owner_lock:
+        if _owner_ok.get(account, 0.0) > now:
+            return call
+    if not settings.database_url:
+        raise HTTPException(status_code=503, detail={"code": "unavailable"})
+    try:
+        with _db(settings) as conn:
+            ok = is_approved_owner(conn, account)
+    except psycopg.Error:
+        raise HTTPException(status_code=503, detail={"code": "unavailable"}) from None
+    if not ok:
+        audit_log.record("auth.owner_only", status="refused")
+        raise HTTPException(status_code=404, detail={"code": "not_found"})
+    with _owner_lock:
+        _owner_ok[account] = now + OWNER_CACHE_S
+        while len(_owner_ok) > 100:
+            del _owner_ok[next(iter(_owner_ok))]
+    return call
+
+
+def owner_service_call(call: ServiceCall = Depends(require_service_call), settings: Settings = Depends(get_settings)) -> ServiceCall:
+    return require_owner_account(call, settings)
+
+
+def owner_service_call_media(call: ServiceCall = Depends(require_service_call_media), settings: Settings = Depends(get_settings)) -> ServiceCall:
+    return require_owner_account(call, settings)
+
+
+def owner_service_call_audio(call: ServiceCall = Depends(require_service_call_audio), settings: Settings = Depends(get_settings)) -> ServiceCall:
+    return require_owner_account(call, settings)
 
 
 def _issued(secret: str, expires_at, account: UUID) -> dict[str, Any]:
@@ -220,6 +285,8 @@ def reset_limits() -> None:
     with _fail_lock:
         _fails.clear()
         _all_fails.clear()
+    with _owner_lock:
+        _owner_ok.clear()
 
 
 # ── request bodies ────────────────────────────────────────────────────────
@@ -290,7 +357,7 @@ def session(body: SessionBody, settings: Settings = Depends(get_settings), _: Se
     with _db(settings) as conn:
         account = _session_account(conn, body.session)
         touch_session(conn, account, body.session, pepper=session_pepper())
-        return {"account_id": str(account)}
+        return {"account_id": str(account), "owner": True}  # B4-sec I-3: the BFF door opens only on this answer
 
 
 @router.post("/logout")
