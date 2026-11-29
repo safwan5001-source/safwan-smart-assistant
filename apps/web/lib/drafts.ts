@@ -6,7 +6,10 @@
  *   localStorage "safwan-drafts-v1" = { v: 1, scopes: { [ownerScope]: { [conversation]: { t: text, at: ms } } } }
  *
  * - Unknown owner (scope null: not signed in, the gate off, status not read yet): memory only — never an unscoped fallback. Text typed
- *   before the scope was read joins the signed-in owner's drafts once it is known (never overwriting one).
+ *   before the scope was read joins the signed-in owner's drafts once it is known, AFTER a stored one (never replacing it).
+ * - A wipe (sign-out, «مسح البيانات») in ANY tab: the wiping tab writes a marker (safwan-drafts-wiped = when) and removes the key.
+ *   Every other tab forgets its drafts and writes nothing until the owner is CONFIRMED again by the server after that moment (the
+ *   login gate's status check, asked for at once): same owner still signed in → saving resumes; signed out → nothing more.
  * - Limits: 8000 characters a draft (the composer's maxLength), 50 drafts an owner (the oldest goes), 30 days, a 200 KB guard.
  * - Writes: at most one localStorage write per 400 ms (the first change schedules it, later ones join it); flushed at once on
  *   pagehide / hidden / a conversation switch, and when a draft is cleared (a sent text must not come back after a reload).
@@ -15,9 +18,11 @@
  *
  * Everything that touches the outside (storage, clock, owner scope, timers) is injected, so the rules are tested as they are.
  */
-import { getOwnerScope } from "./owner-scope";
+import { getOwnerScope, onOwnerConfirmed, requestOwnerCheck } from "./owner-scope";
 
 export const DRAFTS_KEY = "safwan-drafts-v1";
+/** When drafts were last wiped on this device (ms, a string): a tab not confirmed by the server since then writes nothing. */
+export const DRAFTS_WIPED_KEY = "safwan-drafts-wiped";
 export const DRAFT_LIMITS = { chars: 8000, perOwner: 50, maxAgeMs: 30 * 24 * 3600_000, bytes: 200_000, writeMs: 400 } as const;
 export const DRAFT_SAVE_FAILED = "تعذّر حفظ المسودة على هذا الجهاز";
 
@@ -81,7 +86,11 @@ export type DraftsDeps = {
   clearTimer?: (t: unknown) => void;
   /** Told once when the device refuses to keep a draft. */
   onFail?: (message: string) => void;
+  /** Asks the server now whether an owner is still signed in (the login gate's check); its answer calls `ownerConfirmed`. */
+  recheck?: () => void;
 };
+/** What another tab changed (a StorageEvent, reduced): `key` null = the whole storage was cleared. */
+export type OtherTabChange = { key: string | null; newValue: string | null };
 
 export function createDrafts(deps: DraftsDeps) {
   const setTimer = deps.setTimer ?? ((f, ms) => setTimeout(f, ms));
@@ -97,10 +106,18 @@ export function createDrafts(deps: DraftsDeps) {
   let timer: unknown = null;
   let failed = false;
   let typingIn: string | null = null;
-  /** Another tab signed out (the key was removed under us): nothing more is written from this page until the owner's scope is read
-   *  again (review M-1: drafts must not come back after a sign-out elsewhere). */
-  let suspendedFor: string | null | undefined;
+  /** A wipe was seen (here or in another tab): nothing is written until the server confirms the owner again (review M-1, I-A, I-B). */
+  let wipeSeen = false;
+  /** When the server last confirmed a signed-in owner for this page (ms; 0 = not yet). */
+  let confirmedAt = 0;
+  /** The text this page last wrote: a write of ours that raced another tab's wipe is recognised and undone. */
+  let lastWritten: string | null = null;
+  /** The key was there when this page last read or wrote it (so its absence now means someone removed it). */
+  let seen = false;
   let pruned = false;
+  const wipedAt = (): number => { try { return Number(deps.storage()?.getItem(DRAFTS_WIPED_KEY) ?? 0) || 0; } catch { return 0; } };
+  /** True while a wipe happened that the server has not confirmed the owner after. */
+  const blocked = () => wipeSeen || wipedAt() > confirmedAt;
   const notify = () => { version++; listeners.forEach((l) => l()); };
   let lastScope: string | null = null;
   /** The current scope. Text typed in the first moment of the page, before the owner's scope was read (null), joins THAT owner's
@@ -110,16 +127,21 @@ export function createDrafts(deps: DraftsDeps) {
     if (sc && lastScope === null && mem.get(MEM)?.size) {
       const early = mem.get(MEM)!; mem.delete(MEM);
       const m = scoped(sc);
-      for (const [k, t] of early) if (!m.get(k)) { m.set(k, t); schedule(sc, k); }
+      // review m-3 (A8): ?draft= / early typing is ADDED after a stored draft, never dropped and never replacing it
+      for (const [k, t] of early) {
+        const cur = m.get(k) ?? "";
+        if (cur.trim() === t.trim() || cur.includes(t.trim())) continue;
+        m.set(k, cur.trim() ? `${cur.replace(/\s+$/, "")}\n${t.trim()}` : t); schedule(sc, k);
+      }
     }
     if (!sc && lastScope) mem.delete(MEM);
-    if (suspendedFor !== undefined && sc !== suspendedFor) suspendedFor = undefined; // the scope was read again
     lastScope = sc;
     return sc ?? MEM;
   };
   const read = (): DraftDoc => {
     try {
       const raw = deps.storage()?.getItem(DRAFTS_KEY) ?? null;
+      if (raw !== null) seen = true;
       const doc = parseDrafts(raw, deps.now());
       // review M-6: expired (or malformed) drafts leave the device the first time they are read, not only when something is written
       if (!pruned && raw !== null) {
@@ -149,24 +171,39 @@ export function createDrafts(deps: DraftsDeps) {
     return m;
   };
 
+  /** A wipe happened elsewhere: forget everything, write nothing, ask the server who is signed in. */
+  const onWiped = () => {
+    if (timer !== null) { clearTimer(timer); timer = null; }
+    dirty.clear(); mem.clear(); restored.clear(); wipeSeen = true;
+    // our own write that landed after the other tab removed the key (a pending 400 ms write) is undone (review I-B)
+    try { const st = deps.storage(); if (st && lastWritten !== null && st.getItem(DRAFTS_KEY) === lastWritten) st.removeItem(DRAFTS_KEY); } catch { /* none */ }
+    lastWritten = null; seen = false;
+    notify();
+    deps.recheck?.();
+  };
   const write = () => {
     if (timer !== null) { clearTimer(timer); timer = null; }
     if (!dirty.size) return;
+    if (blocked()) return; // kept in memory (dirty) until the owner is confirmed again
     const st = deps.storage();
+    // the key we wrote or read is gone, and not by us: another tab wiped (its storage event may not have arrived yet) — never
+    // re-create it (review I-B)
+    try { if (st && seen && st.getItem(DRAFTS_KEY) === null) { onWiped(); return; } } catch { /* unreadable */ }
     let doc = read();
     for (const [scope, convs] of dirty) for (const k of convs) doc = putDraft(doc, scope, k, mem.get(scope)?.get(k) ?? "", deps.now());
     dirty.clear();
     if (!st) return;
     try {
       // an empty document is written, never removed: a REMOVED key means a wipe (sign-out, «مسح البيانات») to the other tabs
-      st.setItem(DRAFTS_KEY, serializeDrafts(doc));
+      const out = serializeDrafts(doc);
+      st.setItem(DRAFTS_KEY, out);
+      lastWritten = out; seen = true;
     } catch {
       if (!failed) { failed = true; deps.onFail?.(DRAFT_SAVE_FAILED); } // memory only from here; said once
     }
   };
   const schedule = (scope: string, conv: string, now = false) => {
     if (scope === MEM) return; // an unknown owner: never written to the device
-    if (suspendedFor !== undefined) return; // signed out in another tab
     let s = dirty.get(scope); if (!s) { s = new Set(); dirty.set(scope, s); }
     s.add(conv);
     if (now) { write(); return; }
@@ -209,22 +246,35 @@ export function createDrafts(deps: DraftsDeps) {
     /** Sign-out / «مسح البيانات»: every owner's drafts, on the device and in memory. Returns false when the device refused. */
     wipe(): boolean {
       if (timer !== null) { clearTimer(timer); timer = null; }
-      dirty.clear(); mem.clear(); restored.clear(); failed = false;
+      dirty.clear(); mem.clear(); restored.clear(); failed = false; lastWritten = null; seen = false;
+      wipeSeen = true; // this page too writes nothing until the owner is confirmed again (a sign-out leaves; «مسح البيانات» stays)
       notify();
-      try { deps.storage()?.removeItem(DRAFTS_KEY); return true; } catch { return false; }
+      try {
+        const st = deps.storage();
+        st?.setItem(DRAFTS_WIPED_KEY, String(deps.now())); // first: a write racing in another tab sees it
+        st?.removeItem(DRAFTS_KEY);
+        return true;
+      } catch { return false; } finally { deps.recheck?.(); }
+    },
+    /** The server says an owner is signed in (the login gate's status check, also asked for after a wipe). Writing resumes for
+     *  that owner — even the SAME owner after «مسح البيانات» or a quick sign-out/sign-in elsewhere (review I-A). */
+    ownerConfirmed() {
+      confirmedAt = Math.max(deps.now(), wipedAt() + 1);
+      wipeSeen = false;
+      const sc = deps.scope();
+      for (const k of [...dirty.keys()]) if (k !== sc) dirty.delete(k); // only the confirmed owner's text is ever written
+      if (dirty.size && timer === null) timer = setTimer(write, DRAFT_LIMITS.writeMs);
     },
     /** The conversation whose draft has the focus in this tab (another tab's change never overwrites it). */
     typing(conv: string | null) { typingIn = conv; },
-    /** Another tab changed the drafts: take over its text for every conversation not being typed in here. */
-    fromOtherTab() {
-      // the key is gone (a sign-out or «مسح البيانات» in another tab): this tab forgets its drafts too and writes nothing more
-      let gone = false;
-      try { gone = deps.storage()?.getItem(DRAFTS_KEY) === null; } catch { /* unreadable: treat as present */ }
-      if (gone) {
-        if (timer !== null) { clearTimer(timer); timer = null; }
-        dirty.clear(); mem.clear(); restored.clear(); suspendedFor = deps.scope();
-        notify(); return;
-      }
+    /** Another tab changed the drafts: take over its text for every conversation not being typed in here. A wipe there (the key
+     *  removed, the storage cleared, the wipe marker) is decided from the EVENT, not from what the storage holds when it is handled:
+     *  a pending write of this tab may already have re-created the key (review I-B). */
+    fromOtherTab(change?: OtherTabChange) {
+      const wiped = change ? change.key === null || change.key === DRAFTS_WIPED_KEY || (change.key === DRAFTS_KEY && change.newValue === null)
+        : (() => { try { return deps.storage()?.getItem(DRAFTS_KEY) === null && seen; } catch { return false; } })();
+      if (wiped) { onWiped(); return; }
+      if (change && change.key !== DRAFTS_KEY) return;
       const scope = deps.scope(); if (!scope) return;
       const m = mem.get(scope); if (!m) return;
       const stored = read().scopes[scope] ?? {};
@@ -255,11 +305,16 @@ export function drafts(): Drafts {
     now: () => Date.now(),
     scope: getOwnerScope,
     onFail: (m) => failListeners.forEach((f) => f(m)),
+    recheck: requestOwnerCheck,
   });
+  onOwnerConfirmed(() => shared?.ownerConfirmed());
   return shared;
 }
 /** Sign-out: wipes the drafts (the module may not have been used on this page: the key is removed either way). */
 export function wipeDrafts(): boolean {
   if (shared) return shared.wipe();
-  try { if (typeof window !== "undefined") window.localStorage.removeItem(DRAFTS_KEY); return true; } catch { return false; }
+  try {
+    if (typeof window !== "undefined") { window.localStorage.setItem(DRAFTS_WIPED_KEY, String(Date.now())); window.localStorage.removeItem(DRAFTS_KEY); }
+    return true;
+  } catch { return false; }
 }

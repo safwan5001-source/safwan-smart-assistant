@@ -61,14 +61,14 @@ describe("isolation: per owner AND per conversation", () => {
     expect(r.d.get("legacy")).toBe("بلا مالك");
     expect(r.storage.setItem).not.toHaveBeenCalled();
   });
-  it("text typed before the owner's scope was read joins THAT owner's drafts once known, never overwriting one", () => {
+  it("text typed before the owner's scope was read joins THAT owner's drafts once known, AFTER a stored one (never replacing or dropping it)", () => {
     const storage = memStorage();
     const first = rig({ storage }); first.d.set("B", "مسودة ب المخزنة"); first.d.flush();
     const r = rig({ scope: null, storage });
     r.d.set("A", "كتبت قبل معرفة المالك"); r.d.set("B", "لا تكتب فوق ب");
     r.scope(OWNER_A);
     expect(r.d.get("A")).toBe("كتبت قبل معرفة المالك");
-    expect(r.d.get("B")).toBe("مسودة ب المخزنة");
+    expect(r.d.get("B")).toBe("مسودة ب المخزنة\nلا تكتب فوق ب");
     r.d.flush();
     expect(stored(storage).scopes[OWNER_A].A.t).toBe("كتبت قبل معرفة المالك");
   });
@@ -205,7 +205,7 @@ describe("review fixes (I-1, M-1, M-6)", () => {
     expect(r.d.get("A")).toBe("");
     r.d.set("A", "كتبت بعد الخروج"); r.d.flush(); r.run();
     expect(storage.m.has(DRAFTS_KEY)).toBe(false);
-    r.scope(OWNER_B); // a new owner read: writing resumes for that scope
+    r.scope(OWNER_B); r.at(r.now() + 1000); r.d.ownerConfirmed(); // the server confirms an owner: writing resumes for that scope
     r.d.set("A", "مالك جديد"); r.d.flush();
     expect(stored(storage).scopes[OWNER_B].A.t).toBe("مالك جديد");
   });
@@ -220,6 +220,115 @@ describe("review fixes (I-1, M-1, M-6)", () => {
     const r = rig({ storage });
     r.d.get("A");
     expect(Object.keys(stored(storage).scopes[OWNER_A])).toEqual(["A"]);
+  });
+});
+
+describe("verifier round 2 (I-A, I-B, m-3): a wipe in another tab, then the owner confirmed again", () => {
+  const ev = (key: string | null, newValue: string | null) => ({ key, newValue });
+  it("R1 / I-B: a pending write that fires after another tab's sign-out never re-creates the key; the event decides", () => {
+    const storage = memStorage();
+    const r = rig({ storage });
+    r.d.set("A", "مسودة"); r.d.flush();
+    r.d.set("A", "مسودة سرّية"); // a write is pending (400 ms)
+    const other = rig({ storage }); other.d.wipe(); // the other tab signs out: marker + key removed
+    r.run(); // our pending write fires BEFORE the storage event arrives
+    expect(storage.m.has(DRAFTS_KEY)).toBe(false);
+    r.d.fromOtherTab(ev(DRAFTS_KEY, null));
+    expect(r.d.get("A")).toBe("");
+    expect(storage.m.has(DRAFTS_KEY)).toBe(false);
+  });
+  it("R1 / I-B: a write of ours that landed first is undone when the removal event arrives", () => {
+    const storage = memStorage();
+    const r = rig({ storage });
+    r.d.set("A", "مسودة"); r.d.flush();
+    storage.m.delete(DRAFTS_KEY); // an old tab removed the key (no marker)
+    r.d.set("A", "مسودة ثانية"); // …and our write raced it: the key is absent, it was there → treated as a wipe, nothing written
+    r.d.flush();
+    expect(storage.m.has(DRAFTS_KEY)).toBe(false);
+    expect(r.d.get("A")).toBe("");
+    // the event itself (newValue null) wipes even when the key is back by the time it is handled (our raced write)
+    const s2 = memStorage(); const t = rig({ storage: s2 });
+    t.d.set("A", "x"); t.d.flush();
+    t.d.fromOtherTab(ev(DRAFTS_KEY, null)); // the stored key still holds OUR text: it is removed
+    expect(s2.m.has(DRAFTS_KEY)).toBe(false);
+  });
+  it("R2 / I-A: «مسح البيانات» elsewhere while still signed in: memory cleared, then saving resumes once the server confirms the SAME owner", () => {
+    const storage = memStorage();
+    const recheck = vi.fn();
+    let now = Date.UTC(2026, 10, 29, 9, 0);
+    const d = createDrafts({ storage: () => storage, now: () => now, scope: () => OWNER_A, setTimer: () => 1, clearTimer: () => {}, recheck });
+    d.set("A", "قبل المسح"); d.flush();
+    storage.m.set("safwan-drafts-wiped", String(now)); storage.m.delete(DRAFTS_KEY);
+    d.fromOtherTab(ev(DRAFTS_KEY, null));
+    expect(d.get("A")).toBe("");
+    expect(recheck).toHaveBeenCalledTimes(1); // the gate is asked who is signed in now
+    d.set("A", "بعد المسح"); d.flush();
+    expect(storage.m.has(DRAFTS_KEY)).toBe(false); // not before the confirmation
+    now += 500; d.ownerConfirmed(); d.flush();
+    expect(stored(storage).scopes[OWNER_A].A.t).toBe("بعد المسح");
+  });
+  it("I-A: the wipe marker alone (the key absent in the first place) stops writes until a confirmation after it", () => {
+    const storage = memStorage();
+    const r = rig({ storage });
+    r.d.ownerConfirmed();
+    storage.m.set("safwan-drafts-wiped", String(r.now() + 10)); // another tab wiped later (it had no drafts: no removal event)
+    r.d.set("A", "بعد خروج تبويب آخر"); r.d.flush();
+    expect(storage.m.has(DRAFTS_KEY)).toBe(false);
+    r.at(r.now() + 60_000); r.d.ownerConfirmed(); r.d.flush();
+    expect(stored(storage).scopes[OWNER_A].A.t).toBe("بعد خروج تبويب آخر");
+  });
+  it("I-A: a confirmation writes only the confirmed owner's text (another owner's pending text is dropped)", () => {
+    const storage = memStorage();
+    let sc: string | null = OWNER_A; let now = Date.UTC(2026, 10, 29, 9, 0);
+    const d = createDrafts({ storage: () => storage, now: () => now, scope: () => sc, setTimer: () => 1, clearTimer: () => {} });
+    d.set("A", "قبل"); d.flush();
+    d.fromOtherTab(ev(null, null)); // the whole storage cleared elsewhere
+    d.set("A", "كتبه المالك أ بعد المسح");
+    sc = OWNER_B; now += 1000; d.ownerConfirmed(); d.flush();
+    expect(storage.m.has(DRAFTS_KEY)).toBe(false);
+  });
+  it("this tab's own wipe (sign-out, «مسح البيانات») writes the marker first, then removes the key, and asks the gate", () => {
+    const storage = memStorage(); const recheck = vi.fn();
+    const d = createDrafts({ storage: () => storage, now: () => 1234, scope: () => OWNER_A, setTimer: () => 1, clearTimer: () => {}, recheck });
+    d.set("A", "x"); d.flush();
+    const order: string[] = [];
+    storage.setItem.mockImplementation((k: string, v: string) => { order.push("set " + k); storage.m.set(k, v); });
+    storage.removeItem.mockImplementation((k: string) => { order.push("remove " + k); storage.m.delete(k); });
+    expect(d.wipe()).toBe(true);
+    expect(order).toEqual(["set safwan-drafts-wiped", "remove " + DRAFTS_KEY]);
+    expect(storage.m.get("safwan-drafts-wiped")).toBe("1234");
+    expect(recheck).toHaveBeenCalled();
+  });
+  it("R3 / m-3: ?draft= text that arrives before the owner is known is ADDED after a stored draft of the same conversation", () => {
+    const storage = memStorage();
+    const first = rig({ storage }); first.d.set("legacy", "مسودة سابقة"); first.d.flush();
+    const r = rig({ scope: null, storage });
+    r.d.append("legacy", "نص من مركز القيادة");
+    r.scope(OWNER_A);
+    expect(r.d.get("legacy")).toBe("مسودة سابقة\nنص من مركز القيادة");
+    r.d.flush();
+    expect(stored(storage).scopes[OWNER_A].legacy.t).toBe("مسودة سابقة\nنص من مركز القيادة");
+  });
+  it("owner-scope: every authenticated answer CONFIRMS (even the same scope); an unknown one does not; the gate's check runs on demand", async () => {
+    const os = await import("@/lib/owner-scope");
+    os.resetOwnerScopeForTests();
+    const seen = vi.fn(); os.onOwnerConfirmed(seen);
+    os.confirmOwnerScope(OWNER_A); os.confirmOwnerScope(OWNER_A);
+    expect(seen).toHaveBeenCalledTimes(2); // the same owner twice: confirmed twice (a scope change is NOT required — review I-A)
+    os.confirmOwnerScope("not-a-scope");
+    expect(seen).toHaveBeenCalledTimes(2);
+    expect(os.getOwnerScope()).toBeNull();
+    const check = vi.fn(); const off = os.setOwnerCheck(check);
+    os.requestOwnerCheck(); expect(check).toHaveBeenCalledTimes(1);
+    off(); os.requestOwnerCheck(); expect(check).toHaveBeenCalledTimes(1);
+    os.resetOwnerScopeForTests();
+  });
+  it("the gate confirms the owner on every authenticated answer, and the drafts listen to it", () => {
+    const gate = src("components/owner-gate.tsx");
+    expect(gate).toMatch(/if \(s\.authenticated\) confirmOwnerScope\(s\.owner_scope\); else setOwnerScope\(null\);/);
+    expect(gate).toMatch(/setOwnerCheck\(\(\) => void check\(\)\)/);
+    expect(src("lib/drafts.ts")).toMatch(/onOwnerConfirmed\(\(\) => shared\?\.ownerConfirmed\(\)\)/);
+    expect(src("features/chat/use-draft.ts")).toMatch(/d\.fromOtherTab\(\{ key: e\.key, newValue: e\.newValue \}\)/);
   });
 });
 
