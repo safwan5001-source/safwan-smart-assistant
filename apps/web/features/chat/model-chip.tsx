@@ -18,7 +18,10 @@ export default function ModelChip({ chip, onOpen }: { chip: Chip; onOpen: () => 
     <button type="button" className="model-chip" data-tone={chip.tone} data-loading={chip.loading ? "true" : undefined} disabled={chip.disabled}
       onClick={onOpen} aria-haspopup="dialog" aria-label={chip.aria} title={chip.aria}>
       {/* the model's name keeps its start (isolated LTR); what follows (level, «سريع») is cut first when the chip is narrow */}
-      <span className="model-chip-text"><Bidi text={chip.label} /></span>
+      {/[A-Za-z]/.test(chip.label.replace(/^[^A-Za-z\u0600-\u06ff]+/, "").charAt(0))
+        // a Latin name first: the line is LTR (the cut falls on its end, the level goes first); the name is read in English
+        ? <span className="model-chip-text" dir="ltr" lang="en">{chip.label}</span>
+        : <span className="model-chip-text"><Bidi text={chip.label} /></span>}
       <Icon name="chevron" size={14} aria-hidden="true" />
     </button>
   );
