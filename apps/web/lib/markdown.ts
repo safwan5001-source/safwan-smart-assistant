@@ -87,7 +87,9 @@ export function numericColumns(body: string[][]): boolean[] {
  * a spreadsheet would run as a formula (= + - @, or a tab / carriage return in front) gets a leading «'» — unless it is a number
  * («-12.5%» stays a number) (review M-2: a reply's table must never become a formula on paste).
  */
-const LEADING_INVISIBLE = /^[\s\u200B-\u200F\u202A-\u202E\u2060-\u2064\u061C\uFEFF]+/;
+// zero-width and joiners (200B–200F), bidi embeddings/overrides (202A–202E) and isolates (2066–2069), word joiner and invisible
+// operators (2060–2064), the Arabic letter mark (061C), the soft hyphen (00AD), the Mongolian vowel separator (180E), the BOM (FEFF)
+const LEADING_INVISIBLE = /^[\s\u00AD\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\u061C\uFEFF]+/;
 export function tableToTsv(rows: string[][]): string {
   const safe = (raw: string) => {
     const c = raw.replace(/[\t\r\n]+/g, " ").trim();

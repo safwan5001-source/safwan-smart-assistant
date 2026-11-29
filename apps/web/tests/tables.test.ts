@@ -35,6 +35,11 @@ describe("numericColumns: a column is numeric when ≥ 80% of its cells are numb
     expect(tableToTsv([["\n=1+1", "\u00A0=1+1", " \r\n+SUM(A1)", "\u200B=1", "\u200F@x", "\uFEFF-cmd"]])).toBe(
       "'=1+1\t'=1+1\t'+SUM(A1)\t'\u200B=1\t'\u200F@x\t'-cmd"); // trim() already drops a BOM
     expect(tableToTsv([["\n-5", "\u00A0+3.2", "\u200E-1,240"]])).toBe("-5\t+3.2\t\u200E-1,240");
+    // verifier m-5: the bidi isolates (U+2066–2069), the soft hyphen (U+00AD) and the Mongolian vowel separator (U+180E) too
+    for (const inv of ["\u2066", "\u2067", "\u2068", "\u2069", "\u00AD", "\u180E", "\u2066\u00AD\u2069"]) {
+      expect(tableToTsv([[inv + "=1+1"]])).toBe("'" + inv + "=1+1");
+      expect(tableToTsv([[inv + "-12"]])).toBe(inv + "-12"); // still a number
+    }
   });
   it("the rehype step marks numeric cells (dir=ltr) and the first column, header included", () => {
     const cell = (tag: string, t: string) => ({ type: "element", tagName: tag, properties: {}, children: [{ type: "text", value: t }] });
