@@ -10,8 +10,9 @@ import { ApprovalCard, useApprovals, useNow } from "@/features/notifications/app
 import { answerable } from "@/lib/basht-approvals";
 
 /** `thread` (independent conversations on): only the approvals raised in THIS conversation; absent = the legacy rule (the app's own). */
-/** `onCount` (B5, review I-6): how many requests of this conversation wait now — the screen announces a rise (the log is silent). */
-export default function ApprovalInlineCard({ active, thread, onCount }: { active: boolean; thread?: string; onCount?: (n: number) => void }) {
+/** `onPending` (B5, review I-6, m-2): the ids of this conversation's requests waiting now — the screen announces one it has not
+ *  announced before (the log is silent), so coming back to a conversation does not say the same request again. */
+export default function ApprovalInlineCard({ active, thread, onPending }: { active: boolean; thread?: string; onPending?: (ids: string[]) => void }) {
   const { view, approvals, refresh } = useApprovals(active ? 3000 : 20000);
   const now = useNow(1000);
   const mine = answerable(approvals, now, true, thread);
@@ -19,8 +20,7 @@ export default function ApprovalInlineCard({ active, thread, onCount }: { active
   const ids = mine.map((a) => a.id).join(",");
   // a new request must be seen: bring it into view at the bottom of the conversation
   useEffect(() => { if (ids) box.current?.scrollIntoView({ block: "end", behavior: "smooth" }); }, [ids]);
-  const count = mine.length;
-  useEffect(() => { onCount?.(count); }, [count, onCount]);
+  useEffect(() => { onPending?.(ids ? ids.split(",") : []); }, [ids, onPending]);
   if (view === "down" && active) {
     return <div className="approval-inline"><Notice tone="warn" role="status">اتصال باشت بالمحرك منقطع الآن؛ إن احتاج موافقتك فلن تظهر هنا حتى يعود الاتصال.</Notice></div>;
   }

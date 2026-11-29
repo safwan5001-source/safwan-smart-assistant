@@ -92,7 +92,7 @@ describe("announcements: the log is silent, one status region speaks", () => {
   it("role=log with aria-live=off; a hidden role=status region", () => {
     const list = src("features/chat/message-list.tsx");
     expect(list).toMatch(/className="chat-log" ref=\{log\} onScroll=\{onScroll\} role="log" aria-live="off"/);
-    expect(list).toMatch(/<div className="sr-only" role="status">\{said \|\| announce\}<\/div>/);
+    expect(list).toMatch(/<div className="sr-only" role="status">\{said\}<\/div>/);
   });
   it("«باشت يكتب الرد» once when a reply starts, how it ended when it ends — never the streaming text", () => {
     const chat = src("features/chat/chat-screen.tsx");
@@ -108,7 +108,7 @@ describe("announcements: the log is silent, one status region speaks", () => {
 describe("perf: the finished reply keeps the live reply's DOM", () => {
   it("the live reply and the reply row share the key r-<run>, with the body in the same slot", () => {
     const chat = src("features/chat/chat-screen.tsx");
-    expect(chat).toMatch(/m\.role === "assistant" && m\.runId \? `r-\$\{m\.runId\}`/);
+    expect(src("lib/row-keys.ts")).toMatch(/run && run !== liveRunId && last\.get\(run\) === n \? `r-\$\{run\}`/);
     expect(chat).toMatch(/<article key=\{"r-" \+ live\.runId\} className="bubble assistant streaming" aria-busy="true">/);
     // the engine row: heading, who, «resumed», voice, BODY · the live reply: heading, who, false, false, BODY
     expect(chat).toMatch(/<span className="who"><BrandMark size="xs" \/>باشت<\/span>\s*\{false\}\{false/);
@@ -131,16 +131,23 @@ describe("review fixes wired in the screen (behaviour: e2e/chat-ui/review.spec.m
     expect(chat).toMatch(/ref=\{filePicker\}[^>]*onChange=\{\(e\) => void addFiles\(e\.target\.files, \{ localOnly: true \}\)\}/);
     expect(chat).toMatch(/if \(bashtOn && !localOnly\) \{ files = await pics\.take\(files\)/);
   });
-  it("I-6: a rise in this conversation's pending approvals is announced", () => {
-    expect(chat).toMatch(/if \(n > approvals\.current\) say\("طلب ينتظر موافقتك"\)/);
-    expect(chat).toMatch(/<ApprovalInlineCard [^>]*onCount=\{onApprovals\}/);
-    expect(src("features/chat/approval-inline-card.tsx")).toMatch(/useEffect\(\(\) => \{ onCount\?\.\(count\); \}, \[count, onCount\]\)/);
+  it("I-6 / m-2: a request not announced before is said (by id: returning to a conversation does not say it again)", () => {
+    expect(chat).toMatch(/const fresh = ids\.filter\(\(id\) => !announcedApprovals\.current\.has\(id\)\);/);
+    expect(chat).toMatch(/if \(fresh\.length\) say\("طلب ينتظر موافقتك"\);/);
+    expect(chat).toMatch(/fresh\.forEach\(\(id\) => announcedApprovals\.current\.add\(id\)\);/); // remembered: said once
+    expect(chat).toMatch(/<ApprovalInlineCard [^>]*onPending=\{onApprovals\}/);
+    expect(src("features/chat/approval-inline-card.tsx")).toMatch(/useEffect\(\(\) => \{ onPending\?\.\(ids \? ids\.split\(","\) : \[\]\); \}, \[ids, onPending\]\);/);
   });
   it("M-3: only a reply that ended in the conversation on screen is announced", () => {
     expect(chat).toMatch(/else if \(!liveRun && lastRun\.current && lastRun\.current\.conv === conv\)/);
   });
   it("M-5: a conversation that could not be read shows «تعذّر تحميل المحادثة» with one retry", () => {
-    expect(chat).toMatch(/loadFailed: bashtOn && basht\.gate === "open" && basht\.messages !== null && basht\.messages\.length === 0 && !!basht\.error/);
+    expect(chat).toMatch(/loadFailed: bashtOn && basht\.gate === "open" && basht\.messages !== null && basht\.messages\.length === 0 && basht\.loadError,/);
+    // I-C: only the history load sets it (both hooks), and it is cleared by a successful load and a conversation switch
+    const hook = src("features/chat/use-basht.ts");
+    expect(hook.match(/setError\(errText\(e\)\); setLoadError\(true\);/g)?.length).toBe(2);
+    expect(hook.match(/setLoadError\(true\)/g)?.length).toBe(2);
+    expect(hook.match(/setLoadError\(false\);/g)?.length).toBe(4);
     expect(chat).toMatch(/banner === "loadFailed" \? \(/);
   });
 });
@@ -151,8 +158,10 @@ describe("review survivors: the capture's early stop and the jump's words (mutan
     expect(ml).toMatch(/for \(const a of el\.querySelectorAll<HTMLElement>\("article\[id\]"\)\) \{ const r = a\.getBoundingClientRect\(\); list\.push\(\{ id: a\.id, top: r\.top, bottom: r\.bottom \}\); if \(r\.bottom > t \+ 1\) break; \}/);
   });
   it("I-5: the jump's spoken count gives way to the NEXT announcement at once, and clears by itself after 4 s", () => {
-    expect(ml).toMatch(/useEffect\(\(\) => \{ setSaid\(""\); \}, \[announce\]\);/);
+    expect(ml).toMatch(/useEffect\(\(\) => \{ if \(announce === heard\.current\) return; heard\.current = announce; setSaid\(announce\); \}, \[announce\]\);/);
     expect(ml).toMatch(/const t = setTimeout\(\(\) => setSaid\(""\), 4000\)/);
-    expect(ml).toMatch(/role="status">\{said \|\| announce\}/);
+    // m-1: after the 4 s the region is EMPTY — the old announcement is never put back
+    expect(ml).toMatch(/role="status">\{said\}<\/div>/);
+    expect(ml).not.toMatch(/said \|\| announce/);
   });
 });

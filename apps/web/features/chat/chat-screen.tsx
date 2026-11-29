@@ -321,8 +321,14 @@ export default function ChatScreen() {
     lastRun.current = liveRun ? { id: liveRun, conv } : null;
   }, [liveRun, activity.phase]); // eslint-disable-line react-hooks/exhaustive-deps -- conv is read with the run, not a trigger
   // review I-6: the log is silent, so a new approval request is announced here (the resume-guard card included)
-  const approvals = useRef(0);
-  const onApprovals = useCallback((n: number) => { if (n > approvals.current) say("طلب ينتظر موافقتك"); approvals.current = n; }, [say]);
+  // m-2: by REQUEST id (ids are unique across conversations): a request is said once on this page, so returning to a conversation
+  // whose request still waits says nothing again; a new one there (or anywhere) is said
+  const announcedApprovals = useRef(new Set<string>());
+  const onApprovals = useCallback((ids: string[]) => {
+    const fresh = ids.filter((id) => !announcedApprovals.current.has(id));
+    fresh.forEach((id) => announcedApprovals.current.add(id));
+    if (fresh.length) say("طلب ينتظر موافقتك");
+  }, [say]);
   // B1: a picked search hit opens once its conversation is on screen
   useEffect(() => {
     if (!jump || basht.messages === null || engineKey !== jump.key) return;
@@ -755,8 +761,9 @@ export default function ChatScreen() {
     autoArchived, ownerArchived,
     busyElsewhere: threadsOn && !!threadHook.busyIn,
     searchWindow: bashtOn && basht.windowed,
-    // review M-5: the conversation could not be read (nothing on screen, an error from the engine/API): one retry
-    loadFailed: bashtOn && basht.gate === "open" && basht.messages !== null && basht.messages.length === 0 && !!basht.error,
+    // review M-5 / I-C: the conversation's HISTORY could not be read (nothing on screen): one retry. Only the history load sets
+    // loadError — a refused stop, send or poll in an empty conversation is the composer's error line, not this banner
+    loadFailed: bashtOn && basht.gate === "open" && basht.messages !== null && basht.messages.length === 0 && basht.loadError,
   }) : view.kind === "engine" && bashtOn && basht.windowed ? "searchWindow" : null;
   const bannerNode = banner === "locked" ? (
     <form className="card card-pad stack" onSubmit={unlock} style={{ gap: 10 }}>
@@ -831,7 +838,7 @@ export default function ChatScreen() {
                       <RunSteps steps={live.steps} />
                     </article>,
                   ] : [])]}
-                {bashtOn && basht.gate === "open" && <ApprovalInlineCard active={!!live} thread={threadsOn ? tid : undefined} onCount={onApprovals} />}
+                {bashtOn && basht.gate === "open" && <ApprovalInlineCard active={!!live} thread={threadsOn ? tid : undefined} onPending={onApprovals} />}
                 {claudeLive && (
                   <article className="bubble assistant streaming" aria-busy="true">
                     <span className="who"><BrandMark size="xs" />باشت</span>

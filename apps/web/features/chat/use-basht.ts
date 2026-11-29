@@ -97,6 +97,8 @@ export function useBashtConversation(enabled: boolean, key: string | null) {
   const [messages, setMessages] = useState<BashtMessage[] | null>(null);
   const [live, setLive] = useState<BashtLive | null>(null);
   const [error, setError] = useState("");
+  /** The history itself could not be read (review I-C): only load()'s failure sets it — never a refused stop, send or poll. */
+  const [loadError, setLoadError] = useState(false);
   // B1: rows paged in above the newest page (kept across refreshes), where the next older page comes from, a search-hit window
   const [olderRows, setOlderRows] = useState<BashtMessage[]>([]);
   const [older, setOlderState] = useState<Older>(null);
@@ -136,11 +138,12 @@ export function useBashtConversation(enabled: boolean, key: string | null) {
       setSessions(list); setMessages(page.messages); setWindowed(false);
       // older rows already paged in stay above; the cursor continues from them, else from this page
       if (!olderRowsRef.current.length) setOlder(olderOf(page));
+      setLoadError(false);
       if (!keepError) setError("");
     } catch (e) {
       if (!current()) return;
       if (e instanceof BashtError && e.code === "unauthorized") setGate("locked");
-      setMessages((m) => m ?? []); setError(errText(e));
+      setMessages((m) => m ?? []); setError(errText(e)); setLoadError(true);
     }
   }, [setOlder]);
 
@@ -197,7 +200,7 @@ export function useBashtConversation(enabled: boolean, key: string | null) {
     messagesRef.current = null; olderRowsRef.current = []; // a new conversation on screen: nothing to reconcile with
     viewGen.current++;
     windowedRef.current = false;
-    setMessages(null); setOlderRows([]); setOlder(null); setFocusId(null); setWindowed(false);
+    setMessages(null); setOlderRows([]); setOlder(null); setFocusId(null); setWindowed(false); setLoadError(false);
     void load(key);
     if (activeRun && key === APP_SESSION_KEY) void poll(activeRun);
     else setLive(null);
@@ -341,7 +344,7 @@ export function useBashtConversation(enabled: boolean, key: string | null) {
   // one array per real change of the history: a new array on every render would re-run the screen's scroll effect (e.g. on each
   // keystroke) and pull the owner back to the focused message while reading elsewhere
   const shown = useMemo(() => (messages === null ? null : olderRows.length ? mergeRows(olderRows, messages) : messages), [olderRows, messages]);
-  return { gate, sessions, messages: shown, live, error, unlock, recheck, send, waitRun, stop, refresh,
+  return { gate, sessions, messages: shown, live, error, loadError, unlock, recheck, send, waitRun, stop, refresh,
     retry, failedTurn, newConversation, resetting, loadEarlier, hasEarlier: older !== null, loadingOlder, jumpTo, focusId, focusReq, setFocusId, windowed, backToLatest, refreshMedia };
 }
 
@@ -374,6 +377,8 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [live, setLive] = useState<BashtLive | null>(null);
   const [error, setError] = useState("");
+  /** The history itself could not be read (review I-C): only load()'s failure sets it — never a refused stop, send or poll. */
+  const [loadError, setLoadError] = useState(false);
   /** «باشت يرد الآن في …», PER conversation (review I2): the conversation the engine said it is busy in (a tid, "legacy", or
    *  "other") when a send of THIS conversation was refused, until its next send. */
   const [busyMap, setBusyMap] = useState<Record<string, string | null>>({});
@@ -405,11 +410,12 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
       if (list) setSessions(list);
       setMessages(rows);
       if (!olderRowsRef.current.length) setEarlier(page.earlier);
+      setLoadError(false);
       if (!keepError) setError("");
     } catch (e) {
       if (!current()) return;
       if (e instanceof BashtError && e.code === "unauthorized") setGate("locked");
-      setMessages((m) => m ?? []); setError(errText(e));
+      setMessages((m) => m ?? []); setError(errText(e)); setLoadError(true);
     }
   }, [client]);
 
@@ -475,7 +481,7 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
   useEffect(() => {
     if (gate !== "open" || !tid) return;
     messagesRef.current = null; olderRowsRef.current = [];
-    setMessages(null); setOlderRows([]); setEarlier(null); setFocusId(null); setLive(null); setError("");
+    setMessages(null); setOlderRows([]); setEarlier(null); setFocusId(null); setLive(null); setError(""); setLoadError(false);
     void load(tid);
     const running = slots.runningIn();
     const run = running ? slots.get(running).activeRun : null;
@@ -725,7 +731,7 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
 
   const shown = useMemo(() => (messages === null ? null : olderRows.length ? mergeRows(olderRows, messages) : messages), [olderRows, messages]);
   return { gate, sessions, messages: shown, live,
-    error, unlock, recheck, send, waitRun, stop, refresh, retry, failedTurn: slot && !slot.activeRun ? slot.failedTurn : null,
+    error, loadError, unlock, recheck, send, waitRun, stop, refresh, retry, failedTurn: slot && !slot.activeRun ? slot.failedTurn : null,
     newConversation: async () => null as string | null, resetting, loadEarlier, hasEarlier: earlier !== null, loadingOlder, jumpTo, focusId, focusReq, setFocusId,
     windowed: false, backToLatest: refresh, refreshMedia, pending: pendingHere, sendNow, ignore, acting,
     busyIn: tid ? busyMap[tid] ?? null : null, clearBusy: () => { if (tid) setBusy(tid, null); }, resetLegacy, phaseTid,

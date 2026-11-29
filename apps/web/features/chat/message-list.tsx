@@ -45,9 +45,11 @@ const MessageList = forwardRef<MessageListHandle, MessageListProps>(function Mes
   const userUp = useRef(false);
   const [jump, setJump] = useState(false);
   const [newRows, setNewRows] = useState(0);
+  /** What the status region says now: the LATEST thing to say — a new announcement when the screen gives one, the jump's count
+   *  when it is tapped. It empties after 4 s and nothing said before is put back (review I-5, m-1: «اكتمل رد باشت» was repeated). */
   const [said, setSaid] = useState("");
-  // review I-5: «N رسائل جديدة» is said once; the next announcement (a reply starting, ending, an approval) must be heard again
-  useEffect(() => { setSaid(""); }, [announce]);
+  const heard = useRef(announce); // the announcement already on screen when the list mounted is not said again
+  useEffect(() => { if (announce === heard.current) return; heard.current = announce; setSaid(announce); }, [announce]);
   useEffect(() => { if (!said) return; const t = setTimeout(() => setSaid(""), 4000); return () => clearTimeout(t); }, [said]);
   const rowsRef = useRef(rows);
   const firstId = useRef<string | null>(null);
@@ -183,7 +185,7 @@ const MessageList = forwardRef<MessageListHandle, MessageListProps>(function Mes
           </button>
         )}
       </div>
-      <div className="sr-only" role="status">{said || announce}</div>
+      <div className="sr-only" role="status">{said}</div>
     </>
   );
 });
