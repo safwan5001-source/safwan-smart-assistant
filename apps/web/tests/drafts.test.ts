@@ -159,7 +159,7 @@ describe("restore, append, consume", () => {
     r.d.set("A", "أرسل هذا"); r.run();
     r.d.consume("A", "أرسل هذا");
     expect(r.d.get("A")).toBe("");
-    expect(stored(r.storage)).toBeNull(); // nothing left, the key is removed
+    expect(stored(r.storage)).toEqual({ v: 1, scopes: {} }); // nothing left (an empty document: a removed key means a wipe)
     r.d.set("A", "أولى ثم"); r.d.set("A", "أولى ثم ثانية");
     r.d.consume("A", "أولى ثم");
     expect(r.d.get("A")).toBe("ثانية");
@@ -178,6 +178,48 @@ describe("restore, append, consume", () => {
     expect(r.d.wipe()).toBe(true);
     expect(r.d.get("A")).toBe("");
     expect(r.storage.removeItem).toHaveBeenCalledWith(DRAFTS_KEY);
+  });
+});
+
+describe("review fixes (I-1, M-1, M-6)", () => {
+  it("I-1: a legacy draft kept under the old key «main» comes back under «legacy» (one key in both modes)", () => {
+    const storage = memStorage();
+    storage.m.set(DRAFTS_KEY, JSON.stringify({ v: 1, scopes: { [OWNER_A]: { main: { t: "من قبل", at: Date.UTC(2026, 10, 29, 8, 0) } } } }));
+    const r = rig({ storage });
+    expect(r.d.get("legacy")).toBe("من قبل");
+    expect(r.d.get("main")).toBe("");
+    r.d.flush();
+    expect(Object.keys(stored(storage).scopes[OWNER_A])).toEqual(["legacy"]);
+  });
+  it("I-1: the screen keys the legacy conversation «legacy» in both modes", () => {
+    const chat = src("features/chat/chat-screen.tsx");
+    expect(chat).toMatch(/const convKey = threadsOn \? tid : LEGACY_TID;/);
+    expect(chat).not.toMatch(/: "main";/);
+  });
+  it("M-1: a sign-out in another tab (the key removed) wipes this tab's drafts and nothing is written again", () => {
+    const storage = memStorage();
+    const r = rig({ storage });
+    r.d.set("A", "مسودة"); r.d.flush();
+    storage.m.delete(DRAFTS_KEY); // the other tab wiped
+    r.d.fromOtherTab();
+    expect(r.d.get("A")).toBe("");
+    r.d.set("A", "كتبت بعد الخروج"); r.d.flush(); r.run();
+    expect(storage.m.has(DRAFTS_KEY)).toBe(false);
+    r.scope(OWNER_B); // a new owner read: writing resumes for that scope
+    r.d.set("A", "مالك جديد"); r.d.flush();
+    expect(stored(storage).scopes[OWNER_B].A.t).toBe("مالك جديد");
+  });
+  it("M-1: emptying the last draft writes an empty document, never removes the key (removal means a wipe)", () => {
+    const r = rig(); r.d.set("A", "x"); r.d.flush(); r.d.consume("A", "x");
+    expect(stored(r.storage)).toEqual({ v: 1, scopes: {} });
+  });
+  it("M-6: expired drafts leave the device on the first read", () => {
+    const storage = memStorage();
+    const now = Date.UTC(2026, 10, 29, 9, 0);
+    storage.m.set(DRAFTS_KEY, JSON.stringify({ v: 1, scopes: { [OWNER_A]: { old: { t: "قديمة", at: now - 40 * 864e5 }, A: { t: "حديثة", at: now - 864e5 } } } }));
+    const r = rig({ storage });
+    r.d.get("A");
+    expect(Object.keys(stored(storage).scopes[OWNER_A])).toEqual(["A"]);
   });
 });
 

@@ -5,7 +5,7 @@
  */
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { anchorCorrection, countNew, createPositions, isAtBottom, jumpBehavior, jumpVisible, pickAnchor, STICK_PX } from "@/lib/chat-scroll";
+import { anchorCorrection, countNew, prependedCount, createPositions, isAtBottom, jumpBehavior, jumpVisible, pickAnchor, STICK_PX } from "@/lib/chat-scroll";
 
 const src = (p: string) => readFileSync(new URL("../" + p, import.meta.url), "utf8");
 
@@ -67,13 +67,24 @@ describe("«أحدث الرسائل»", () => {
     expect(countNew(3, 13, 14, true)).toBe(0);
     expect(countNew(1, 14, 12, false)).toBe(1);
   });
+  it("review I-4: an older page landing ABOVE is not «new» — only rows appended at the end count", () => {
+    expect(prependedCount(["m1", "m2", "m3", "m4"], "m3")).toBe(2);
+    expect(prependedCount(["m3", "m4"], "m3")).toBe(0);
+    expect(prependedCount(["m3", "m4"], null)).toBe(0);
+    expect(prependedCount(["m3", "m4"], "gone")).toBe(0);
+    expect(countNew(0, 50, 100, false, 50)).toBe(0); // 50 older rows, nothing new
+    expect(countNew(0, 50, 101, false, 50)).toBe(1); // and one reply at the end
+    const ml = src("features/chat/message-list.tsx");
+    expect(ml).toMatch(/const before = prependedCount\(ids, firstId\.current\)/);
+    expect(ml).toMatch(/countNew\(n, rowsRef\.current, rows, stick\.current, before\)/);
+  });
   it("instant over more than two screens or with reduced motion, smooth otherwise", () => {
     expect(jumpBehavior(1500, 700, false)).toBe("instant");
     expect(jumpBehavior(900, 700, false)).toBe("smooth");
     expect(jumpBehavior(900, 700, true)).toBe("instant");
   });
-  it("sits at the start side (right in RTL) above the composer, 44 px, glass", () => {
-    expect(src("features/chat/chat.css")).toMatch(/\.chat-jump \{ position: absolute; inset-block-end: 10px; inset-inline-start: 12px;[^}]*inline-size: 44px; block-size: 44px;/);
+  it("sits at the END side (left in RTL: the owner's bubbles are on the right — review M-4) above the composer, 44 px, glass", () => {
+    expect(src("features/chat/chat.css")).toMatch(/\.chat-jump \{ position: absolute; inset-block-end: 10px; inset-inline-end: 12px;[^}]*inline-size: 44px; block-size: 44px;/);
   });
 });
 
@@ -85,7 +96,7 @@ describe("announcements: the log is silent, one status region speaks", () => {
   });
   it("«باشت يكتب الرد» once when a reply starts, how it ended when it ends — never the streaming text", () => {
     const chat = src("features/chat/chat-screen.tsx");
-    expect(chat).toMatch(/if \(liveRun && liveRun !== lastRun\.current\) setAnnounce\("باشت يكتب الرد"\);/);
+    expect(chat).toMatch(/if \(liveRun && liveRun !== lastRun\.current\?\.id\) say\("باشت يكتب الرد"\);/);
     expect(chat).toMatch(/"أُوقف الرد" : activity\.phase === "reply_failed" \? "تعذّر رد باشت" : "اكتمل رد باشت"/);
     expect(chat).not.toMatch(/aria-live="polite" aria-label="رسائل المحادثة"/);
   });
@@ -105,3 +116,31 @@ describe("perf: the finished reply keeps the live reply's DOM", () => {
   });
 });
 
+
+describe("review fixes wired in the screen (behaviour: e2e/chat-ui/review.spec.mjs)", () => {
+  const chat = src("features/chat/chat-screen.tsx");
+  it("I-2: both hooks' stop() say whether the engine took it; a refused stop gives the button back", () => {
+    const hook = src("features/chat/use-basht.ts");
+    expect(hook.match(/const stop = useCallback\(async \(\): Promise<boolean>/g)?.length).toBe(2);
+    expect(hook.match(/setError\(errText\(e\)\); return false; \}/g)?.length).toBeGreaterThanOrEqual(2);
+    expect(chat).toMatch(/if \(!\(await basht\.stop\(\)\)\) \{ clearTimeout\(stopTimer\.current\); setStopping\(false\); \}/);
+    expect(chat).toMatch(/stopTimer\.current = setTimeout\(\(\) => setStopping\(false\), STOP_WAIT_MS\)/);
+  });
+  it("I-3: «ملف» has its own input, always kept on the device (never the photo path)", () => {
+    expect(chat).toMatch(/<PlusSheet open=[^\n]*file=\{filePicker\}/);
+    expect(chat).toMatch(/ref=\{filePicker\}[^>]*onChange=\{\(e\) => void addFiles\(e\.target\.files, \{ localOnly: true \}\)\}/);
+    expect(chat).toMatch(/if \(bashtOn && !localOnly\) \{ files = await pics\.take\(files\)/);
+  });
+  it("I-6: a rise in this conversation's pending approvals is announced", () => {
+    expect(chat).toMatch(/if \(n > approvals\.current\) say\("طلب ينتظر موافقتك"\)/);
+    expect(chat).toMatch(/<ApprovalInlineCard [^>]*onCount=\{onApprovals\}/);
+    expect(src("features/chat/approval-inline-card.tsx")).toMatch(/useEffect\(\(\) => \{ onCount\?\.\(count\); \}, \[count, onCount\]\)/);
+  });
+  it("M-3: only a reply that ended in the conversation on screen is announced", () => {
+    expect(chat).toMatch(/else if \(!liveRun && lastRun\.current && lastRun\.current\.conv === conv\)/);
+  });
+  it("M-5: a conversation that could not be read shows «تعذّر تحميل المحادثة» with one retry", () => {
+    expect(chat).toMatch(/loadFailed: bashtOn && basht\.gate === "open" && basht\.messages !== null && basht\.messages\.length === 0 && !!basht\.error/);
+    expect(chat).toMatch(/banner === "loadFailed" \? \(/);
+  });
+});

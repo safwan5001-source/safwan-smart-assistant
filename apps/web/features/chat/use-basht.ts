@@ -254,7 +254,8 @@ export function useBashtConversation(enabled: boolean, key: string | null) {
     waiters.set(id, (r) => { clearTimeout(t); resolve(r); });
   }), []);
 
-  const stop = useCallback(async () => { if (activeRun) { try { await bashtClient.stop(activeRun.id); wakePoll(); } catch (e) { setError(errText(e)); } } }, []);
+  /** «إيقاف»: true once the engine took the request (or nothing runs); false when it failed — the button must let the owner retry. */
+  const stop = useCallback(async (): Promise<boolean> => { if (activeRun) { try { await bashtClient.stop(activeRun.id); wakePoll(); } catch (e) { setError(errText(e)); return false; } } return true; }, []);
   // the old cursor goes too: «عرض الرسائل السابقة» waits for the refreshed page's own cursor (a request on the discarded one
   // would land rows before a gap that paging can never fill)
   const refresh = useCallback(() => { if (keyRef.current) { viewGen.current++; olderRowsRef.current = []; setOlderRows([]); setOlder(null); setFocusId(null); void load(keyRef.current); } }, [load, setOlder]);
@@ -674,10 +675,11 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
   }), []);
 
   /** «إيقاف»: the OPEN conversation's own run only. */
-  const stop = useCallback(async () => {
+  const stop = useCallback(async (): Promise<boolean> => {
     const t = tidRef.current;
     const run = t ? stopTargetFor(slots, t) : null;
-    if (run) { try { await client.stop(run.tid, run.id); wakePoll(); } catch (e) { setError(errText(e)); } }
+    if (run) { try { await client.stop(run.tid, run.id); wakePoll(); } catch (e) { setError(errText(e)); return false; } }
+    return true;
   }, [client, slots]);
   /** «إعادة المحاولة»: the OPEN conversation's own failed turn only (a new message with a new id: the earlier run really ended). */
   const retry = useCallback(async () => {

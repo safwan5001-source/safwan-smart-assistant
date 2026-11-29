@@ -13,7 +13,7 @@
  */
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import Icon from "@/components/icon";
-import { anchorCorrection, countNew, focusKey, focusTarget, isAtBottom, jumpBehavior, jumpVisible, newFocusScroll, nextScroll, pickAnchor, positions, type Anchor } from "@/lib/chat-scroll";
+import { anchorCorrection, countNew, prependedCount, focusKey, focusTarget, isAtBottom, jumpBehavior, jumpVisible, newFocusScroll, nextScroll, pickAnchor, positions, type Anchor } from "@/lib/chat-scroll";
 import { EarlierButton } from "./chat-extras";
 
 export type MessageListHandle = { toBottom: () => void };
@@ -46,7 +46,11 @@ const MessageList = forwardRef<MessageListHandle, MessageListProps>(function Mes
   const [jump, setJump] = useState(false);
   const [newRows, setNewRows] = useState(0);
   const [said, setSaid] = useState("");
+  // review I-5: «N رسائل جديدة» is said once; the next announcement (a reply starting, ending, an approval) must be heard again
+  useEffect(() => { setSaid(""); }, [announce]);
+  useEffect(() => { if (!said) return; const t = setTimeout(() => setSaid(""), 4000); return () => clearTimeout(t); }, [said]);
   const rowsRef = useRef(rows);
+  const firstId = useRef<string | null>(null);
 
   const capture = useCallback(() => {
     const el = log.current; if (!el) return;
@@ -97,6 +101,7 @@ const MessageList = forwardRef<MessageListHandle, MessageListProps>(function Mes
     stick.current = !p || p.atBottom;
     anchor.current = p?.anchor ?? null;
     restore.current = { key: listKey, sawLoading: false, at: Date.now() };
+    firstId.current = null;
     userUp.current = false; setNewRows(0); setJump(false); setSaid("");
     // never pending for long: past 3 s the reader's own scrolling counts again (a conversation that never shows its anchor)
     const t = setTimeout(() => { if (restore.current?.key === listKey) restore.current = null; }, 3000);
@@ -116,8 +121,11 @@ const MessageList = forwardRef<MessageListHandle, MessageListProps>(function Mes
   }, [settle]);
   // new rows while away: counted for «أحدث الرسائل»
   useEffect(() => {
-    setNewRows((n) => countNew(n, rowsRef.current, rows, stick.current));
+    const ids = [...(log.current?.querySelectorAll<HTMLElement>("article[id]") ?? [])].map((a) => a.id);
+    const before = prependedCount(ids, firstId.current); // an older page landed above: not «new»
+    setNewRows((n) => countNew(n, rowsRef.current, rows, stick.current, before));
     rowsRef.current = rows;
+    firstId.current = ids[0] ?? null;
   }, [rows]);
 
   // B1: a search hit is scrolled to ONCE, as soon as its message is on screen (lib/chat-scroll)

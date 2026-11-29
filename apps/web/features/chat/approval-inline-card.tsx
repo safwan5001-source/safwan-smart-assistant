@@ -10,7 +10,8 @@ import { ApprovalCard, useApprovals, useNow } from "@/features/notifications/app
 import { answerable } from "@/lib/basht-approvals";
 
 /** `thread` (independent conversations on): only the approvals raised in THIS conversation; absent = the legacy rule (the app's own). */
-export default function ApprovalInlineCard({ active, thread }: { active: boolean; thread?: string }) {
+/** `onCount` (B5, review I-6): how many requests of this conversation wait now — the screen announces a rise (the log is silent). */
+export default function ApprovalInlineCard({ active, thread, onCount }: { active: boolean; thread?: string; onCount?: (n: number) => void }) {
   const { view, approvals, refresh } = useApprovals(active ? 3000 : 20000);
   const now = useNow(1000);
   const mine = answerable(approvals, now, true, thread);
@@ -18,6 +19,8 @@ export default function ApprovalInlineCard({ active, thread }: { active: boolean
   const ids = mine.map((a) => a.id).join(",");
   // a new request must be seen: bring it into view at the bottom of the conversation
   useEffect(() => { if (ids) box.current?.scrollIntoView({ block: "end", behavior: "smooth" }); }, [ids]);
+  const count = mine.length;
+  useEffect(() => { onCount?.(count); }, [count, onCount]);
   if (view === "down" && active) {
     return <div className="approval-inline"><Notice tone="warn" role="status">اتصال باشت بالمحرك منقطع الآن؛ إن احتاج موافقتك فلن تظهر هنا حتى يعود الاتصال.</Notice></div>;
   }

@@ -135,11 +135,24 @@ export default function ChatScreen() {
   const abortRef = useRef<AbortController | null>(null);
   /** B5: «يوقف…» from the tap until the run has really ended (F1: the button answers at once). */
   const [stopping, setStopping] = useState(false);
+  const stopTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  /** «إيقاف الرد»: a refused stop request (review I-2: a 503) gives the button back at once, with the hook's error shown; a stop the
+   *  engine took but that does not end the run within STOP_WAIT_MS gives it back too, so the owner can try again. */
+  const STOP_WAIT_MS = 8000;
+  const stopReply = async () => {
+    setStopping(true);
+    clearTimeout(stopTimer.current);
+    stopTimer.current = setTimeout(() => setStopping(false), STOP_WAIT_MS);
+    if (!basht.live) { abortRef.current?.abort(); return; }
+    if (!(await basht.stop())) { clearTimeout(stopTimer.current); setStopping(false); }
+  };
+  useEffect(() => () => clearTimeout(stopTimer.current), []);
   const [notice, setNotice] = useState("");
   const [preview, setPreview] = useState<Preview | null>(null);
   const picker = useRef<HTMLInputElement>(null);
   const photoPicker = useRef<HTMLInputElement>(null); // B5 «+»: the photo library (images only)
   const cameraPicker = useRef<HTMLInputElement>(null); // B5 «+»: the camera
+  const filePicker = useRef<HTMLInputElement>(null); // B5 «+»: «ملف» — kept on this device only, pictures included
   const [plusOpen, setPlusOpen] = useState(false);
   const dictation = useDictation();
   const recorder = useVoiceRecorder();
@@ -174,8 +187,10 @@ export default function ChatScreen() {
   const threadEngine = threadsOn ? threadList.engine[tid] : undefined;
   const autoArchived = threadsOn && !!threadEngine && !threadEngine.unknown && threadEngine.archived;
   const ownerArchived = threadsOn && !!openThread?.archived;
-  /** The conversation the composer belongs to right now (one key, "main", for the legacy app). */
-  const convKey = threadsOn ? tid : "main";
+  /** The conversation the composer belongs to right now. The legacy conversation has ONE key in both modes (review I-1): before the
+   *  engine's capability is known the screen cannot tell the modes apart, and a draft (?draft=, early typing) must not land under a
+   *  key the composer stops reading once it is. */
+  const convKey = threadsOn ? tid : LEGACY_TID;
   const convKeyRef = useRef(convKey);
   convKeyRef.current = convKey;
   const busy = busyKeys.has(convKey);
@@ -293,13 +308,20 @@ export default function ChatScreen() {
   const loadEarlier = useCallback(() => { void loadRef.current(); }, []);
   // one hidden status region (message-list): «باشت يكتب الرد» once when a reply starts, how it ended — never the streaming text (A15)
   const [announce, setAnnounce] = useState("");
+  /** Says `text` in the status region; the same words again are said again (an invisible mark toggles, so the region changes). */
+  const say = useCallback((text: string) => setAnnounce((a) => (a.replace(/\u200b$/, "") === text && !a.endsWith("\u200b") ? text + "\u200b" : text)), []);
   const liveRun = view.kind === "main" ? basht.live?.runId ?? null : null;
-  const lastRun = useRef<string | null>(null);
+  const lastRun = useRef<{ id: string; conv: string } | null>(null);
   useEffect(() => {
-    if (liveRun && liveRun !== lastRun.current) setAnnounce("باشت يكتب الرد");
-    else if (!liveRun && lastRun.current) setAnnounce(activity.phase === "stopped" ? "أُوقف الرد" : activity.phase === "reply_failed" ? "تعذّر رد باشت" : "اكتمل رد باشت");
-    lastRun.current = liveRun;
-  }, [liveRun, activity.phase]);
+    const conv = view.kind === "main" ? convKey : "";
+    if (liveRun && liveRun !== lastRun.current?.id) say("باشت يكتب الرد");
+    // only a reply that ended HERE is announced; leaving the conversation is not «اكتمل» (review M-3)
+    else if (!liveRun && lastRun.current && lastRun.current.conv === conv) say(activity.phase === "stopped" ? "أُوقف الرد" : activity.phase === "reply_failed" ? "تعذّر رد باشت" : "اكتمل رد باشت");
+    lastRun.current = liveRun ? { id: liveRun, conv } : null;
+  }, [liveRun, activity.phase]); // eslint-disable-line react-hooks/exhaustive-deps -- conv is read with the run, not a trigger
+  // review I-6: the log is silent, so a new approval request is announced here (the resume-guard card included)
+  const approvals = useRef(0);
+  const onApprovals = useCallback((n: number) => { if (n > approvals.current) say("طلب ينتظر موافقتك"); approvals.current = n; }, [say]);
   // B1: a picked search hit opens once its conversation is on screen
   useEffect(() => {
     if (!jump || basht.messages === null || engineKey !== jump.key) return;
@@ -316,7 +338,7 @@ export default function ChatScreen() {
 
   /** The voice panel takes the microphone: a composer voice note still recording is cancelled (never kept running behind it). */
   /** The conversation a voice session was opened in: its turns go there even if another one is opened meanwhile (review I3, §3.6). */
-  const voiceKey = useRef<string>("main");
+  const voiceKey = useRef<string>(LEGACY_TID);
   const openVoice = (autostart = false) => { recorder.cancel(); voiceKey.current = convKeyRef.current; setVoiceAuto(autostart); setVoice(true); };
   const closeVoice = () => { setVoice(false); setVoiceAuto(false); };
   // B5: the draft stays with its conversation (lib/drafts); a switch writes it to the device at once
@@ -486,20 +508,22 @@ export default function ChatScreen() {
     if (await basht.unlock(code.trim())) { setCode(""); setNotice(""); } else setNotice("رمز الوصول غير صحيح أو تجاوزت عدد المحاولات.");
   };
 
-  const addFiles = async (list: FileList | null) => {
+  /** `localOnly` (review I-3): the «+» sheet's «ملف · يُحفظ على جهازك فقط» — whatever is picked, a picture included, is kept on this
+   *  device (Files library) and never goes to BASHT. */
+  const addFiles = async (list: FileList | null, { localOnly = false }: { localOnly?: boolean } = {}) => {
     if (!list?.length) return;
     let files = Array.from(list);
     // B2: with BASHT on, photos go to BASHT (prepared on this device); other files stay on the device as before
     const docsSoon = bashtOn && files.some((f) => !f.type.startsWith("image/"));
-    if (bashtOn) { files = await pics.take(files); if (!files.length) { for (const r of [picker, photoPicker, cameraPicker]) if (r.current) r.current.value = ""; return; } }
+    if (bashtOn && !localOnly) { files = await pics.take(files); if (!files.length) { for (const r of [picker, photoPicker, cameraPicker, filePicker]) if (r.current) r.current.value = ""; return; } }
     if (tooLarge(files)) { setNotice("الحد الأقصى لكل ملف 25 ميجابايت."); return; }
     try {
       const items = toLocalFiles(files);
       await putFiles(items);
       setAttachments((old) => [...old, ...items.map(({ id, name }) => ({ id, name }))]);
-      setNotice(docsSoon ? "إرسال المستندات إلى باشت قريبًا؛ حُفظ الملف على جهازك فقط (ملفاتي). الصور تُرسل." : "");
+      setNotice(localOnly ? "حُفظ على جهازك فقط (ملفاتي)؛ لا يُرسل إلى باشت." : docsSoon ? "إرسال المستندات إلى باشت قريبًا؛ حُفظ الملف على جهازك فقط (ملفاتي). الصور تُرسل." : "");
     } catch { setNotice("تعذر حفظ المرفق محلياً. قد تكون مساحة المتصفح ممتلئة."); }
-    finally { for (const r of [picker, photoPicker, cameraPicker]) if (r.current) r.current.value = ""; }
+    finally { for (const r of [picker, photoPicker, cameraPicker, filePicker]) if (r.current) r.current.value = ""; }
   };
   const openAttachment = async (a: Attachment) => {
     try {
@@ -725,6 +749,8 @@ export default function ChatScreen() {
     autoArchived, ownerArchived,
     busyElsewhere: threadsOn && !!threadHook.busyIn,
     searchWindow: bashtOn && basht.windowed,
+    // review M-5: the conversation could not be read (nothing on screen, an error from the engine/API): one retry
+    loadFailed: bashtOn && basht.gate === "open" && basht.messages !== null && basht.messages.length === 0 && !!basht.error,
   }) : view.kind === "engine" && bashtOn && basht.windowed ? "searchWindow" : null;
   const bannerNode = banner === "locked" ? (
     <form className="card card-pad stack" onSubmit={unlock} style={{ gap: 10 }}>
@@ -742,7 +768,11 @@ export default function ChatScreen() {
         void p.then(() => { setNotice(""); toast("استُعيدت المحادثة"); }, (e: unknown) => toast(e instanceof Error ? e.message : "تعذّرت الاستعادة", "error"));
       }} />
     ) : banner === "busyElsewhere" ? <BusyElsewhere title={busyTitle} onOpen={threadHook.busyIn !== "other" && threadHook.busyIn !== tid ? () => goThread(threadHook.busyIn!) : undefined} onDismiss={threadHook.clearBusy} />
-    : banner === "searchWindow" ? <WindowBanner onBack={basht.backToLatest} /> : null;
+    : banner === "searchWindow" ? <WindowBanner onBack={basht.backToLatest} />
+    : banner === "loadFailed" ? (
+      <div className="load-failed" role="alert"><span>تعذّر تحميل المحادثة.</span>
+        <button type="button" className="btn btn-sm" onClick={() => { refreshHealth(); basht.refresh(); }}>أعد المحاولة</button></div>
+    ) : null;
 
   return (
     <div className="page chat-page" ref={root}>
@@ -795,7 +825,7 @@ export default function ChatScreen() {
                       <RunSteps steps={live.steps} />
                     </article>,
                   ] : [])]}
-                {bashtOn && basht.gate === "open" && <ApprovalInlineCard active={!!live} thread={threadsOn ? tid : undefined} />}
+                {bashtOn && basht.gate === "open" && <ApprovalInlineCard active={!!live} thread={threadsOn ? tid : undefined} onCount={onApprovals} />}
                 {claudeLive && (
                   <article className="bubble assistant streaming" aria-busy="true">
                     <span className="who"><BrandMark size="xs" />باشت</span>
@@ -814,8 +844,9 @@ export default function ChatScreen() {
               <input ref={picker} type="file" multiple hidden aria-label="إضافة مرفقات من الجهاز" onChange={(e) => void addFiles(e.target.files)} />
               <input ref={photoPicker} type="file" accept="image/*" multiple hidden aria-label="اختيار صور" onChange={(e) => void addFiles(e.target.files)} />
               <input ref={cameraPicker} type="file" accept="image/*" capture="environment" hidden aria-label="التقاط صورة" onChange={(e) => void addFiles(e.target.files)} />
+              <input ref={filePicker} type="file" multiple hidden aria-label="ملف يُحفظ على جهازك فقط" onChange={(e) => void addFiles(e.target.files, { localOnly: true })} />
               <Composer conv={convKey} inputRef={input} onSend={() => void send()}
-                onStop={() => { setStopping(true); if (live) void basht.stop(); else abortRef.current?.abort(); }}
+                onStop={() => void stopReply()}
                 running={!!(live || claudeLive)} stopping={stopping} blocked={busy || autoArchived || ownerArchived}
                 hasAttachments={attachments.length > 0 || pics.images.length > 0} preparing={pics.preparing}
                 voice onVoice={() => { primeVoiceFromGesture(); openVoice(true); }}
@@ -849,7 +880,7 @@ export default function ChatScreen() {
         </div>
       </Modal>
 
-      <PlusSheet open={plusOpen && view.kind === "main"} onClose={() => setPlusOpen(false)} photos={photoPicker} camera={cameraPicker} file={picker}
+      <PlusSheet open={plusOpen && view.kind === "main"} onClose={() => setPlusOpen(false)} photos={photoPicker} camera={cameraPicker} file={filePicker}
         photoCount={pics.images.length} modelReadsImages={bashtOn ? modelReadsImages(model.state?.model.id, model.models) : null}
         onFill={(t) => { fillDraft(t); requestAnimationFrame(() => input.current?.focus()); }} />
       <ThreadActions open={actionsOpen} onClose={() => setActionsOpen(false)} title={title} refresh={() => { refreshHealth(); basht.refresh(); }}

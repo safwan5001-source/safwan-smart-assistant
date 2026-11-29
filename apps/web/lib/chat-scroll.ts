@@ -58,7 +58,11 @@ export const positions = createPositions();
 
 /** «أحدث الرسائل»: shown when the reader is more than a screen from the end, or new rows arrived while away from it. */
 export const jumpVisible = (gap: number, clientHeight: number, newRows: number) => gap > clientHeight || (newRows > 0 && gap > STICK_PX);
-/** New rows since the reader left the bottom (a count, never negative; reset at the bottom). */
-export const countNew = (prev: number, rowsBefore: number, rowsNow: number, atBottom: boolean) => (atBottom ? 0 : prev + Math.max(0, rowsNow - rowsBefore));
+/** New rows since the reader left the bottom (a count, never negative; reset at the bottom). `prepended`: rows that landed ABOVE
+ *  (an older page) — they are not new (review I-4). */
+export const countNew = (prev: number, rowsBefore: number, rowsNow: number, atBottom: boolean, prepended = 0) =>
+  (atBottom ? 0 : prev + Math.max(0, rowsNow - rowsBefore - prepended));
+/** How many rows landed before the one that was first (its index now; 0 when it is still first or gone). */
+export const prependedCount = (ids: string[], previousFirst: string | null) => (previousFirst ? Math.max(0, ids.indexOf(previousFirst)) : 0);
 /** The jump: instant over a long distance (a smooth scroll over a long log lags on a phone) or with reduced motion. */
 export const jumpBehavior = (gap: number, clientHeight: number, reducedMotion: boolean): "instant" | "smooth" => (reducedMotion || gap > 2 * clientHeight ? "instant" : "smooth");

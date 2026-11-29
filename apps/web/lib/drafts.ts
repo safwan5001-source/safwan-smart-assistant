@@ -97,6 +97,10 @@ export function createDrafts(deps: DraftsDeps) {
   let timer: unknown = null;
   let failed = false;
   let typingIn: string | null = null;
+  /** Another tab signed out (the key was removed under us): nothing more is written from this page until the owner's scope is read
+   *  again (review M-1: drafts must not come back after a sign-out elsewhere). */
+  let suspendedFor: string | null | undefined;
+  let pruned = false;
   const notify = () => { version++; listeners.forEach((l) => l()); };
   let lastScope: string | null = null;
   /** The current scope. Text typed in the first moment of the page, before the owner's scope was read (null), joins THAT owner's
@@ -109,10 +113,25 @@ export function createDrafts(deps: DraftsDeps) {
       for (const [k, t] of early) if (!m.get(k)) { m.set(k, t); schedule(sc, k); }
     }
     if (!sc && lastScope) mem.delete(MEM);
+    if (suspendedFor !== undefined && sc !== suspendedFor) suspendedFor = undefined; // the scope was read again
     lastScope = sc;
     return sc ?? MEM;
   };
-  const read = (): DraftDoc => { try { return parseDrafts(deps.storage()?.getItem(DRAFTS_KEY) ?? null, deps.now()); } catch { return { v: 1, scopes: {} }; } };
+  const read = (): DraftDoc => {
+    try {
+      const raw = deps.storage()?.getItem(DRAFTS_KEY) ?? null;
+      const doc = parseDrafts(raw, deps.now());
+      // review M-6: expired (or malformed) drafts leave the device the first time they are read, not only when something is written
+      if (!pruned && raw !== null) {
+        pruned = true;
+        const clean = serializeDrafts(doc);
+        if (clean !== raw) { try { deps.storage()?.setItem(DRAFTS_KEY, clean); } catch { /* read-only: harmless */ } }
+      }
+      return doc;
+    } catch { return { v: 1, scopes: {} }; }
+  };
+  /** The legacy conversation had the key "main" while the mode was not known (review I-1): it is "legacy" in both modes now. */
+  const LEGACY = "legacy";
 
   /** The scope's drafts, loaded from the device the first time this scope is used. */
   const scoped = (scope: string): Map<string, string> => {
@@ -123,6 +142,7 @@ export function createDrafts(deps: DraftsDeps) {
       const stored = read().scopes[scope] ?? {};
       const r = new Set<string>();
       for (const [k, e] of Object.entries(stored)) { m.set(k, e.t); r.add(k); }
+      if (m.has("main")) { if (!m.get(LEGACY)) { m.set(LEGACY, m.get("main")!); r.add(LEGACY); schedule(scope, LEGACY); } m.delete("main"); schedule(scope, "main"); }
       restored.set(scope, r);
     }
     mem.set(scope, m);
@@ -138,13 +158,15 @@ export function createDrafts(deps: DraftsDeps) {
     dirty.clear();
     if (!st) return;
     try {
-      if (Object.keys(doc.scopes).length) st.setItem(DRAFTS_KEY, serializeDrafts(doc)); else st.removeItem(DRAFTS_KEY);
+      // an empty document is written, never removed: a REMOVED key means a wipe (sign-out, «مسح البيانات») to the other tabs
+      st.setItem(DRAFTS_KEY, serializeDrafts(doc));
     } catch {
       if (!failed) { failed = true; deps.onFail?.(DRAFT_SAVE_FAILED); } // memory only from here; said once
     }
   };
   const schedule = (scope: string, conv: string, now = false) => {
     if (scope === MEM) return; // an unknown owner: never written to the device
+    if (suspendedFor !== undefined) return; // signed out in another tab
     let s = dirty.get(scope); if (!s) { s = new Set(); dirty.set(scope, s); }
     s.add(conv);
     if (now) { write(); return; }
@@ -195,6 +217,14 @@ export function createDrafts(deps: DraftsDeps) {
     typing(conv: string | null) { typingIn = conv; },
     /** Another tab changed the drafts: take over its text for every conversation not being typed in here. */
     fromOtherTab() {
+      // the key is gone (a sign-out or «مسح البيانات» in another tab): this tab forgets its drafts too and writes nothing more
+      let gone = false;
+      try { gone = deps.storage()?.getItem(DRAFTS_KEY) === null; } catch { /* unreadable: treat as present */ }
+      if (gone) {
+        if (timer !== null) { clearTimer(timer); timer = null; }
+        dirty.clear(); mem.clear(); restored.clear(); suspendedFor = deps.scope();
+        notify(); return;
+      }
       const scope = deps.scope(); if (!scope) return;
       const m = mem.get(scope); if (!m) return;
       const stored = read().scopes[scope] ?? {};

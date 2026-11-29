@@ -121,12 +121,13 @@
 .log-inner { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .log-top { block-size: 1px; flex-shrink: 0; }
 .chat-log .earlier-row { min-block-size: 44px; align-items: center; }
-/* «أحدث الرسائل»: a 44 px glass circle at the START side (right in RTL), above the composer, with the count of new rows */
+/* «أحدث الرسائل»: a 44 px glass circle at the END side (left in RTL — the owner's bubbles are on the right, review M-4), above the
+   composer, with the count of new rows */
 .jump-dock { position: relative; block-size: 0; z-index: var(--z-jump); }
-.chat-jump { position: absolute; inset-block-end: 10px; inset-inline-start: 12px; display: grid; place-items: center; inline-size: 44px; block-size: 44px; border-radius: 50%;
+.chat-jump { position: absolute; inset-block-end: 10px; inset-inline-end: 12px; display: grid; place-items: center; inline-size: 44px; block-size: 44px; border-radius: 50%;
   background: var(--glass-strong); -webkit-backdrop-filter: saturate(180%) blur(16px); backdrop-filter: saturate(180%) blur(16px); color: var(--accent);
   border: 1px solid var(--accent-border); box-shadow: var(--elev-float); animation: msg-in var(--t) var(--ease); }
-.jump-count { position: absolute; inset-block-start: -6px; inset-inline-end: -4px; min-inline-size: 20px; block-size: 20px; padding-inline: 5px; border-radius: 99px;
+.jump-count { position: absolute; inset-block-start: -6px; inset-inline-start: -4px; min-inline-size: 20px; block-size: 20px; padding-inline: 5px; border-radius: 99px;
   background: var(--primary); color: var(--on-primary); font-size: 11.5px; font-weight: 700; line-height: 20px; text-align: center; }
 @media (prefers-reduced-motion: reduce) { .chat-jump, .bubble { animation: none; } }
 
@@ -269,3 +270,7 @@
 @media (prefers-reduced-motion: reduce) { .chat-skel .skel { animation: none; } }
 /* the «غير مؤكدة» bubble (B4): the owner's bubble on a light surface, a dashed warning edge */
 .bubble.send-pending { border: 1.5px dashed var(--warn); background: var(--surface); }
+
+/* review M-5: «تعذّر تحميل المحادثة · أعد المحاولة» in the banner slot */
+.load-failed { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 6px 12px; border-radius: var(--radius); background: var(--danger-soft); color: var(--text); font-size: 14px; }
+.load-failed span { flex: 1 1 160px; }

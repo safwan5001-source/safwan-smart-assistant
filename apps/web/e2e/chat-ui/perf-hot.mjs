@@ -33,7 +33,7 @@ try {
   if ((await ctx.request.post(`${s.web}/api/auth/login/code`, { headers: h, data: { code: s.ownerCode, remember: true } })).status() !== 200) throw new Error("login");
   const mk = async (title, n) => { const t = (await (await ctx.request.post(`${s.web}/api/basht/threads`, { headers: h, data: { title } })).json()).thread.tid; if (n) s.engine.seed(t, historyRows(n)); return t; };
   for (let r = 0; r < RUNS; r++) {
-    const t50 = await mk(`خمسون رسالة ${r}`, 50), tLive = await mk(`بث ${r}`, 4);
+    await mk(`خمسون رسالة ${r}`, 50); const tLive = await mk(`بث ${r}`, 4);
     const page = await ctx.newPage();
     const cdp = await ctx.newCDPSession(page);
     await cdp.send("Performance.enable");
