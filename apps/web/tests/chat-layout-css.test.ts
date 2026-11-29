@@ -2,9 +2,10 @@ import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 
-// Source-contract test (WEAKER than the Playwright check in the batch-3 e2e: it reads CSS, it does not lay anything out). It pins the
+// Source-contract test (WEAKER than the Playwright check in e2e/chat-ui: it reads CSS, it does not lay anything out). It pins the
 // invariant that broke in review: the log must be the one flexible child of .chat-main, however many optional strips sit above it.
-const css = readFileSync(join(resolve(__dirname, ".."), "app/globals.css"), "utf8");
+// B5 (P2-B5-1): the conversation's rules moved from app/globals.css to features/chat/chat.css (loaded with the screen); same checks.
+const css = readFileSync(join(resolve(__dirname, ".."), "features/chat/chat.css"), "utf8");
 const rule = (sel: string) => [...css.matchAll(new RegExp("(?:^|\\n)" + sel.replace(/[.>*]/g, "\\$&") + "\\s*\\{([^}]*)\\}", "g"))].map((m) => m[1]).join(" ");
 
 describe("chat layout: the log is THE flexible row (review P1)", () => {

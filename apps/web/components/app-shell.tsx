@@ -15,7 +15,8 @@ import { LOGIN_PATH } from "@/lib/login-path";
 import LongPressLink from "./long-press-link";
 import { launchVoice as launch, TAB_VOICE_HINT } from "@/lib/voice-launch";
 
-export const OPEN_SEARCH_EVENT = "safwan:open-search";
+import { OPEN_SEARCH_EVENT } from "@/lib/search-event";
+export { OPEN_SEARCH_EVENT };
 
 export default function AppShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
@@ -46,7 +47,9 @@ function Shell({ children, pathname }: { children: ReactNode; pathname: string }
   }, []);
 
   return (
-    <div className="shell">
+    // B5 (D-B5-2): on a phone the conversation has its own header (features/chat/chat-header); the app's top bar is hidden there by
+    // CSS (below 900 px only) — never on any other route. The bottom navigation stays while the keyboard is closed.
+    <div className={"shell" + (isActive(pathname, "/chat") ? " route-chat" : "")}>
       <a className="skip-link" href="#main">تخطَّ إلى المحتوى</a>
       <aside className="sidebar" aria-label="القائمة الرئيسية">
         <Link href="/" className="brand" aria-label={BRAND.full + " — الرئيسية"}>

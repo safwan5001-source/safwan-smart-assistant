@@ -58,7 +58,9 @@ describe("U1: one conversation — the app is BASHT", () => {
   it("a down engine is re-checked automatically and by the conversation's refresh control", () => {
     const chat = src("features/chat/chat-screen.tsx");
     expect(chat).toMatch(/setInterval\(refreshHealth, 20_000\)/);
-    expect(chat).toMatch(/onClick=\{\(\) => \{ refreshHealth\(\); basht\.refresh\(\); \}\}/);
+    // B5: the refresh control moved from a header icon to «إجراءات هذه المحادثة» (the header's title opens it)
+    expect(chat).toMatch(/<ThreadActions [\s\S]*?refresh=\{\(\) => \{ refreshHealth\(\); basht\.refresh\(\); \}\}/);
+    expect(src("features/chat/thread-actions.tsx")).toMatch(/\{ label: "تحديث المحادثة", icon: "repeat", run: refresh \}/);
   });
 
   it("agent state follows BASHT (the engine), not Claude; an unreachable engine reads as offline, never as notes", () => {

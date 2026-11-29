@@ -17,7 +17,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import Icon from "@/components/icon";
 import Modal from "@/components/modal";
-import { AgentOrb, BrandMark, Empty, ListSkeleton, Notice } from "@/components/ui";
+import { BrandMark, Empty, ListSkeleton, Notice } from "@/components/ui";
 import { useDialogs } from "@/components/dialogs";
 import { aiReady, useAssistant } from "@/components/assistant-context";
 import { useHydrated, useMediaQuery, useStore, useStoreError } from "@/lib/hooks";
@@ -66,6 +66,12 @@ import { overlayHistory } from "@/lib/overlay-history";
 import { AGENT_STATE_TEXT, agentState, phaseForBrowser, phaseForQuick, setAgentPhase, useAgentActivity } from "@/lib/agent-activity";
 import type { BrowserRef } from "@/lib/domain";
 import { focusKey, focusTarget, newFocusScroll, nextScroll } from "@/lib/chat-scroll";
+import { pickBanner } from "@/lib/chat-banner";
+import { useNavHeight, useVisualViewport } from "@/lib/visual-viewport";
+import ChatHeader from "./chat-header";
+import BannerSlot from "./banner-slot";
+import ThreadActions from "./thread-actions";
+import "./chat.css";
 
 /** Tap-to-fill starters: they only put text in the composer; nothing is sent until the user presses send. */
 const STARTERS: { label: string; text: string }[] = [
@@ -85,11 +91,16 @@ export default function ChatScreen() {
   const { confirm, prompt, toast } = useDialogs();
   const { status, refresh: refreshHealth } = useAssistant();
   const desktop = useMediaQuery("(min-width: 900px)");
+  const root = useRef<HTMLDivElement>(null);
+  // B5: on a phone the conversation follows the visual viewport (the iOS keyboard); nothing changes without visualViewport
+  useVisualViewport(root, { enabled: hydrated && !desktop });
+  useNavHeight(root, hydrated && !desktop);
   const params = useSearchParams();
   const router = useRouter();
 
   const [view, setView] = useState<View>({ kind: "main" });
   const [sheet, setSheet] = useState(false);
+  const [actionsOpen, setActionsOpen] = useState(false); // B5: «إجراءات هذه المحادثة» (the header's title)
   const [voice, setVoice] = useState(false);
   const [voiceAuto, setVoiceAuto] = useState(false); // opened by a press that may start listening at once (lib/voice-launch)
   const [modelOpen, setModelOpen] = useState(false);
@@ -482,6 +493,11 @@ export default function ChatScreen() {
     } catch { setNotice("تعذر فتح المرفق. حاول إعادة فتح الصفحة."); }
   };
 
+  /** B5 the header's «محادثة جديدة»: with independent conversations (B4) a new conversation (never a reset); otherwise B1's reset. */
+  const newThread = async () => {
+    if (!threadsOn) { await startNew(); return; }
+    try { const t = await threadList.create(); goThread(t.tid); toast("بدأت محادثة جديدة"); } catch (e) { toast(e instanceof Error ? e.message : "تعذّر إنشاء المحادثة", "error"); }
+  };
   /** B1 «محادثة جديدة»: a fresh context for the app conversation; nothing is deleted and earlier messages stay readable above the divider. */
   const startNew = async () => {
     if (!(await confirm({ title: "بدء محادثة جديدة؟", message: "يبدأ باشت سياقًا جديدًا لمحادثة التطبيق. لا يُحذف شيء: الرسائل السابقة تبقى قابلة للقراءة أعلى الخط الفاصل.", confirmLabel: "محادثة جديدة" }))) return;
@@ -671,24 +687,49 @@ export default function ChatScreen() {
   const busyTitle = threadsOn && threadHook.busyIn && threadHook.busyIn !== "other" ? threadList.byTid(threadHook.busyIn)?.title ?? (threadHook.busyIn === LEGACY_TID ? LEGACY_TITLE : null) : null;
   const sub = live ? (live.text ? "يكتب الرد…" : "يفكّر…") : view.kind === "main" ? AGENT_STATE_TEXT[agent].label + (modelLine && agent !== "offline" ? " · " + modelLine : "") : view.kind === "engine" ? "للقراءة فقط" : "أرشيف محلي · للقراءة";
 
+  // B5: ONE banner under the header, by a fixed priority (lib/chat-banner)
+  const lockedForm = view.kind === "main" && bashtOn && basht.gate === "locked" && auth && !auth.owner_auth;
+  const banner = view.kind === "main" ? pickBanner({
+    locked: !!lockedForm,
+    offline: bashtOn && basht.gate !== "locked" && !engineUp && status.server !== "checking",
+    notConfigured: !bashtOn && !claudeOn && status.server !== "checking",
+    autoArchived, ownerArchived,
+    busyElsewhere: threadsOn && !!threadHook.busyIn,
+    searchWindow: bashtOn && basht.windowed,
+  }) : view.kind === "engine" && bashtOn && basht.windowed ? "searchWindow" : null;
+  const bannerNode = banner === "locked" ? (
+    <form className="card card-pad stack" onSubmit={unlock} style={{ gap: 10 }}>
+      <div className="row"><BrandMark size="sm" /><strong>افتح جلسة باشت</strong></div>
+      <small className="muted">محادثة باشت بصلاحيات المالك: أدخل رمز وصول المالك مرة واحدة على هذا الجهاز.</small>
+      <div className="row"><input className="input" type="password" autoComplete="current-password" aria-label="رمز وصول المالك" placeholder="رمز وصول المالك" value={code} onChange={(e) => setCode(e.target.value)} style={{ flex: 1 }} />
+        <button className="btn btn-primary" type="submit">فتح</button></div>
+    </form>
+  ) : banner === "offline" ? <Notice tone="warn" role="status">باشت غير متصل الآن. لن تُرسل الرسائل حتى يعود الاتصال؛ الأوامر السريعة تعمل على جهازك.</Notice>
+    : banner === "notConfigured" ? <Notice tone="info" role="status">لم يُفعَّل محرك باشت على الخادم بعد. الأوامر السريعة تعمل على جهازك، ولن تُرسل الرسائل الأخرى.</Notice>
+    : banner === "autoArchived" || banner === "ownerArchived" ? (
+      <ArchivedBanner kind={autoArchived ? "auto" : "owner"} busy={threadList.busy} onRestore={() => {
+        const t = openThread;
+        const p = autoArchived ? threadList.restoreEngine(tid) : t ? threadList.archive(t, false) : Promise.resolve(null);
+        void p.then(() => { setNotice(""); toast("استُعيدت المحادثة"); }, (e: unknown) => toast(e instanceof Error ? e.message : "تعذّرت الاستعادة", "error"));
+      }} />
+    ) : banner === "busyElsewhere" ? <BusyElsewhere title={busyTitle} onOpen={threadHook.busyIn !== "other" && threadHook.busyIn !== tid ? () => goThread(threadHook.busyIn!) : undefined} onDismiss={threadHook.clearBusy} />
+    : banner === "searchWindow" ? <WindowBanner onBack={basht.backToLatest} /> : null;
+
   return (
-    <div className="page">
-      <h1 className="sr-only">باشت</h1>
+    <div className="page chat-page" ref={root}>
       {storageError && <Notice tone="warn" role="alert">{storageError}</Notice>}
       <div className="chat">
         <aside className="chat-side" aria-label="المحادثات">{desktop && list}</aside>
         <section className="chat-main" aria-label="المحادثة الحالية">
-          <div className="chat-head">
-            {!desktop && <button className="icon-btn mobile-only" onClick={() => setSheet(true)} aria-label="المحادثات والأرشيف" aria-haspopup="dialog"><Icon name="menu" size={21} /></button>}
-            <div className="chat-agent">
-              <AgentOrb state={agent} size="sm" />
-              <span className="grow"><span className="who-name">{title}</span><small role="status">{sub}</small>
-</span>
-            </div>
-            {view.kind !== "archive" && bashtOn && <button className="icon-btn" onClick={() => { refreshHealth(); basht.refresh(); }} aria-label="تحديث المحادثة"><Icon name="repeat" size={20} /></button>}
-            {view.kind === "main" && model.supported && <button className="icon-btn" onClick={() => { setModelOpen(true); void model.reload(); }} aria-label="النموذج والقدرات" aria-haspopup="dialog"><Icon name="spark" size={20} /></button>}
-            {view.kind === "main" && <button className="icon-btn" onClick={() => { primeVoiceFromGesture(); openVoice(true); }} aria-label="محادثة صوتية بالتناوب مع باشت — يبدأ الاستماع فورًا" title="محادثة صوتية: يبدأ الاستماع فورًا (أو اضغط مطولًا على زر باشت في الأسفل)"><Icon name="wave" size={21} /></button>}
-          </div>
+          <ChatHeader title={title} status={sub} tone={live ? "live" : view.kind === "main" ? AGENT_STATE_TEXT[agent].tone : "muted"}
+            onOpenThreads={desktop ? undefined : () => setSheet(true)}
+            onOpenActions={view.kind !== "archive" && bashtOn ? () => setActionsOpen(true) : undefined}
+            extra={<>
+              {view.kind === "main" && model.supported && <button className="icon-btn" onClick={() => { setModelOpen(true); void model.reload(); }} aria-label="النموذج والقدرات" aria-haspopup="dialog"><Icon name="spark" size={20} /></button>}
+              {view.kind === "main" && <button className="icon-btn" onClick={() => { primeVoiceFromGesture(); openVoice(true); }} aria-label="محادثة صوتية بالتناوب مع باشت — يبدأ الاستماع فورًا" title="محادثة صوتية: يبدأ الاستماع فورًا (أو اضغط مطولًا على زر باشت في الأسفل)"><Icon name="wave" size={21} /></button>}
+            </>}
+            onNewThread={view.kind === "main" && bashtOn && basht.gate === "open" ? () => void newThread() : undefined} newDisabled={threadsOn ? threadList.busy : basht.resetting || !!basht.live} />
+          <BannerSlot kind={banner}>{bannerNode}</BannerSlot>
 
           {view.kind === "main" && !live && head.executed && (
             <div className="model-exec" role="note" data-differs={head.differs ? "true" : undefined}
@@ -696,30 +737,7 @@ export default function ChatScreen() {
               {head.differs ? <><span aria-hidden="true">↪ </span>نُفّذ بنموذج آخر: <bdi>{head.executed}</bdi>{head.selected ? <> بدلًا من <bdi>{head.selected}</bdi></> : null}{head.reason ? ` · ${head.reason}` : ""}</> : <>آخر رد نفّذه: <bdi>{head.executed}</bdi></>}
             </div>
           )}
-          {view.kind === "main" && bashtOn && basht.gate === "locked" && auth && !auth.owner_auth && (
-            <form className="card card-pad stack" onSubmit={unlock} style={{ marginBlockEnd: 8, gap: 10 }}>
-              <div className="row"><BrandMark size="sm" /><strong>افتح جلسة باشت</strong></div>
-              <small className="muted">محادثة باشت بصلاحيات المالك: أدخل رمز وصول المالك مرة واحدة على هذا الجهاز.</small>
-              <div className="row"><input className="input" type="password" autoComplete="current-password" aria-label="رمز وصول المالك" placeholder="رمز وصول المالك" value={code} onChange={(e) => setCode(e.target.value)} style={{ flex: 1 }} />
-                <button className="btn btn-primary" type="submit">فتح</button></div>
-            </form>
-          )}
-          {view.kind === "main" && bashtOn && basht.gate !== "locked" && !engineUp && status.server !== "checking" && (
-            <Notice tone="warn" role="status">باشت غير متصل الآن. لن تُرسل الرسائل حتى يعود الاتصال؛ الأوامر السريعة تعمل على جهازك.</Notice>
-          )}
-          {view.kind === "main" && !bashtOn && !claudeOn && status.server !== "checking" && (
-            <Notice tone="info" role="status">لم يُفعَّل محرك باشت على الخادم بعد. الأوامر السريعة تعمل على جهازك، ولن تُرسل الرسائل الأخرى.</Notice>
-          )}
-
-          {view.kind === "main" && (autoArchived || ownerArchived) && (
-            <ArchivedBanner kind={autoArchived ? "auto" : "owner"} busy={threadList.busy} onRestore={() => {
-              const t = openThread;
-              const p = autoArchived ? threadList.restoreEngine(tid) : t ? threadList.archive(t, false) : Promise.resolve(null);
-              void p.then(() => { setNotice(""); toast("استُعيدت المحادثة"); }, (e: unknown) => toast(e instanceof Error ? e.message : "تعذّرت الاستعادة", "error"));
-            }} />
-          )}
           <div className="chat-log" ref={log} onScroll={onLogScroll} role="log" aria-live="polite" aria-label="رسائل المحادثة">
-            {view.kind !== "archive" && bashtOn && basht.windowed && <WindowBanner onBack={basht.backToLatest} />}
             {view.kind !== "archive" && bashtOn && basht.hasEarlier && basht.messages !== null && <EarlierButton onClick={() => void basht.loadEarlier()} busy={basht.loadingOlder} />}
             {view.kind === "main" && (
               <>
@@ -766,7 +784,6 @@ export default function ChatScreen() {
           {view.kind === "main" ? (
             <div className="composer">
               <input ref={picker} type="file" multiple hidden aria-label="إضافة مرفقات من الجهاز" onChange={(e) => void addFiles(e.target.files)} />
-              {threadsOn && threadHook.busyIn && <BusyElsewhere title={busyTitle} onOpen={threadHook.busyIn !== "other" && threadHook.busyIn !== tid ? () => goThread(threadHook.busyIn!) : undefined} onDismiss={threadHook.clearBusy} />}
               {bashtOn && basht.failedTurn && !live && <RetryBar text={basht.failedTurn.text} images={basht.failedTurn.images} disabled={busy || !ready} onRetry={() => void basht.retry()} />}
               <ComposerImages images={pics.images} preparing={pics.preparing} onRemove={pics.remove} submitting={pics.submitting}
                 modelReads={modelReadsImages(model.state?.model.id, model.models)} modelName={model.state?.model.id ? replyModelName(null, model.state.model.id, model.models) : ""} />
@@ -819,6 +836,9 @@ export default function ChatScreen() {
           <div style={{ overflowY: "auto", display: "grid", alignContent: "start", gap: 8 }}>{list}</div>
         </div>
       </Modal>
+
+      <ThreadActions open={actionsOpen} onClose={() => setActionsOpen(false)} title={title} refresh={() => { refreshHealth(); basht.refresh(); }}
+        thread={threadsOn && view.kind === "main" ? openThread ?? null : null} list={threadsOn ? threadList : null} onOpen={goThread} onResetLegacy={threadHook.resetLegacy} />
 
       <Modal open={modelOpen} onClose={() => setModelOpen(false)} label="النموذج والقدرات" variant="sheet">
         <ModelPanel models={model.models} state={model.state} busy={model.busy} error={model.error}
