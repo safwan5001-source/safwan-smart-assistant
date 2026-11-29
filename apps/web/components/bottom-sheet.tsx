@@ -13,7 +13,7 @@ import Modal from "./modal";
 export const DRAG_CLOSE_PX = 80;
 
 export default function BottomSheet({ open, onClose, label, title, subtitle, size = "medium", className = "", children }: {
-  open: boolean; onClose: () => void; label: string; title: ReactNode; subtitle?: ReactNode; size?: "medium" | "large"; className?: string; children: ReactNode;
+  open: boolean; onClose: () => void; label: string; title: ReactNode; subtitle?: ReactNode; size?: "medium" | "large"; className?: string; children?: ReactNode;
 }) {
   const id = useId();
   const box = useRef<HTMLDivElement>(null);

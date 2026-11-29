@@ -85,7 +85,7 @@ describe("tiles and quick commands, rendered", () => {
 
 describe("the bottom sheet", () => {
   it("a grip, a title, a close button; closing by drag needs a real pull", () => {
-    const h = renderToStaticMarkup(createElement(BottomSheet, { open: true, onClose: () => {}, label: "ورقة", title: "عنوان", subtitle: "سطر", children: "محتوى" }));
+    const h = renderToStaticMarkup(createElement(BottomSheet, { open: true, onClose: () => {}, label: "ورقة", title: "عنوان", subtitle: "سطر" }, "محتوى"));
     expect(h).toContain('class="bottom-dialog"');
     expect(h).toContain('class="bsheet-grip" aria-hidden="true"');
     expect(h).toContain('aria-label="إغلاق"');
