@@ -58,10 +58,12 @@ export const BASHT_ERROR_TEXT: Record<string, string> = {
   too_large: "الحجم أكبر من الحد المسموح (التسجيل الصوتي حتى 3 دقائق).", unsupported: "نوع الملف غير مدعوم للعرض.",
   not_found: "المحادثة غير متاحة.", bad_request: "طلب غير صالح.", unavailable: "تعذّر الوصول إلى محرك باشت الآن.", network: "انقطع الاتصال بالخادم.",
   timeout: "تأخّر الرد طويلًا فأُوقف الطلب. أعد المحاولة.",
+  // B4-sec M-7: «محادثة جديدة» of an older app while independent conversations are on (nothing was reset)
+  use_legacy_reset: "المحادثات المستقلة مفعّلة الآن: ابدأ محادثة جديدة من قائمة المحادثات، وأعد ضبط المحادثة الأساسية من قائمتها. حدّث الصفحة.",
 };
 export const bashtErrorText = (code: string) => BASHT_ERROR_TEXT[code] ?? BASHT_ERROR_TEXT.unavailable;
 /** The engine answered and DID NOT take the request (validation, auth, limits, busy). A network error, a timeout or a 5xx may have reached it. */
-const REFUSAL_CODES = new Set(["bad_request", "unauthorized", "forbidden", "disabled", "rate_limited", "busy", "too_many_images", "image_too_large", "images_too_large", "unsupported_image", "too_large", "unsupported"]);
+const REFUSAL_CODES = new Set(["bad_request", "unauthorized", "forbidden", "disabled", "rate_limited", "busy", "use_legacy_reset", "too_many_images", "image_too_large", "images_too_large", "unsupported_image", "too_large", "unsupported"]);
 
 /**
  * Why BASHT's engine voice is unavailable (`reason` of a voice error / voice-status). A fixed list identical to the shared contract

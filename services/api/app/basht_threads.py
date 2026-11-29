@@ -136,6 +136,16 @@ _state_lock = threading.Lock()
 _state_cache: dict[tuple[UUID, str], tuple[float, dict]] = {}
 
 
+def forget_state(account: UUID, *tids: str | None) -> None:
+    """PR #72 (Codex P2): drop the cached engine state (/state, 15 s) of these conversations of this account. Called whenever a
+    send or resend of the account was dispatched or refused as busy: a cached "idle" read before that moment must never be served
+    after it (the M-5 follower would stop on it while the run goes on)."""
+    with _state_lock:
+        for tid in tids:
+            if tid:
+                _state_cache.pop((account, tid), None)
+
+
 def reset_caches() -> None:
     with _state_lock:
         _state_cache.clear()
@@ -359,9 +369,30 @@ def default_title(now: datetime | None = None) -> str:
     return f"محادثة · {d.day} {_MONTHS[d.month - 1]}"
 
 
+# B4-sec M-3 / m-2: characters that show nothing on their own. Default_Ignorable_Code_Point (Unicode DerivedCoreProperties: soft
+# hyphen, joiners, bidi marks and isolates, variation selectors, Hangul fillers, tags…; Python's unicodedata has no such property,
+# so its ranges are listed), plus the Braille blank U+2800. Combining marks (Mn, Me), format (Cf) and whitespace are checked by
+# category. apps/web/server/basht-threads.ts applies the same rule with \p{Default_Ignorable_Code_Point}.
+_DEFAULT_IGNORABLE = ((0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F),
+                      (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x206F), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF),
+                      (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF))
+_BLANK = frozenset((0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800))
+
+
+def visible_char(ch: str) -> bool:
+    o = ord(ch)
+    if ch.isspace() or o in _BLANK or unicodedata.category(ch) in ("Cc", "Cf", "Mn", "Me"):
+        return False
+    return not any(a <= o <= b for a, b in _DEFAULT_IGNORABLE)
+
+
 def clean_title(v: str) -> str:
+    """Stored as typed (whitespace runs collapsed). Refused: empty, over 80, control characters, and (B4-sec M-3, m-2) a title with
+    nothing visible in it: at least one character must show (see visible_char)."""
     t = " ".join(v.split())
     if not 1 <= len(t) <= 80 or any(unicodedata.category(ch) == "Cc" for ch in t):
+        raise _no(400, "bad_request", reason="bad_title")
+    if not any(visible_char(ch) for ch in t):
         raise _no(400, "bad_request", reason="bad_title")
     return t
 
@@ -369,9 +400,19 @@ def clean_title(v: str) -> str:
 # ── the engine ───────────────────────────────────────────────────────────────────────────────────────────────────────────────
 @dataclass(frozen=True)
 class Answer:
-    """One engine answer: the HTTP status and the JSON body; status None = no HTTP answer at all (timeout, reset, refused)."""
+    """One engine answer: the HTTP status and the JSON body; status None = no HTTP answer at all (timeout, reset, refused).
+    `refused` (B4-sec I-1): the TCP connection itself was refused (ECONNREFUSED at connect): not one byte of the request was sent."""
     status: int | None
     body: Any
+    refused: bool = False
+
+
+def _connect_refused(e: BaseException) -> bool:
+    """ECONNREFUSED, which TCP reports only for a connection attempt that never got established (the peer answered the SYN with
+    a reset): nothing of the request can have been written. A reset, a timeout or a broken pipe AFTER connecting is never this.
+    urllib wraps the socket error in URLError(reason); http.client opens the connection lazily, inside the request."""
+    reason = e.reason if isinstance(e, URLError) and not isinstance(e, HTTPError) else e
+    return isinstance(reason, ConnectionRefusedError)
 
 
 def engine_json(method: str, path: str, body: dict | None = None, *, timeout: float = READ_TIMEOUT, deadline: float | None = None) -> Answer:
@@ -402,8 +443,8 @@ def engine_json(method: str, path: str, body: dict | None = None, *, timeout: fl
         except Exception:  # noqa: BLE001 - an unreadable error body is still that status
             raw = b""
         status = e.code
-    except (URLError, TimeoutError, OSError, ValueError):
-        return Answer(None, None)
+    except (URLError, TimeoutError, OSError, ValueError) as e:
+        return Answer(None, None, refused=_connect_refused(e))
     if len(raw) > bc.MAX_BYTES:
         return Answer(status, None)
     try:
@@ -456,6 +497,10 @@ def classify_send(a: Answer, client_msg_id: str, tid: str) -> Outcome:
     """THE send classification (plan §3.3 N7 + the engine's closed list). Accepted only for a well-formed 202 for exactly this id
     and thread; a definite refusal only for a code AND status of the closed list; EVERYTHING else is unknown."""
     j = a.body if isinstance(a.body, dict) else {}
+    if a.status is None and a.refused:
+        # B4-sec I-1: the engine could not even be connected to (a deploy or restart window): nothing was written, so this is the
+        # engine's own definite refusal `not_written` (resendable as a NEW send), never `unknown`
+        return Outcome("rejected", refusal="not_written", extra={"reason": "connect_refused"})
     if a.status == 202:
         boot, sha = j.get("boot"), j.get("sessionSha256")
         if (j.get("ok") is True and j.get("runId") == client_msg_id and j.get("thread") == tid and j.get("ack") in ACKS
@@ -486,7 +531,9 @@ def classify_send(a: Answer, client_msg_id: str, tid: str) -> Outcome:
 # ── message checks (before anything is reserved: a refusal here leaves no row) ─────────────────────────────────────────────
 class ImageIn(BaseModel):
     mime: str = Field(min_length=1, max_length=40)
-    data: str = Field(min_length=4, max_length=9_000_000)
+    # B4-sec M-1: bounded by the route's body limit (19 MiB), not below it: a photo over the per-image limit is refused by
+    # check_message as 413 too_large (image_too_large), a definite refusal, never as a 422
+    data: str = Field(min_length=4, max_length=MAX_SEND_BODY)
 
 
 def command_refusal(text: str) -> bool:
@@ -937,12 +984,16 @@ def send(body: SendBody, settings: Settings = Depends(get_settings), call: Servi
             bt = _in_flight(conn, k)
             if bt is not None:
                 _audit("send", t.kind, status="busy")
+                forget_state(account, tid, bt)
                 raise _no(409, "busy", busy_thread=bt)
             if not bc._allow_send(time.monotonic()):  # noqa: SLF001 - the shared 20/min of every send path
                 raise _no(429, "rate_limited")
             _hook("before_reserve")
-            # updated_at = the real reservation time (round-2 M-g; now() would be this transaction's start): the stale bound counts from it
-            r = conn.execute("INSERT INTO basht_sends (account_id, client_msg_id, thread_id, body_sha256, updated_at) VALUES (%s, %s, %s, %s, clock_timestamp()) "
+            # updated_at = the real reservation time (round-2 M-g; now() would be this transaction's start): the stale bound counts from it.
+            # created_at too (B4-sec m-4): reservations are made one at a time under LOCK_SEND, so the real time orders them as they were
+            # made, which _session_before relies on; a transaction's start could be earlier than another's reservation it waited for
+            r = conn.execute("INSERT INTO basht_sends (account_id, client_msg_id, thread_id, body_sha256, created_at, updated_at) "
+                             "VALUES (%s, %s, %s, %s, clock_timestamp(), clock_timestamp()) "
                              "ON CONFLICT DO NOTHING RETURNING client_msg_id", (account, k, t.id, digest)).fetchone()
             if r is None:  # a concurrent identical send won the insert, or the id belongs to another account
                 s = _get_send(conn, k)
@@ -953,6 +1004,7 @@ def send(body: SendBody, settings: Settings = Depends(get_settings), call: Servi
         _hook("after_reserve")
         answer = engine_json("POST", f"/threads/{tid}/send", _engine_send_body(body, str(k)), timeout=SEND_TIMEOUT, deadline=SEND_DEADLINE)
         o = classify_send(answer, str(k), tid)
+        forget_state(account, tid, (o.extra or {}).get("busy_thread"))  # dispatched (or refused): the cached state is old news
         s = _record_safely(conn, account, k, o, from_states=("reserved",), attempt=1)  # never a 503 for a call that happened
     _audit("send", t.kind, status=o.state, refusal=o.refusal)
     extra = {k2: v for k2, v in (o.extra or {}).items() if k2 in ("busy_thread", "retry_after_ms", "reason", "ack")}
@@ -1032,6 +1084,21 @@ def _reconcile(conn: psycopg.Connection, account: UUID, tid: str, s: Send) -> bo
     return False
 
 
+def _session_before(conn: psycopg.Connection, t: Thread, s: Send) -> bytes | None:
+    """B4-sec I-1: the engine session that `s` was sent into, when the API never learnt it (no answer: only an ACCEPTED send stores
+    one). It is the session of this conversation's most recent send ACCEPTED BEFORE `s` was reserved (under RLS, inside _scoped).
+    The engine's resend route compares it with the conversation's CURRENT session: unchanged = the session `s` would have landed in
+    (its reconciliation is then conclusive); reset or replaced since = it still refuses (session_changed).
+    Only a first dispatch of its own id (attempt 1, not a successor) is used: its answer came within SEND_DEADLINE of its reservation,
+    and `s` could only be reserved after that (one dispatch in flight per account; a stale one is older than RESERVE_STALE). A
+    same-id resend or a successor keeps the ORIGINAL created_at, so its session may have been read after `s`, possibly after a reset
+    that `s` predates: never used. No such send: None (the engine then refuses, as before)."""
+    r = conn.execute("SELECT engine_session_sha256 FROM basht_sends WHERE thread_id = %s AND client_msg_id <> %s AND created_at <= %s "
+                     "AND engine_session_sha256 IS NOT NULL AND attempt = 1 AND supersedes IS NULL ORDER BY created_at DESC LIMIT 1",
+                     (t.id, s.client_msg_id, s.created_at)).fetchone()
+    return bytes(r[0]) if r else None
+
+
 @router.post("/sends/resend")
 def resend(body: SendBody, settings: Settings = Depends(get_settings), call: ServiceCall = Depends(gate_media)):
     """The owner's «أرسل الآن» button ONLY (never automatic), within 24 h, never after a final refusal (plan §4, review I-1/I-2):
@@ -1078,6 +1145,7 @@ def resend(body: SendBody, settings: Settings = Depends(get_settings), call: Ser
                 raise _no(409, "thread_archived")
             bt = _in_flight(conn, k)
             if bt is not None:
+                forget_state(account, tid, bt)
                 raise _no(409, "busy", busy_thread=bt)
             if not bc._allow_send(time.monotonic()):  # noqa: SLF001 - Codex P2 (80bc2ae): a resend spends the same shared 20/min
                 raise _no(429, "rate_limited")
@@ -1095,6 +1163,7 @@ def resend(body: SendBody, settings: Settings = Depends(get_settings), call: Ser
                         attempt = 1
                     else:
                         k2 = None
+                        session = s.engine_session_sha256 or _session_before(conn, t, s)
                         attempt = conn.execute("UPDATE basht_sends SET state = 'reserved', attempt = attempt + 1, updated_at = clock_timestamp() "
                                                "WHERE client_msg_id = %s RETURNING attempt", (k,)).fetchone()[0]
             except psycopg.errors.CheckViolation as e:
@@ -1107,16 +1176,17 @@ def resend(body: SendBody, settings: Settings = Depends(get_settings), call: Ser
         if k2 is not None:
             a = engine_json("POST", f"/threads/{tid}/send", _engine_send_body(body, str(k2)), timeout=SEND_TIMEOUT, deadline=SEND_DEADLINE)
             o = classify_send(a, str(k2), tid)
+            forget_state(account, tid, (o.extra or {}).get("busy_thread"))
             s2 = _record_safely(conn, account, k2, o, from_states=("reserved",), attempt=1)
             _audit("resend", t.kind, status=o.state, refusal=o.refusal, mode="new")
             extra = {x: v for x, v in (o.extra or {}).items() if x in ("busy_thread", "retry_after_ms", "reason", "ack")}
             if s2 is None:
                 return {**_unrecorded(k2, tid, o, extra), "resent": o.state == "accepted"}
             return {"send": send_view(s2, tid, extra), "resent": o.state == "accepted"}
-        payload = {**_engine_send_body(body, str(k)), "originalAt": _ms(s.created_at),
-                   "sessionSha256": s.engine_session_sha256.hex() if s.engine_session_sha256 else None}
+        payload = {**_engine_send_body(body, str(k)), "originalAt": _ms(s.created_at), "sessionSha256": session.hex() if session else None}
         payload.pop("clientMsgId")
         a = engine_json("POST", f"/threads/{tid}/sends/{k}/resend", payload, timeout=SEND_TIMEOUT, deadline=SEND_DEADLINE)
+        forget_state(account, tid, busy_thread(a.body.get("busyThread")) if isinstance(a.body, dict) else None)
         if a.status == 409 and _err(a) == "resend_not_allowed":
             # the engine refused BEFORE sending. It may have been delivered earlier: the row stays unknown (review I-2)
             reason = a.body.get("reason") if isinstance(a.body.get("reason"), str) and a.body["reason"] in RESEND_REASONS else "engine"
@@ -1227,6 +1297,16 @@ def run_view(j: dict, run_id: str) -> dict[str, Any]:
 _TERMINAL = {"done": "done", "error": "failed", "stopped": "stopped"}
 
 
+def _run_session(a: Answer, run_id: str, tid: str) -> bytes | None:
+    """The run view's `sessionSha256` (engine follow-up a, additive): 64 lowercase hex, in a 200 answer for exactly this run and
+    conversation; anything else (absent, null, malformed, another run's or thread's answer, an older engine): None."""
+    j = a.body if a.status == 200 and isinstance(a.body, dict) else {}
+    sha = j.get("sessionSha256")
+    if j.get("ok") is True and j.get("runId") == run_id and j.get("thread") == tid and isinstance(sha, str) and SHA_RE.fullmatch(sha):
+        return bytes.fromhex(sha)
+    return None
+
+
 @router.post("/run")
 def run(body: RunRef, settings: Settings = Depends(get_settings), call: ServiceCall = Depends(gate)):
     """Live text and status of one run of an owned conversation. Terminal statuses settle the send (done / failed / stopped); a run
@@ -1250,6 +1330,15 @@ def run(body: RunRef, settings: Settings = Depends(get_settings), call: ServiceC
             new_state = _TERMINAL[view["status"]]
         elif view["interrupted"] or (view["status"] == "unknown" and isinstance(boot, str) and BOOT_RE.fullmatch(boot) and boot != s.engine_boot):
             new_state = "interrupted" if s.state == "accepted" else None
+        session = _run_session(a, body.run_id, tid) if s.engine_session_sha256 is None and s.run_id == body.run_id else None
+        if session is not None:
+            # B4-sec I-1: the engine session this send's run belongs to, when its 202 carried none (a new conversation's session
+            # appears after the ack). Only for a row that has none (never overwritten), and only this send's own run. It names
+            # the session holding this turn, so a later lost send of this conversation can be resent with it (_session_before).
+            with _scoped(conn, account):
+                conn.execute("UPDATE basht_sends SET engine_session_sha256 = %s WHERE client_msg_id = %s AND run_id = %s "
+                             "AND engine_session_sha256 IS NULL", (session, s.client_msg_id, body.run_id))
+                s = _get_send(conn, s.client_msg_id) or s
         if new_state and new_state != s.state and s.state in ("accepted", "interrupted"):
             with _scoped(conn, account):
                 conn.execute("UPDATE basht_sends SET state = %s, updated_at = now() WHERE client_msg_id = %s AND state IN ('accepted', 'interrupted')",
@@ -1344,7 +1433,9 @@ def state(body: StateBody, settings: Settings = Depends(get_settings), call: Ser
             for tid in owned:
                 hit = _state_cache.get((account, tid))
                 if hit and now - hit[0] < STATE_TTL:
-                    out[tid] = hit[1]
+                    # PR #72: how long ago the engine was read for this row (0 = just now), so a caller can tell a cached answer
+                    # from one that postdates something it saw (the M-5 follower after a busy refusal)
+                    out[tid] = {**hit[1], "age_ms": int((now - hit[0]) * 1000)}
         missing = [tid for tid in owned if tid not in out]
         if missing:
             a = engine_json("GET", f"/threads/state?tids={','.join(missing)}")
@@ -1360,6 +1451,7 @@ def state(body: StateBody, settings: Settings = Depends(get_settings), call: Ser
                 for tid in missing:
                     if not out[tid].get("unknown"):
                         _state_cache[(account, tid)] = (now, out[tid])
+                        out[tid] = {**out[tid], "age_ms": 0}
                 while len(_state_cache) > 2000:
                     del _state_cache[next(iter(_state_cache))]
     return {"threads": {tid: out[tid] for tid in owned}}

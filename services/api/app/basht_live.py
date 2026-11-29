@@ -25,7 +25,8 @@ from pydantic import BaseModel, Field
 from . import basht_chat as bc
 from .audit import audit_log
 from .basht_signing import engine_request
-from .service_auth import ServiceCall, require_service_call
+from .auth.owner import owner_service_call
+from .service_auth import ServiceCall
 
 router = APIRouter(prefix="/internal/v1/basht", include_in_schema=False)
 
@@ -242,7 +243,7 @@ def _owned_threads(events: list[dict], call: ServiceCall) -> None:
 
 
 @router.get("/approvals")
-def approvals(call: ServiceCall = Depends(require_service_call)):
+def approvals(call: ServiceCall = Depends(owner_service_call)):
     """Pending approvals. A link that is down is a state the app shows, not an error: `available: false`."""
     try:
         j = _live("GET", "/approvals")
@@ -259,7 +260,7 @@ class HistoryBody(BaseModel):
 
 
 @router.post("/approvals/history")
-def approvals_history(body: HistoryBody, call: ServiceCall = Depends(require_service_call)):
+def approvals_history(body: HistoryBody, call: ServiceCall = Depends(owner_service_call)):
     try:
         j = _live("GET", f"/approvals/history?limit={body.limit}")
     except LiveError as e:
@@ -276,7 +277,7 @@ class DecideBody(BaseModel):
 
 
 @router.post("/approvals/decide")
-def decide(body: DecideBody, _: ServiceCall = Depends(require_service_call)):
+def decide(body: DecideBody, call: ServiceCall = Depends(owner_service_call)):
     """The owner's answer to one approval. 400 with a code for every refusal (the BFF maps it); audited either way."""
     if not APPROVAL_ID.fullmatch(body.id):
         raise HTTPException(status_code=400, detail={"code": "bad_id"})
@@ -293,6 +294,8 @@ def decide(body: DecideBody, _: ServiceCall = Depends(require_service_call)):
         status = 400 if e.code in ("link_down", "not_found", *ENGINE_REFUSALS) else e.status
         raise HTTPException(status_code=status, detail={"code": e.code}) from None
     a = _decided(j.get("approval")) or {}
+    if a:  # B4-sec I-3: the conversation it belongs to through the SAME ownership filter as the lists (another's / hidden: "unknown")
+        a = _titled([a], call)[0]
     applied = j.get("applied") is True
     audit_log.record("basht.approval", approval_id=body.id, kind=a.get("kind"), decision=body.decision,
                      status="applied" if applied else "already_answered", recorded=a.get("decision"))
@@ -305,7 +308,7 @@ class EventsBody(BaseModel):
 
 
 @router.post("/events")
-def events(body: EventsBody, call: ServiceCall = Depends(require_service_call)):
+def events(body: EventsBody, call: ServiceCall = Depends(owner_service_call)):
     """The live feed for the notify loop (B4). An engine that is unreachable answers 502, which the loop reads as "offline"."""
     try:
         j = _live("GET", f"/events?after={body.after}" + (f"&wait={body.wait}" if body.wait else ""), timeout=EVENTS_TIMEOUT)

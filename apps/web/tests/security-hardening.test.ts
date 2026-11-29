@@ -26,7 +26,7 @@ const backend = vi.fn(async ({ path, body }: Call) => {
   calls.push({ path, body });
   const p = path.replace("/internal/v1/auth/", "");
   if (p === "config") return ok(200, { owner_auth: true, passkeys: true });
-  if (p === "session") return live.has(body.session as string) ? ok(200, { account_id: ACCOUNT }) : ok(400, { detail: { code: "unauthorized" } });
+  if (p === "session") return live.has(body.session as string) ? ok(200, { account_id: ACCOUNT, owner: true }) : ok(400, { detail: { code: "unauthorized" } });
   if (p === "passkeys/register/options") return body.code === "right-code" ? ok(200, { options: { challenge: "Y2hhbA" }, challenge: "sealed" }) : ok(400, { detail: { code: "reauth_failed" } });
   if (p === "passkeys/delete-all") return ok(200, { ok: true, removed: 2 });
   if (p === "sessions/revoke") return ok(200, { ok: true, current: false });
