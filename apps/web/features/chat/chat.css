@@ -119,8 +119,6 @@
 .primary-btn.stop-btn { background: var(--text); color: var(--bg); box-shadow: none; }
 .primary-btn[data-kind="stopping"]:disabled { opacity: .7; }
 .primary-btn .spinner { width: 18px; height: 18px; border-color: currentColor; border-top-color: transparent; }
-.composer-note { font-size: 12px; color: var(--muted); line-height: 1.5; }
-@media (max-width: 899px) { .composer:has(.textarea:not(:placeholder-shown)) .composer-note { display: none; } }
 @media (min-width: 900px) { .composer { padding: 8px 14px 14px; } }
 /* the composer mic says which transcription it is: BASHT's engine (voice note) or the browser's dictation */
 .mic-btn { position: relative; }
@@ -187,3 +185,22 @@
 
 /* ── B5 drafts: «مسودة محفوظة على هذا الجهاز» when a draft came back from the device ── */
 .draft-tag { display: inline-flex; align-items: center; gap: 4px; justify-self: start; inline-size: max-content; padding: 2px 10px; border-radius: 99px; background: var(--accent-soft); color: var(--accent); font-size: 12px; font-weight: 600; }
+
+/* ── B5 «+» sheet (features/chat/plus-sheet) ── */
+.plus-btn svg { color: var(--accent); }
+.plus-tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.plus-tile { display: grid; justify-items: center; align-content: start; gap: 4px; min-block-size: 112px; padding: 14px 8px; border-radius: var(--radius-lg); background: var(--surface-2); border: 1px solid var(--border); text-align: center; }
+.plus-tile:hover:not(:disabled) { border-color: var(--accent-border); }
+.plus-tile:disabled { opacity: .55; }
+.plus-tile strong { font-size: 15px; font-weight: 700; }
+.plus-tile small { font-size: 12px; color: var(--muted); line-height: 1.4; }
+.plus-ico { display: grid; place-items: center; inline-size: 44px; block-size: 44px; border-radius: 14px; background: var(--accent-soft); color: var(--accent); margin-block-end: 4px; }
+.plus-ico[data-tone="ai"] { background: var(--ai-soft); color: var(--ai-ink); }
+.plus-ico[data-tone="gold"] { background: var(--gold-soft); color: var(--gold-ink); }
+.plus-note { color: var(--warn); font-size: 13px; }
+.plus-group { display: grid; gap: 8px; }
+.plus-group h3 { font-size: 13px; font-weight: 700; color: var(--muted); }
+.sheet-row .grow { flex: 1; min-width: 0; display: grid; }
+.sheet-row small { font-size: 12px; font-weight: 400; color: var(--muted); }
+.plus-foot { display: flex; gap: 8px; align-items: flex-start; font-size: 12.5px; line-height: 1.7; color: var(--muted); }
+.plus-foot svg { flex-shrink: 0; margin-block-start: 3px; color: var(--ok); }

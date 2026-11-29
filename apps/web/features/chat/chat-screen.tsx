@@ -47,6 +47,7 @@ import { engineRowView } from "@/lib/engine-row";
 import { buildTimeline, type TimelineItem } from "@/lib/timeline-items";
 import { ComposerImages, useComposerImages } from "./composer-images";
 import Composer from "./composer";
+import PlusSheet from "./plus-sheet";
 import { useDraftLifecycle } from "./use-draft";
 import { drafts } from "@/lib/drafts";
 import { BashtSearchResults, EarlierButton, ResetDivider, RetryBar, RunSteps, WindowBanner } from "./chat-extras";
@@ -128,6 +129,9 @@ export default function ChatScreen() {
   const [notice, setNotice] = useState("");
   const [preview, setPreview] = useState<Preview | null>(null);
   const picker = useRef<HTMLInputElement>(null);
+  const photoPicker = useRef<HTMLInputElement>(null); // B5 «+»: the photo library (images only)
+  const cameraPicker = useRef<HTMLInputElement>(null); // B5 «+»: the camera
+  const [plusOpen, setPlusOpen] = useState(false);
   const log = useRef<HTMLDivElement>(null);
   const dictation = useDictation();
   const recorder = useVoiceRecorder();
@@ -487,7 +491,7 @@ export default function ChatScreen() {
     let files = Array.from(list);
     // B2: with BASHT on, photos go to BASHT (prepared on this device); other files stay on the device as before
     const docsSoon = bashtOn && files.some((f) => !f.type.startsWith("image/"));
-    if (bashtOn) { files = await pics.take(files); if (!files.length) { if (picker.current) picker.current.value = ""; return; } }
+    if (bashtOn) { files = await pics.take(files); if (!files.length) { for (const r of [picker, photoPicker, cameraPicker]) if (r.current) r.current.value = ""; return; } }
     if (tooLarge(files)) { setNotice("الحد الأقصى لكل ملف 25 ميجابايت."); return; }
     try {
       const items = toLocalFiles(files);
@@ -495,7 +499,7 @@ export default function ChatScreen() {
       setAttachments((old) => [...old, ...items.map(({ id, name }) => ({ id, name }))]);
       setNotice(docsSoon ? "إرسال المستندات إلى باشت قريبًا؛ حُفظ الملف على جهازك فقط (ملفاتي). الصور تُرسل." : "");
     } catch { setNotice("تعذر حفظ المرفق محلياً. قد تكون مساحة المتصفح ممتلئة."); }
-    finally { if (picker.current) picker.current.value = ""; }
+    finally { for (const r of [picker, photoPicker, cameraPicker]) if (r.current) r.current.value = ""; }
   };
   const openAttachment = async (a: Attachment) => {
     try {
@@ -798,12 +802,14 @@ export default function ChatScreen() {
           {view.kind === "main" ? (
             <>
               <input ref={picker} type="file" multiple hidden aria-label="إضافة مرفقات من الجهاز" onChange={(e) => void addFiles(e.target.files)} />
+              <input ref={photoPicker} type="file" accept="image/*" multiple hidden aria-label="اختيار صور" onChange={(e) => void addFiles(e.target.files)} />
+              <input ref={cameraPicker} type="file" accept="image/*" capture="environment" hidden aria-label="التقاط صورة" onChange={(e) => void addFiles(e.target.files)} />
               <Composer conv={convKey} inputRef={input} onSend={() => void send()}
                 onStop={() => { setStopping(true); if (live) void basht.stop(); else abortRef.current?.abort(); }}
                 running={!!(live || claudeLive)} stopping={stopping} blocked={busy || autoArchived || ownerArchived}
                 hasAttachments={attachments.length > 0 || pics.images.length > 0} preparing={pics.preparing}
                 voice onVoice={() => { primeVoiceFromGesture(); openVoice(true); }}
-                attach={<button type="button" className="icon-btn bordered" onClick={() => picker.current?.click()} aria-label="إرفاق ملف" title="إرفاق ملف"><Icon name="clip" size={20} /></button>}
+                attach={<button type="button" className="icon-btn bordered plus-btn" onClick={() => setPlusOpen(true)} aria-label="إضافة إلى الرسالة" aria-haspopup="dialog" title="إضافة إلى الرسالة"><Icon name="plus" size={22} /></button>}
                 mic={{ noteMode, recorder, dictation, noteBusy, live: !!live, recordNote: () => void recordNote() }}
                 error={notice || pics.error || basht.error || dictation.error || recorder.error}>
                 {bashtOn && basht.failedTurn && !live && <RetryBar text={basht.failedTurn.text} images={basht.failedTurn.images} disabled={busy || !ready} onRetry={() => void basht.retry()} />}
@@ -833,6 +839,9 @@ export default function ChatScreen() {
         </div>
       </Modal>
 
+      <PlusSheet open={plusOpen && view.kind === "main"} onClose={() => setPlusOpen(false)} photos={photoPicker} camera={cameraPicker} file={picker}
+        photoCount={pics.images.length} modelReadsImages={bashtOn ? modelReadsImages(model.state?.model.id, model.models) : null}
+        onFill={(t) => { fillDraft(t); requestAnimationFrame(() => input.current?.focus()); }} />
       <ThreadActions open={actionsOpen} onClose={() => setActionsOpen(false)} title={title} refresh={() => { refreshHealth(); basht.refresh(); }}
         thread={threadsOn && view.kind === "main" ? openThread ?? null : null} list={threadsOn ? threadList : null} onOpen={goThread} onResetLegacy={threadHook.resetLegacy} />
 
