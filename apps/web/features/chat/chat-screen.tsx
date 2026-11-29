@@ -46,6 +46,7 @@ import MediaViewer from "@/components/media-viewer";
 import { localRowKey, useLocalAttachments, type PendingLocal } from "./use-local-attachments";
 import { viewerItems, type ViewerItem } from "@/lib/viewer-items";
 import { engineRowView } from "@/lib/engine-row";
+import { rowKeys } from "@/lib/row-keys";
 import { buildTimeline, type TimelineItem } from "@/lib/timeline-items";
 import { ComposerImages, useComposerImages } from "./composer-images";
 import Composer from "./composer";
@@ -656,14 +657,19 @@ export default function ChatScreen() {
   // 90 → 15 component renders per keystroke with a 50-message page, 465 → 15 with 300). A bubble that reads other state must add it here.
   // engine rows are keyed by their engine id (stable when earlier rows load above them: a reply being played keeps its «إيقاف»);
   // index + time only for a row without an id
-  /** A row's React key: BASHT's reply by its RUN (the live bubble of that run has the same key, so when the turn ends the reply's
-   *  DOM — an 8k-character text — is kept, not built again: perf, B5), else the engine id, else index + time. Stable when earlier
-   *  rows load above (a reply being played keeps its «إيقاف»). */
-  const rowKey = (m: BashtMessage, i: number, at: number) => (m.role === "assistant" && m.runId ? `r-${m.runId}` : m.id ? `e-${m.id}` : `e-${i}-${at}`);
-  const timeline = useMemo(() => items.map((it) => (it.kind === "local" ? localBubble(mainThread!.id, it.m)
-    : it.kind === "pending" ? pendingBubble(it.p) : engineBubble(it.m, rowKey(it.m, it.i, it.at), engineKey, it.i))),
+  /** The rows' React keys (lib/row-keys): BASHT's reply by its RUN — only the run's LAST assistant row, and not while that run is
+   *  live — so the live bubble (`r-<run>`) and the row that replaces it share one key and the finished reply keeps its DOM (perf, B5);
+   *  a tool-use preamble of the same run keeps its engine id (verifier B-1: no duplicate keys). Stable when earlier rows load above. */
+  const liveRunKey = view.kind === "main" ? basht.live?.runId ?? null : null;
+  const timeline = useMemo(() => {
+    const engineRows = items.flatMap((it) => (it.kind === "engine" ? [it] : []));
+    const ks = rowKeys(engineRows, liveRunKey);
+    const keys = new Map(engineRows.map((it, n) => [it, ks[n]] as const));
+    return items.map((it) => (it.kind === "local" ? localBubble(mainThread!.id, it.m)
+      : it.kind === "pending" ? pendingBubble(it.p) : engineBubble(it.m, keys.get(it)!, engineKey, it.i)));
+  },
     // engineBubble also reads basht.focusId (the focused search hit), engineKey (whose media it fetches) and the local photo copies
-    [items, model.models, basht.focusId, engineKey, localMedia.byRow, localMedia.loadingRows]); // eslint-disable-line react-hooks/exhaustive-deps -- the bubble builders only read stable callbacks besides these
+    [items, liveRunKey, model.models, basht.focusId, engineKey, localMedia.byRow, localMedia.loadingRows]); // eslint-disable-line react-hooks/exhaustive-deps -- the bubble builders only read stable callbacks besides these
 
   const others = (threadsOn ? threadHook : basht).sessions.filter((s) => s.key !== APP_SESSION_KEY);
   // B4: a turn ended: the list order (last activity) and the engine's view of the conversation may have changed
