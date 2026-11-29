@@ -82,9 +82,17 @@ export function numericColumns(body: string[][]): boolean[] {
     return cells.length > 0 && cells.filter(isNumericCell).length / cells.length >= NUMERIC_SHARE;
   });
 }
-/** A table as tab-separated text (pastes into Sheets / Excel as cells): tabs and line breaks inside a cell become spaces. */
+/**
+ * A table as tab-separated text (pastes into Sheets / Excel as cells): tabs and line breaks inside a cell become spaces. A cell that
+ * a spreadsheet would run as a formula (= + - @, or a tab / carriage return in front) gets a leading «'» — unless it is a number
+ * («-12.5%» stays a number) (review M-2: a reply's table must never become a formula on paste).
+ */
 export function tableToTsv(rows: string[][]): string {
-  return rows.map((r) => r.map((c) => c.replace(/[\t\r\n]+/g, " ").trim()).join("\t")).join("\n");
+  const safe = (raw: string) => {
+    const c = raw.replace(/[\t\r\n]+/g, " ").trim();
+    return /^[=+\-@\t\r]/.test(raw.replace(/^ +/, "")) && c && !isNumericCell(c) ? "'" + c : c;
+  };
+  return rows.map((r) => r.map(safe).join("\t")).join("\n");
 }
 
 type HNode = { type: string; tagName?: string; value?: string; properties?: Record<string, unknown>; children?: HNode[] };

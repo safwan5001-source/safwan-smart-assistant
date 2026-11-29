@@ -28,6 +28,10 @@ describe("numericColumns: a column is numeric when ≥ 80% of its cells are numb
   it("tab-separated copy: tabs and line breaks inside a cell become spaces", () => {
     expect(tableToTsv([["اليوم", "الملاحظة"], ["الأحد", "سطر\nثانٍ\tو"]])).toBe("اليوم\tالملاحظة\nالأحد\tسطر ثانٍ و");
   });
+  it("review M-2: a cell a spreadsheet would run as a formula gets a leading «'»; numbers stay numbers", () => {
+    expect(tableToTsv([["=HYPERLINK(\"http://x\")", "+1+1", "-cmd", "@SUM(A1)", "\t=1", "\r=2"]])).toBe("'=HYPERLINK(\"http://x\")\t'+1+1\t'-cmd\t'@SUM(A1)\t'=1\t'=2");
+    expect(tableToTsv([["-12.5%", "+4.0%", "-1,240", "عادي"]])).toBe("-12.5%\t+4.0%\t-1,240\tعادي");
+  });
   it("the rehype step marks numeric cells (dir=ltr) and the first column, header included", () => {
     const cell = (tag: string, t: string) => ({ type: "element", tagName: tag, properties: {}, children: [{ type: "text", value: t }] });
     const tr = (tag: string, cells: string[]) => ({ type: "element", tagName: "tr", children: cells.map((c) => cell(tag, c)) });
