@@ -31,6 +31,10 @@ describe("numericColumns: a column is numeric when ≥ 80% of its cells are numb
   it("review M-2: a cell a spreadsheet would run as a formula gets a leading «'»; numbers stay numbers", () => {
     expect(tableToTsv([["=HYPERLINK(\"http://x\")", "+1+1", "-cmd", "@SUM(A1)", "\t=1", "\r=2"]])).toBe("'=HYPERLINK(\"http://x\")\t'+1+1\t'-cmd\t'@SUM(A1)\t'=1\t'=2");
     expect(tableToTsv([["-12.5%", "+4.0%", "-1,240", "عادي"]])).toBe("-12.5%\t+4.0%\t-1,240\tعادي");
+    // Codex P2: whitespace or invisible characters in front of the marker are normalised away, so the check runs on the exported cell
+    expect(tableToTsv([["\n=1+1", "\u00A0=1+1", " \r\n+SUM(A1)", "\u200B=1", "\u200F@x", "\uFEFF-cmd"]])).toBe(
+      "'=1+1\t'=1+1\t'+SUM(A1)\t'\u200B=1\t'\u200F@x\t'-cmd"); // trim() already drops a BOM
+    expect(tableToTsv([["\n-5", "\u00A0+3.2", "\u200E-1,240"]])).toBe("-5\t+3.2\t\u200E-1,240");
   });
   it("the rehype step marks numeric cells (dir=ltr) and the first column, header included", () => {
     const cell = (tag: string, t: string) => ({ type: "element", tagName: tag, properties: {}, children: [{ type: "text", value: t }] });

@@ -87,10 +87,14 @@ export function numericColumns(body: string[][]): boolean[] {
  * a spreadsheet would run as a formula (= + - @, or a tab / carriage return in front) gets a leading «'» — unless it is a number
  * («-12.5%» stays a number) (review M-2: a reply's table must never become a formula on paste).
  */
+const LEADING_INVISIBLE = /^[\s\u200B-\u200F\u202A-\u202E\u2060-\u2064\u061C\uFEFF]+/;
 export function tableToTsv(rows: string[][]): string {
   const safe = (raw: string) => {
     const c = raw.replace(/[\t\r\n]+/g, " ").trim();
-    return /^[=+\-@\t\r]/.test(raw.replace(/^ +/, "")) && c && !isNumericCell(c) ? "'" + c : c;
+    // Codex P2: judge the cell AS EXPORTED (a "\n=1+1" or "&nbsp;=1+1" cell is "=1+1" once normalised), and look past any
+    // leading invisible formatting characters (zero-width, bidi marks, BOM) a spreadsheet would not count as text
+    const lead = c.replace(LEADING_INVISIBLE, "");
+    return /^[=+\-@]/.test(lead) && !isNumericCell(lead) ? "'" + c : c;
   };
   return rows.map((r) => r.map(safe).join("\t")).join("\n");
 }
