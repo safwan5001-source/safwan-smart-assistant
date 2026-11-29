@@ -243,9 +243,27 @@ try {
   console.log(JSON.stringify(s.engine.state.calls.slice(-12)));
   console.log(JSON.stringify(s.logs(), null, 1).slice(0, 6000));
 } finally {
-  await browser.close();
   await s.stop();
 }
+
+// ── flag off (API without BASHT_THREADS, same engine): the legacy chat screen, exactly as before ──
+const off = await startThreadsStack({ dsn, apiThreads: false });
+try {
+  const ctx = await browser.newContext(iphone);
+  await ctx.request.post(`${off.web}/api/auth/login/code`, { headers: { origin: off.web, "sec-fetch-site": "same-origin" }, data: { code: off.ownerCode, remember: true } });
+  const page = await ctx.newPage();
+  await page.goto(`${off.web}/chat`);
+  await page.locator(".chat-head .who-name", { hasText: "باشت" }).waitFor({ timeout: 20_000 });
+  await tick(2500); // the engine status has been read by now
+  await page.getByRole("button", { name: "المحادثات والأرشيف" }).click();
+  await page.locator("dialog[open]").waitFor();
+  check("flag off: the legacy list («باشت · المحادثة الرئيسية» and the legacy «محادثة جديدة»), no conversation list", await page.locator("dialog[open] .thread-list").count() === 0
+    && (await page.locator("dialog[open]").innerText()).includes("المحادثة الرئيسية") && await page.locator("dialog[open]").getByRole("button", { name: "محادثة جديدة" }).count() === 1);
+  await page.screenshot({ path: join(SHOTS, "00-flag-off-legacy-list.png") });
+  check("flag off: the app never called a thread route", !off.engine.state.calls.some((x) => x.path.startsWith("/threads")));
+  await ctx.close();
+} catch (e) { check("flag off: no exception", false, e?.stack ?? String(e)); }
+finally { await browser.close(); await off.stop(); }
 console.log(`\n${passes} passed, ${fails} failed · screenshots: ${SHOTS}`);
 if (fails) { console.log("THREADS UI E2E FAILED"); process.exit(1); }
 console.log("THREADS UI E2E PASSED");
