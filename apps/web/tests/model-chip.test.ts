@@ -6,7 +6,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { chipModel, fastSupported, headerModel, type HeaderModel } from "@/lib/basht-model";
+import { chipModel, fastSupported, headerModel, shortModelName, type HeaderModel } from "@/lib/basht-model";
 import type { BashtModel, BashtModelState } from "@/lib/basht-client";
 import ModelChip from "@/features/chat/model-chip";
 import ModelPanel, { FOLD_AFTER } from "@/features/chat/model-panel";
@@ -72,9 +72,29 @@ describe("the chip and the sheet, rendered", () => {
     const h = renderToStaticMarkup(createElement(ModelChip, { chip: c, onOpen: () => {} }));
     expect(h).toContain('aria-haspopup="dialog"');
     expect(h).toContain(`aria-label="${c.aria}"`);
-    expect(h).toContain('<span class="model-chip-text" dir="ltr" lang="en">Claude Opus 4.5 · عالٍ</span>'); // a Latin name sets the line LTR: the cut falls on its end
+    // a Latin name sets the line LTR; the NAME may be cut («…»), the level is its own whole part (verifier m-4)
+    expect(h).toContain('<span class="model-chip-text" dir="ltr"><span class="model-chip-name" lang="en">Opus 4.5</span><span class="model-chip-detail" data-n="0">\u00A0·\u00A0<bdi>عالٍ</bdi></span></span>');
     const def = renderToStaticMarkup(createElement(ModelChip, { chip: chipModel(state({ model: { id: null, provider: null, source: "default" } }), MODELS, noHead, { supported: true })!, onOpen: () => {} }));
-    expect(def).toContain('<span class="model-chip-text">افتراضي باشت</span>');
+    expect(def).toContain('<span class="model-chip-text"><span class="model-chip-name">افتراضي باشت</span></span>');
+  });
+  it("verifier m-4: the chip shows the family and version and each detail WHOLE — the level is never cut inside a word", () => {
+    const c = chipModel(state({ fast: { supported: null, enabled: true } }), MODELS, noHead, { supported: true })!;
+    expect(c).toMatchObject({ label: "Claude Opus 4.5 · عالٍ · سريع", name: "Opus 4.5", details: ["عالٍ", "سريع"] });
+    expect(c.aria).toContain("Claude Opus 4.5"); // the full name is still read out
+    expect(shortModelName("Claude Sonnet 4.5")).toBe("Sonnet 4.5");
+    expect(shortModelName("Gemini 2.5 Pro")).toBe("Gemini 2.5 Pro"); // the second word is a version: kept
+    expect(shortModelName("GPT-5")).toBe("GPT-5");
+    expect(shortModelName("Grok 3")).toBe("Grok 3");
+    expect(shortModelName("Model Without Version")).toBe("Model Without Version");
+    const warn = chipModel(state(), MODELS, { selected: "Claude Opus 4.5", executed: "Claude Sonnet 4.5", differs: true, reason: "" } as HeaderModel, { supported: true })!;
+    expect(warn).toMatchObject({ label: "↪ Claude Sonnet 4.5", name: "↪ Sonnet 4.5", details: [] });
+    const css = src("features/chat/chat.css");
+    expect(css).toMatch(/\.model-chip-detail \{ flex-shrink: 0; \}/); // a detail never shrinks (no cut inside «عالٍ»)
+    expect(css).toMatch(/\.model-chip-name \{ min-width: 0; overflow: hidden; text-overflow: ellipsis; \}/);
+    expect(css).toMatch(/@media \(max-width: 429px\) \{ \.model-chip-detail:not\(\[data-n="0"\]\) \{ display: none; \} \}/);
+    expect(css).not.toMatch(/\.model-chip-text \{[^}]*text-overflow/); // the old cut across the whole line is gone
+    // the line is clipped sideways only: an Arabic level («عالٍ») keeps its full height (the verifier's 390/430 px shots)
+    expect(css).toMatch(/\.model-chip-text \{ display: flex; align-items: center; min-width: 0; overflow-x: clip; overflow-y: visible;/);
   });
   it("the sheet says «this conversation only» for an independent conversation", () => {
     const h = renderToStaticMarkup(createElement(ModelPanel, { models: MODELS, state: state(), busy: false, error: "", onApply: () => {}, conversation: "خطة الأسبوع" }));

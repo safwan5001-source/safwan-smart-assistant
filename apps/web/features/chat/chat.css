@@ -61,7 +61,10 @@
   border-radius: 99px; background: var(--surface-2); color: var(--text); border: 1px solid var(--border); font-size: 13px; font-weight: 600; }
 @media (min-width: 390px) { .model-chip { max-inline-size: 164px; } }
 .model-chip::after { content: ""; position: absolute; inset: -5px -2px; }
-.model-chip-text { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-chip-text { display: flex; align-items: center; min-width: 0; overflow-x: clip; overflow-y: visible; white-space: nowrap; } /* never clip the Arabic glyphs' height; centred (a box with overflow:hidden has its baseline at its bottom edge in WebKit) */
+/* the name gives way first (cut with «…»); a detail never shrinks: it is whole or hidden (verifier m-4) */
+.model-chip-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.model-chip-detail { flex-shrink: 0; }
 .model-chip svg { flex-shrink: 0; color: var(--muted); }
 .model-chip[data-tone="accent"] { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border); }
 .model-chip[data-tone="accent"] svg { color: var(--accent); }
@@ -70,7 +73,10 @@
 .model-chip[data-loading="true"] { color: var(--muted); }
 .model-chip:disabled { opacity: .6; }
 .model-panel { display: grid; gap: 12px; }
-@media (max-width: 380px) { .model-chip { max-inline-size: 124px; } }
+@media (max-width: 380px) { .model-chip { max-inline-size: 124px; } .model-chip-detail { display: none; } }
+/* 390 px: the level (the first detail) is readable; «سريع»/«احتياطي» are in the name read out and in the sheet. 430 px: all of them */
+@media (max-width: 429px) { .model-chip-detail:not([data-n="0"]) { display: none; } }
+@media (min-width: 430px) { .model-chip { max-inline-size: 200px; } }
 @media (min-width: 900px) {
   .chat { grid-template-columns: 300px minmax(0, 1fr); height: calc(100dvh - var(--topbar-h) - 120px); }
   .chat-side { display: grid; grid-template-rows: auto auto 1fr; gap: 10px; padding: 12px; border-inline-end: 1px solid var(--border); min-height: 0; background: var(--surface-2); }

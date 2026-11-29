@@ -14,14 +14,16 @@ function Bidi({ text }: { text: string }) {
 }
 
 export default function ModelChip({ chip, onOpen }: { chip: Chip; onOpen: () => void }) {
+  const latin = /[A-Za-z]/.test(chip.name.replace(/^[^A-Za-z\u0600-\u06ff]+/, "").charAt(0));
   return (
     <button type="button" className="model-chip" data-tone={chip.tone} data-loading={chip.loading ? "true" : undefined} disabled={chip.disabled}
       onClick={onOpen} aria-haspopup="dialog" aria-label={chip.aria} title={chip.aria}>
-      {/* the model's name keeps its start (isolated LTR); what follows (level, «سريع») is cut first when the chip is narrow */}
-      {/[A-Za-z]/.test(chip.label.replace(/^[^A-Za-z\u0600-\u06ff]+/, "").charAt(0))
-        // a Latin name first: the line is LTR (the cut falls on its end, the level goes first); the name is read in English
-        ? <span className="model-chip-text" dir="ltr" lang="en">{chip.label}</span>
-        : <span className="model-chip-text"><Bidi text={chip.label} /></span>}
+      {/* the NAME may be cut («…», a Latin name: never inside an Arabic word); each detail (the level, «سريع») is shown WHOLE or not
+          at all (verifier m-4: a cut «عالٍ» left its lone kasra). A Latin name first: the line is LTR and read in English. */}
+      <span className="model-chip-text" {...(latin ? { dir: "ltr" } : {})}>
+        {latin ? <span className="model-chip-name" lang="en">{chip.name}</span> : <span className="model-chip-name"><Bidi text={chip.name} /></span>}
+        {chip.details.map((d, i) => <span key={i} className="model-chip-detail" data-n={i}>{"\u00A0·\u00A0"}<bdi>{d}</bdi></span>)}
+      </span>
       <Icon name="chevron" size={14} aria-hidden="true" />
     </button>
   );
