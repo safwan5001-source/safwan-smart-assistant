@@ -192,6 +192,18 @@ describe("M-7: legacy «محادثة جديدة» while independent conversation
   });
 });
 
+describe("PR #72: the state row says how old the API's read is", () => {
+  it("age_ms passes as ageMs; absent from an older API, it stays absent (and parses as null)", async () => {
+    answer = () => ok(200, { threads: { [T1]: { exists: true, archived: false, has_active_run: false, age_ms: 1234 }, legacy: { exists: true, has_active_run: true } } });
+    const j = await (await call("GET", `threads/state?tids=${T1},legacy`)).json();
+    expect(j.threads[T1].ageMs).toBe(1234);
+    expect("ageMs" in j.threads.legacy).toBe(false);
+    const { parseEngineState } = await import("@/lib/basht-threads");
+    expect(parseEngineState(j.threads[T1]).ageMs).toBe(1234);
+    expect(parseEngineState(j.threads.legacy).ageMs).toBeNull();
+  });
+});
+
 describe("M-2: media keeps its own sandbox policy", () => {
   const effective = async (path: string, key: string) => {
     let v: string | undefined;

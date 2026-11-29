@@ -14,7 +14,7 @@ import { localAttachments, sendWithLocalCopy, toStoredImage } from "@/lib/local-
 import { turnOutcome } from "@/lib/turn-outcome";
 import { refreshInto } from "@/lib/history-reload";
 import { dropPending, LEGACY_TID, neverReserved, newClientMsgId, outcomeOf, putPending, retryFor, sendWithRetry, stopTargetFor, stripWebchatMarkup, threadErrorText,
-  ThreadError, threadSlots, threadsClient, type PendingSend, type SendOutcome, type ThreadActiveRun, type ThreadSlots, type ThreadsClient } from "@/lib/basht-threads";
+  ThreadError, threadSlots, STATE_TTL_MS, threadsClient, type PendingSend, type SendOutcome, type ThreadActiveRun, type ThreadSlots, type ThreadsClient } from "@/lib/basht-threads";
 
 const urlsOf = (t: { images: PreparedImage[] } | null) => (t ? t.images.map((i) => i.previewUrl) : []);
 import { setAgentPhase } from "@/lib/agent-activity";
@@ -514,13 +514,23 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
       if (stopped || inFlight || document.visibilityState === "hidden") return;
       inFlight = true;
       try {
-        let running = true;
-        try { const st = (await client.state([tid]))[tid]; running = !st || st.unknown || st.hasActiveRun; } catch { /* keep following */ }
+        // PR #72 (Codex P2): "idle" ends the follow only when that read is known to postdate the busy refusal — the API cached the
+        // engine's state up to STATE_TTL_MS, so an idle cached just before the other device started would stop it too early. Known
+        // when the API says how old its read is (ageMs) and it is newer than the refusal, or when the refusal is older than the TTL.
+        let idle = false;
+        try {
+          const asked = Date.now();
+          const st = (await client.state([tid]))[tid];
+          if (st && !st.unknown && !st.hasActiveRun) {
+            const age = typeof st.ageMs === "number" ? st.ageMs : null;
+            idle = (age !== null && asked - age > started) || asked - started > STATE_TTL_MS + ELSEWHERE_MS;
+          }
+        } catch { /* keep following */ }
         if (stopped) return;
         await load(tid, true);
-        if (!running || Date.now() - started > ELSEWHERE_FOR_MS) {
+        if (idle || Date.now() - started > ELSEWHERE_FOR_MS) {
           stopped = true; clearInterval(timer);
-          if (!running) setBusy(tid, null);
+          if (idle) setBusy(tid, null);
         }
       } finally { inFlight = false; }
     }, ELSEWHERE_MS);

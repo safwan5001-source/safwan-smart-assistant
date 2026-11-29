@@ -1336,3 +1336,55 @@ def test_m4_a_reservation_s_created_at_is_the_real_time_it_was_made(client, engi
     r = row(pg_owner, K(1))
     assert r["created_at"] >= marks[0], (r["created_at"], marks[0])
     assert pg_owner.execute("SELECT created_at <= updated_at FROM basht_sends WHERE client_msg_id = %s", (UUID(K(1)),)).fetchone()[0] is True
+
+
+# ── PR #72 (Codex P2): a cached "idle" never outlives a busy refusal or a dispatch ────────────────────────────────────────────────
+STATE_RE = r"/threads/state\?tids=.*"
+
+
+def _engine_state(engine, flag: dict):
+    engine.on("GET", STATE_RE, lambda c: (200, {"ok": True, "threads": {t: {"exists": True, "archived": False, "lastActivityAt": 1,
+                                                                            "hasActiveRun": flag["run"]} for t in c["path"].split("=", 1)[1].split(",")}}))
+
+
+@pytest.mark.parametrize("how", ["engine_busy", "in_flight", "accepted", "resend_busy"])
+def test_pr72_the_state_cache_is_dropped_when_a_send_is_dispatched_or_refused_busy(client, engine, pg_owner, how):
+    t = new_thread(client)
+    flag = {"run": False}
+    _engine_state(engine, flag)
+    if how == "resend_busy":
+        engine.on("POST", SEND_RE, no_answer)
+        send(client, t["tid"], K(5))
+    first = call(client, "/state", {"tids": [t["tid"]]}).json()["threads"][t["tid"]]
+    assert first["has_active_run"] is False and first["age_ms"] == 0
+    import time as _t
+    _t.sleep(0.06)
+    again = call(client, "/state", {"tids": [t["tid"]]}).json()["threads"][t["tid"]]
+    assert 50 <= again["age_ms"] < 15_000 and engine.count("GET", STATE_RE) == 1  # served from the 15 s cache, and says how old it is
+    flag["run"] = True  # another device's turn starts in t
+    if how == "engine_busy":
+        engine.on("POST", SEND_RE, lambda c: (409, {"ok": False, "error": "busy", "busyThread": t["tid"]}))
+        assert send(client, t["tid"], K(1)).json()["send"]["refusal"] == "busy"
+    elif how == "in_flight":
+        pg_owner.execute("INSERT INTO basht_sends (account_id, client_msg_id, thread_id, body_sha256) VALUES (%s, %s, %s, %s)",
+                         (OWNER, UUID(K(9)), UUID(hex=t["tid"]), b"\x01" * 32))
+        assert send(client, t["tid"], K(1)).json()["detail"] == {"code": "busy", "busy_thread": t["tid"]}
+    elif how == "accepted":
+        engine.on("POST", SEND_RE, engine.accept)
+        assert send(client, t["tid"], K(1)).json()["send"]["state"] == "accepted"
+    else:
+        engine.on("POST", RESEND_RE, lambda c: (409, {"ok": False, "error": "busy", "busyThread": t["tid"]}))
+        assert resend(client, t["tid"], K(5)).json()["send"]["resend_refusal"] == "busy"
+    now = call(client, "/state", {"tids": [t["tid"]]}).json()["threads"][t["tid"]]
+    assert now["has_active_run"] is True and now["age_ms"] == 0 and engine.count("GET", STATE_RE) == 2, (how, now)
+
+
+def test_pr72_a_busy_refusal_naming_another_thread_drops_that_thread_s_cached_state(client, engine, pg_owner):
+    t, u = new_thread(client), new_thread(client)
+    flag = {"run": False}
+    _engine_state(engine, flag)
+    call(client, "/state", {"tids": [u["tid"]]})
+    flag["run"] = True
+    engine.on("POST", SEND_RE, lambda c: (409, {"ok": False, "error": "busy", "busyThread": u["tid"]}))
+    send(client, t["tid"], K(1))
+    assert call(client, "/state", {"tids": [u["tid"]]}).json()["threads"][u["tid"]]["has_active_run"] is True

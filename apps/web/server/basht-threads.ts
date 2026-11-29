@@ -115,7 +115,8 @@ const stateRow = (v: unknown) => {
   const s = obj(v);
   if (s.unknown === true) return { unknown: true };
   if (s.exists === false) return { exists: false };
-  return { exists: true, archived: s.archived === true, archiveReason: tok(s.archive_reason), lastActivityAt: num(s.last_activity_at), hasActiveRun: s.has_active_run === true };
+  return { exists: true, archived: s.archived === true, archiveReason: tok(s.archive_reason), lastActivityAt: num(s.last_activity_at), hasActiveRun: s.has_active_run === true,
+    ...(num(s.age_ms) !== null ? { ageMs: num(s.age_ms) } : {}) }; // PR #72: how old the API's cached read is (absent from an older API)
 };
 const settingsView = (v: unknown) => {
   const j = obj(v), m = obj(j.model), th = obj(j.thinking), f = obj(j.fast);

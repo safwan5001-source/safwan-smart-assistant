@@ -136,6 +136,16 @@ _state_lock = threading.Lock()
 _state_cache: dict[tuple[UUID, str], tuple[float, dict]] = {}
 
 
+def forget_state(account: UUID, *tids: str | None) -> None:
+    """PR #72 (Codex P2): drop the cached engine state (/state, 15 s) of these conversations of this account. Called whenever a
+    send or resend of the account was dispatched or refused as busy: a cached "idle" read before that moment must never be served
+    after it (the M-5 follower would stop on it while the run goes on)."""
+    with _state_lock:
+        for tid in tids:
+            if tid:
+                _state_cache.pop((account, tid), None)
+
+
 def reset_caches() -> None:
     with _state_lock:
         _state_cache.clear()
@@ -974,6 +984,7 @@ def send(body: SendBody, settings: Settings = Depends(get_settings), call: Servi
             bt = _in_flight(conn, k)
             if bt is not None:
                 _audit("send", t.kind, status="busy")
+                forget_state(account, tid, bt)
                 raise _no(409, "busy", busy_thread=bt)
             if not bc._allow_send(time.monotonic()):  # noqa: SLF001 - the shared 20/min of every send path
                 raise _no(429, "rate_limited")
@@ -993,6 +1004,7 @@ def send(body: SendBody, settings: Settings = Depends(get_settings), call: Servi
         _hook("after_reserve")
         answer = engine_json("POST", f"/threads/{tid}/send", _engine_send_body(body, str(k)), timeout=SEND_TIMEOUT, deadline=SEND_DEADLINE)
         o = classify_send(answer, str(k), tid)
+        forget_state(account, tid, (o.extra or {}).get("busy_thread"))  # dispatched (or refused): the cached state is old news
         s = _record_safely(conn, account, k, o, from_states=("reserved",), attempt=1)  # never a 503 for a call that happened
     _audit("send", t.kind, status=o.state, refusal=o.refusal)
     extra = {k2: v for k2, v in (o.extra or {}).items() if k2 in ("busy_thread", "retry_after_ms", "reason", "ack")}
@@ -1133,6 +1145,7 @@ def resend(body: SendBody, settings: Settings = Depends(get_settings), call: Ser
                 raise _no(409, "thread_archived")
             bt = _in_flight(conn, k)
             if bt is not None:
+                forget_state(account, tid, bt)
                 raise _no(409, "busy", busy_thread=bt)
             if not bc._allow_send(time.monotonic()):  # noqa: SLF001 - Codex P2 (80bc2ae): a resend spends the same shared 20/min
                 raise _no(429, "rate_limited")
@@ -1163,6 +1176,7 @@ def resend(body: SendBody, settings: Settings = Depends(get_settings), call: Ser
         if k2 is not None:
             a = engine_json("POST", f"/threads/{tid}/send", _engine_send_body(body, str(k2)), timeout=SEND_TIMEOUT, deadline=SEND_DEADLINE)
             o = classify_send(a, str(k2), tid)
+            forget_state(account, tid, (o.extra or {}).get("busy_thread"))
             s2 = _record_safely(conn, account, k2, o, from_states=("reserved",), attempt=1)
             _audit("resend", t.kind, status=o.state, refusal=o.refusal, mode="new")
             extra = {x: v for x, v in (o.extra or {}).items() if x in ("busy_thread", "retry_after_ms", "reason", "ack")}
@@ -1172,6 +1186,7 @@ def resend(body: SendBody, settings: Settings = Depends(get_settings), call: Ser
         payload = {**_engine_send_body(body, str(k)), "originalAt": _ms(s.created_at), "sessionSha256": session.hex() if session else None}
         payload.pop("clientMsgId")
         a = engine_json("POST", f"/threads/{tid}/sends/{k}/resend", payload, timeout=SEND_TIMEOUT, deadline=SEND_DEADLINE)
+        forget_state(account, tid, busy_thread(a.body.get("busyThread")) if isinstance(a.body, dict) else None)
         if a.status == 409 and _err(a) == "resend_not_allowed":
             # the engine refused BEFORE sending. It may have been delivered earlier: the row stays unknown (review I-2)
             reason = a.body.get("reason") if isinstance(a.body.get("reason"), str) and a.body["reason"] in RESEND_REASONS else "engine"
@@ -1418,7 +1433,9 @@ def state(body: StateBody, settings: Settings = Depends(get_settings), call: Ser
             for tid in owned:
                 hit = _state_cache.get((account, tid))
                 if hit and now - hit[0] < STATE_TTL:
-                    out[tid] = hit[1]
+                    # PR #72: how long ago the engine was read for this row (0 = just now), so a caller can tell a cached answer
+                    # from one that postdates something it saw (the M-5 follower after a busy refusal)
+                    out[tid] = {**hit[1], "age_ms": int((now - hit[0]) * 1000)}
         missing = [tid for tid in owned if tid not in out]
         if missing:
             a = engine_json("GET", f"/threads/state?tids={','.join(missing)}")
@@ -1434,6 +1451,7 @@ def state(body: StateBody, settings: Settings = Depends(get_settings), call: Ser
                 for tid in missing:
                     if not out[tid].get("unknown"):
                         _state_cache[(account, tid)] = (now, out[tid])
+                        out[tid] = {**out[tid], "age_ms": 0}
                 while len(_state_cache) > 2000:
                     del _state_cache[next(iter(_state_cache))]
     return {"threads": {tid: out[tid] for tid in owned}}

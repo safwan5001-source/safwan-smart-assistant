@@ -275,7 +275,7 @@ describe("B4-sec M-5: a turn of THIS conversation from another device shows up w
   const busyIn = (where: string) => vi.fn(async (): Promise<SendView> => { throw new ThreadError("busy", { busyThread: where }, false, 409); });
   it("busy in the open conversation (not this device's run): its history and state are re-read until the engine says it ended", async () => {
     let running = true;
-    const state = vi.fn(async (tids: string[]) => Object.fromEntries(tids.map((t) => [t, { unknown: false, exists: true, archived: false, archiveReason: null, lastActivityAt: null, hasActiveRun: running }])));
+    const state = vi.fn(async (tids: string[]) => Object.fromEntries(tids.map((t) => [t, { unknown: false, exists: true, archived: false, archiveReason: null, lastActivityAt: null, hasActiveRun: running, ageMs: 0 }])));
     const history = vi.fn(async () => ({ messages: [], earlier: null }));
     const client = fakeClient({ sendOnce: busyIn(A), state, history } as Partial<ThreadsClient>);
     const h = await mountThread(client);
@@ -294,6 +294,40 @@ describe("B4-sec M-5: a turn of THIS conversation from another device shows up w
     const after = history.mock.calls.length;
     await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
     expect(history.mock.calls.length).toBe(after); // and it stops
+  });
+  it("PR #72: an idle the API cached BEFORE the busy refusal never ends the follow; a fresh idle does; an older API waits out the TTL", async () => {
+    const answers: { hasActiveRun: boolean; ageMs?: number }[] = [];
+    const state = vi.fn(async (tids: string[]) => { const a = answers.shift() ?? { hasActiveRun: false, ageMs: 0 };
+      return Object.fromEntries(tids.map((t) => [t, { unknown: false, exists: true, archived: false, archiveReason: null, lastActivityAt: null, ...a }])); });
+    const history = vi.fn(async () => ({ messages: [], earlier: null }));
+    const client = fakeClient({ sendOnce: busyIn(A), state, history } as Partial<ThreadsClient>);
+    const h = await mountThread(client);
+    vi.useFakeTimers();
+    await act(async () => { await h.out.current.send("سؤال").catch(() => {}); });
+    answers.push({ hasActiveRun: false, ageMs: 10_000 }, { hasActiveRun: false, ageMs: 12_000 }); // cached 10 s / 12 s ago: before the refusal
+    await act(async () => { await vi.advanceTimersByTimeAsync(8_000); });
+    expect(state).toHaveBeenCalledTimes(2);
+    expect(h.out.current.busyIn).toBe(A); // still following
+    answers.push({ hasActiveRun: true, ageMs: 0 }, { hasActiveRun: false, ageMs: 0 }); // the run, then a fresh idle
+    await act(async () => { await vi.advanceTimersByTimeAsync(4_000); });
+    expect(h.out.current.busyIn).toBe(A);
+    await act(async () => { await vi.advanceTimersByTimeAsync(4_000); });
+    expect(h.out.current.busyIn).toBeNull();
+    const n = history.mock.calls.length;
+    await act(async () => { await vi.advanceTimersByTimeAsync(12_000); });
+    expect(history.mock.calls.length).toBe(n); // stopped
+  });
+  it("PR #72: an older API (no ageMs): an idle ends the follow only once the refusal is older than the cache TTL", async () => {
+    const state = vi.fn(async (tids: string[]) => Object.fromEntries(tids.map((t) => [t, { unknown: false, exists: true, archived: false, archiveReason: null, lastActivityAt: null, hasActiveRun: false }])));
+    const history = vi.fn(async () => ({ messages: [], earlier: null }));
+    const client = fakeClient({ sendOnce: busyIn(A), state, history } as Partial<ThreadsClient>);
+    const h = await mountThread(client);
+    vi.useFakeTimers();
+    await act(async () => { await h.out.current.send("سؤال").catch(() => {}); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(16_000); });
+    expect(h.out.current.busyIn).toBe(A); // idle answers, but possibly cached before the refusal
+    await act(async () => { await vi.advanceTimersByTimeAsync(8_000); });
+    expect(h.out.current.busyIn).toBeNull();
   });
   it("W10: busy here while THIS device has its own run here: its own poller follows it, the elsewhere-follow does not start", async () => {
     const state = vi.fn(async () => ({}));
