@@ -609,7 +609,7 @@ export default function ChatScreen() {
       <div className="stack" style={{ padding: sheet && !desktop ? 12 : 0 }}>
         {threadsOn ? (
           <>
-            <ThreadList list={threadList} openTid={view.kind === "main" ? tid : ""} onOpen={goThread} onResetLegacy={threadHook.resetLegacy} runningIn={threadHook.runningIn} disabled={threadHook.gate !== "open"} heading={desktop} notice={listNotice} />
+            <ThreadList list={threadList} openTid={view.kind === "main" ? tid : ""} onOpen={goThread} onResetLegacy={threadHook.resetLegacy} runningIn={threadHook.runningIn} disabled={threadHook.gate !== "open"} heading={desktop} notice={listNotice} onDismissNotice={() => setListNotice("")} />
             {others.length > 0 && (
               <ul className="threads" aria-label="محادثات للقراءة فقط">
                 {others.map((s) => (

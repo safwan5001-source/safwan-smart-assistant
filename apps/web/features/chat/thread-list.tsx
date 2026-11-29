@@ -53,9 +53,10 @@ type Props = {
   heading?: boolean;
   /** A note from outside the list (e.g. «حُذفت هذه المحادثة…» for a ?c= link to a deleted conversation). */
   notice?: string;
+  onDismissNotice?: () => void;
 };
 
-export default function ThreadList({ list, openTid, onOpen, onResetLegacy, runningIn, disabled, heading = true, notice = "" }: Props) {
+export default function ThreadList({ list, openTid, onOpen, onResetLegacy, runningIn, disabled, heading = true, notice = "", onDismissNotice }: Props) {
   const { confirm, prompt, toast } = useDialogs();
   const [menu, setMenu] = useState<string | null>(null);
   // a refusal is shown IN the list too: on a phone the list is a modal sheet, above the page's toasts
@@ -105,7 +106,7 @@ export default function ThreadList({ list, openTid, onOpen, onResetLegacy, runni
       {(msg || notice) && (
         <div className="thread-msg" role="alert">
           <Notice tone="warn">{msg || notice}</Notice>
-          <button type="button" className="icon-btn sm" onClick={() => setMsg("")} aria-label="إخفاء الرسالة"><Icon name="close" size={16} /></button>
+          <button type="button" className="icon-btn sm" onClick={() => { if (msg) setMsg(""); else onDismissNotice?.(); }} aria-label="إخفاء الرسالة"><Icon name="close" size={16} /></button>
         </div>
       )}
       {list.tab === "hidden" && <small className="muted thread-hint">{THREAD_TEXT.hiddenHint}</small>}
