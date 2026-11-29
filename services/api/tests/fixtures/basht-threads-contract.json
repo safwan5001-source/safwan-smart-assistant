@@ -1,0 +1,1442 @@
+{
+  "source": {
+    "repo": "openclaw-railway-template",
+    "commit": "7fc95c5",
+    "generator": "services/api/tests/fixtures/gen_basht_threads_contract.mjs",
+    "files": {
+      "src/thread-keys.js": "b9aea25e3def40e2f90ca53ed73d2b122a6ab3d2c9fe20f375e02eb43cc73ed1",
+      "src/app-bridge-threads.js": "0bfb2b06e6a9f5e8273ed2c5eccaa08b01f2f4c8f720e69cccdeb467bcbaa4d1",
+      "src/app-bridge-status.js": "76992e2406350b15358a7259ee3ab10dcf635af6e7d99356ff5f8d2680da2117",
+      "src/app-bridge.js": "b00606665f7fc2bc75c8df115b7c528c91e0fe0e5dddc97416ba952feb3760f2",
+      "docs/BASHT_APP_BRIDGE.md": "b132973ae4bde12a22231fa3ec793ba9b9e2182bd9800865d56bbdb4d3014e5b"
+    }
+  },
+  "constants": {
+    "flag": {
+      "name": "BASHT_THREADS",
+      "on": "on"
+    },
+    "threadFeatures": [
+      "sessions.multi.v1",
+      "send.ws.v1",
+      "events.thread.v1"
+    ],
+    "definiteRefusals": [
+      "busy",
+      "busy_unknown",
+      "archived",
+      "conflict",
+      "cold",
+      "engine_starting",
+      "not_written",
+      "bad_request",
+      "command_not_allowed",
+      "too_large"
+    ],
+    "alreadySent": "already_sent",
+    "neverResend": [
+      "conflict",
+      "command_not_allowed",
+      "bad_request",
+      "too_large"
+    ],
+    "resendWindowMs": 86400000,
+    "reconcileSkewMs": 900000,
+    "recentAcceptMs": 3000,
+    "historyMaxLimit": 100,
+    "stopClass": {
+      "stop": "done",
+      "end_turn": "done",
+      "length": "done",
+      "max_tokens": "done",
+      "error": "error",
+      "timeout": "error",
+      "blocked": "error",
+      "aborted": "stopped",
+      "rpc": "stopped",
+      "cancelled": "stopped",
+      "superseded": "stopped"
+    },
+    "legacyTid": "legacy",
+    "tidPattern": "^[0-9a-f]{32}$",
+    "clientMsgIdPattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    "runStatuses": [
+      "running",
+      "queued",
+      "done",
+      "error",
+      "stopped",
+      "unknown"
+    ]
+  },
+  "cases": {
+    "status.flag_on": {
+      "note": "GET /status with BASHT_THREADS=on (the thread part)",
+      "request": {
+        "method": "GET",
+        "path": "/status"
+      },
+      "status": 200,
+      "body": {
+        "features": [
+          "voice.speak.v2",
+          "voice.transcribe.v1",
+          "voice.status.v1",
+          "signing.v1",
+          "history.images.v1",
+          "media.inline.v1",
+          "media.guard.v1",
+          "runs.runId.v1",
+          "errorCode.rate_limited.v1",
+          "sessions.multi.v1",
+          "send.ws.v1",
+          "events.thread.v1"
+        ],
+        "writeLinkProfile": "A",
+        "threads": {
+          "writeLink": "up",
+          "definiteRefusals": [
+            "busy",
+            "busy_unknown",
+            "archived",
+            "conflict",
+            "cold",
+            "engine_starting",
+            "not_written",
+            "bad_request",
+            "command_not_allowed",
+            "too_large"
+          ],
+          "resumeGuard": {
+            "configured": null
+          }
+        }
+      }
+    },
+    "status.flag_off": {
+      "note": "GET /status with the flag off (an engine without threads): no thread ids, no `threads`",
+      "request": {
+        "method": "GET",
+        "path": "/status"
+      },
+      "status": 200,
+      "body": {
+        "features": [
+          "voice.speak.v2",
+          "voice.transcribe.v1",
+          "voice.status.v1",
+          "signing.v1",
+          "history.images.v1",
+          "media.inline.v1",
+          "media.guard.v1",
+          "runs.runId.v1",
+          "errorCode.rate_limited.v1"
+        ],
+        "hasThreads": false,
+        "hasWriteLinkProfile": false
+      }
+    },
+    "route.flag_off": {
+      "note": "every /threads/* route with the flag off (= an old engine)",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/send",
+        "body": {
+          "message": "hello",
+          "clientMsgId": "11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "status": 404,
+      "body": {
+        "ok": false,
+        "error": "not_found"
+      }
+    },
+    "send.accepted": {
+      "note": "202: accepted (a new conversation: sessionSha256 read after the ack)",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/send",
+        "body": {
+          "message": "hello",
+          "clientMsgId": "11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "status": 202,
+      "body": {
+        "ok": true,
+        "runId": "11111111-1111-4111-8111-111111111111",
+        "thread": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "ack": "started",
+        "boot": "a1b2c3d4e5f6",
+        "sessionSha256": "26d12d45c4d872bcecd9f959972a9367121c9dd93cfe6a61522811aa9db766cc"
+      }
+    },
+    "send.accepted_ack_ok": {
+      "note": "202 ack ok: this id already ran to completion earlier (nothing runs now)",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/send",
+        "body": {
+          "message": "hello",
+          "clientMsgId": "11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "status": 202,
+      "body": {
+        "ok": true,
+        "runId": "11111111-1111-4111-8111-111111111111",
+        "thread": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "ack": "ok",
+        "boot": "a1b2c3d4e5f6",
+        "sessionSha256": "26d12d45c4d872bcecd9f959972a9367121c9dd93cfe6a61522811aa9db766cc"
+      }
+    },
+    "send.accepted_legacy": {
+      "note": "202 for the legacy conversation",
+      "request": {
+        "method": "POST",
+        "path": "/threads/legacy/send",
+        "body": {
+          "message": "hello",
+          "clientMsgId": "22222222-2222-4222-8222-222222222222"
+        }
+      },
+      "status": 202,
+      "body": {
+        "ok": true,
+        "runId": "22222222-2222-4222-8222-222222222222",
+        "thread": "legacy",
+        "ack": "started",
+        "boot": "a1b2c3d4e5f6",
+        "sessionSha256": "0423ea502c1f833b70300122d4a17a3e23bac888baf9825c4efc804ba5b517bf"
+      }
+    },
+    "send.already_sent": {
+      "note": "409 already_sent: NOT a definite refusal (the id may have been sent)",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/send",
+        "body": {
+          "message": "hello",
+          "clientMsgId": "11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "status": 409,
+      "body": {
+        "ok": false,
+        "error": "already_sent"
+      }
+    },
+    "send.already_sent_engine": {
+      "note": "409 already_sent: the ENGINE knows the id (agent.wait ok) after a bridge restart",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/send",
+        "body": {
+          "message": "hello",
+          "clientMsgId": "11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "status": 409,
+      "body": {
+        "ok": false,
+        "error": "already_sent"
+      }
+    },
+    "send.busy": {
+      "note": "409 busy + busyThread (an app conversation is running)",
+      "request": {
+        "method": "POST",
+        "path": "/threads/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/send",
+        "body": {
+          "message": "hello",
+          "clientMsgId": "11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "status": 409,
+      "body": {
+        "ok": false,
+        "error": "busy",
+        "busyThread": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    "send.busy_legacy": {
+      "note": "409 busy + busyThread legacy",
+      "request": {
+        "method": "POST",
+        "path": "/threads/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/send",
+        "body": {
+          "message": "hello",
+          "clientMsgId": "11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "status": 409,
+      "body": {
+        "ok": false,
+        "error": "busy",
+        "busyThread": "legacy"
+      }
+    },
+    "send.busy_unknown": {
+      "note": "503 busy_unknown: the cap read failed (fail closed)",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/send",
+        "body": {
+          "message": "hello",
+          "clientMsgId": "11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "status": 503,
+      "body": {
+        "ok": false,
+        "error": "busy_unknown"
+      }
+    },
+    "send.archived": {
+      "note": "409 archived (the pre-check)",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/send",
+        "body": {
+          "message": "hello",
+          "clientMsgId": "11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "status": 409,
+      "body": {
+        "ok": false,
+        "error": "archived"
+      }
+    },
+    "send.archived_engine": {
+      "note": "409 archived (the engine refused: INVALID_REQUEST is archived)",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/send",
+        "body": {
+          "message": "hello",
+          "clientMsgId": "11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "status": 409,
+      "body": {
+        "ok": false,
+        "error": "archived"
+      }
+    },
+    "send.conflict": {
+      "note": "409 conflict (chat-request-conflict)",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/send",
+        "body": {
+          "message": "hello",
+          "clientMsgId": "11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "status": 409,
+      "body": {
+        "ok": false,
+        "error": "conflict"
+      }
+    },
+    "send.cold": {
+      "note": "409 cold (TRANSCRIPT_COLD)",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/send",
+        "body": {
+          "message": "hello",
+          "clientMsgId": "11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "status": 409,
+      "body": {
+        "ok": false,
+        "error": "cold"
+      }
+    },
+    "send.engine_starting": {
+      "note": "503 engine_starting (+ retryAfterMs)",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/send",
+        "body": {
+          "message": "hello",
+          "clientMsgId": "11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "status": 503,
+      "body": {
+        "ok": false,
+        "error": "engine_starting",
+        "retryAfterMs": 500
+      }
+    },
+    "send.engine_starting_precheck": {
+      "note": "503 engine_starting from the already-used-id pre-check during startup",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/send",
+        "body": {
+          "message": "hello",
+          "clientMsgId": "11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "status": 503,
+      "body": {
+        "ok": false,
+        "error": "engine_starting"
+      }
+    },
+    "send.not_written": {
+      "note": "503 not_written (the frame was not written)",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/send",
+        "body": {
+          "message": "hello",
+          "clientMsgId": "11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "status": 503,
+      "body": {
+        "ok": false,
+        "error": "not_written"
+      }
+    },
+    "send.not_written_precheck_refused": {
+      "note": "503 not_written reason precheck_refused (the engine refused the pre-check)",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/send",
+        "body": {
+          "message": "hello",
+          "clientMsgId": "11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "status": 503,
+      "body": {
+        "ok": false,
+        "error": "not_written",
+        "reason": "precheck_refused"
+      }
+    },
+    "send.not_written_precheck_failed": {
+      "note": "503 not_written reason precheck_failed (no answer to the pre-check)",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/send",
+        "body": {
+          "message": "hello",
+          "clientMsgId": "11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "status": 503,
+      "body": {
+        "ok": false,
+        "error": "not_written",
+        "reason": "precheck_failed"
+      }
+    },
+    "send.bad_request_tid": {
+      "note": "400 bad_request reason bad_tid",
+      "request": {
+        "method": "POST",
+        "path": "/threads/AAAA/send",
+        "body": {
+          "message": "hello",
+          "clientMsgId": "11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "status": 400,
+      "body": {
+        "ok": false,
+        "error": "bad_request",
+        "reason": "bad_tid"
+      }
+    },
+    "send.bad_request_client_msg_id": {
+      "note": "400 bad_request reason bad_client_msg_id",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/send",
+        "body": {
+          "message": "hello",
+          "clientMsgId": "AAAAAAAA-1111-4111-8111-111111111111"
+        }
+      },
+      "status": 400,
+      "body": {
+        "ok": false,
+        "error": "bad_request",
+        "reason": "bad_client_msg_id"
+      }
+    },
+    "send.bad_request_message": {
+      "note": "400 bad_request reason bad_message",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/send",
+        "body": {
+          "message": "   ",
+          "clientMsgId": "11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "status": 400,
+      "body": {
+        "ok": false,
+        "error": "bad_request",
+        "reason": "bad_message"
+      }
+    },
+    "send.command_not_allowed": {
+      "note": "400 command_not_allowed",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/send",
+        "body": {
+          "message": "/status",
+          "clientMsgId": "11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "status": 400,
+      "body": {
+        "ok": false,
+        "error": "command_not_allowed"
+      }
+    },
+    "send.too_large": {
+      "note": "413 too_large (over the write link's hello limits, before writing)",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/send",
+        "body": {
+          "message": "hello",
+          "clientMsgId": "11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "status": 413,
+      "body": {
+        "ok": false,
+        "error": "too_large",
+        "reason": "image_too_large"
+      }
+    },
+    "send.too_large_engine": {
+      "note": "413 too_large reason engine_limit",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/send",
+        "body": {
+          "message": "hello",
+          "clientMsgId": "11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "status": 413,
+      "body": {
+        "ok": false,
+        "error": "too_large",
+        "reason": "engine_limit"
+      }
+    },
+    "send.outcome_unknown_ack_lost": {
+      "note": "502 outcome_unknown ack_lost",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/send",
+        "body": {
+          "message": "hello",
+          "clientMsgId": "11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "status": 502,
+      "body": {
+        "ok": false,
+        "error": "outcome_unknown",
+        "reason": "ack_lost"
+      }
+    },
+    "send.outcome_unknown_ack_timeout": {
+      "note": "502 outcome_unknown ack_timeout",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/send",
+        "body": {
+          "message": "hello",
+          "clientMsgId": "11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "status": 502,
+      "body": {
+        "ok": false,
+        "error": "outcome_unknown",
+        "reason": "ack_timeout"
+      }
+    },
+    "send.outcome_unknown_engine_refused": {
+      "note": "502 outcome_unknown engine_refused (any other engine refusal)",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/send",
+        "body": {
+          "message": "hello",
+          "clientMsgId": "11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "status": 502,
+      "body": {
+        "ok": false,
+        "error": "outcome_unknown",
+        "reason": "engine_refused"
+      }
+    },
+    "send.outcome_unknown_exception": {
+      "note": "502 outcome_unknown exception",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/send",
+        "body": {
+          "message": "hello",
+          "clientMsgId": "11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "status": 502,
+      "body": {
+        "ok": false,
+        "error": "outcome_unknown",
+        "reason": "exception"
+      }
+    },
+    "send.outcome_unknown_unexpected_ack": {
+      "note": "502 outcome_unknown unexpected_ack",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/send",
+        "body": {
+          "message": "hello",
+          "clientMsgId": "11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "status": 502,
+      "body": {
+        "ok": false,
+        "error": "outcome_unknown",
+        "reason": "unexpected_ack"
+      }
+    },
+    "sends.found": {
+      "note": "GET sends/:K: '<K>:user' found",
+      "request": {
+        "method": "GET",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/sends/11111111-1111-4111-8111-111111111111?since=1764299940000"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "thread": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "runId": "11111111-1111-4111-8111-111111111111",
+        "found": true,
+        "complete": true,
+        "wait": "ok",
+        "boot": "a1b2c3d4e5f6"
+      }
+    },
+    "sends.absent": {
+      "note": "GET sends/:K: the whole history read, K absent (complete, not found)",
+      "request": {
+        "method": "GET",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/sends/11111111-1111-4111-8111-111111111111?since=1764299940000"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "thread": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "runId": "11111111-1111-4111-8111-111111111111",
+        "found": false,
+        "complete": true,
+        "wait": null,
+        "boot": "a1b2c3d4e5f6"
+      }
+    },
+    "sends.incomplete": {
+      "note": "GET sends/:K: could not read back far enough (complete:false)",
+      "request": {
+        "method": "GET",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/sends/11111111-1111-4111-8111-111111111111?since=1764299940000"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "thread": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "runId": "11111111-1111-4111-8111-111111111111",
+        "found": false,
+        "complete": false,
+        "wait": null,
+        "boot": "a1b2c3d4e5f6"
+      }
+    },
+    "resend.accepted": {
+      "note": "202 resent:true (same id, one chat.send)",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/sends/11111111-1111-4111-8111-111111111111/resend",
+        "body": {
+          "message": "hello",
+          "originalAt": 1764299940000,
+          "sessionSha256": "500350f230ef17d0de44182d1a0889f590ca4a69e345199b40c3c88fb0828890"
+        }
+      },
+      "status": 202,
+      "body": {
+        "ok": true,
+        "runId": "11111111-1111-4111-8111-111111111111",
+        "thread": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "ack": "started",
+        "boot": "a1b2c3d4e5f6",
+        "sessionSha256": "500350f230ef17d0de44182d1a0889f590ca4a69e345199b40c3c88fb0828890",
+        "resent": true
+      }
+    },
+    "resend.refusal_final": {
+      "note": "409 resend_not_allowed refusal_final",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/sends/11111111-1111-4111-8111-111111111111/resend",
+        "body": {
+          "message": "hello",
+          "originalAt": 1764299940000,
+          "sessionSha256": "500350f230ef17d0de44182d1a0889f590ca4a69e345199b40c3c88fb0828890",
+          "previousRefusal": "conflict"
+        }
+      },
+      "status": 409,
+      "body": {
+        "ok": false,
+        "error": "resend_not_allowed",
+        "reason": "refusal_final"
+      }
+    },
+    "resend.window": {
+      "note": "409 resend_not_allowed window (> 24 h)",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/sends/11111111-1111-4111-8111-111111111111/resend",
+        "body": {
+          "message": "hello",
+          "originalAt": 1764213599999,
+          "sessionSha256": "500350f230ef17d0de44182d1a0889f590ca4a69e345199b40c3c88fb0828890"
+        }
+      },
+      "status": 409,
+      "body": {
+        "ok": false,
+        "error": "resend_not_allowed",
+        "reason": "window"
+      }
+    },
+    "resend.session_changed": {
+      "note": "409 resend_not_allowed session_changed",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/sends/11111111-1111-4111-8111-111111111111/resend",
+        "body": {
+          "message": "hello",
+          "originalAt": 1764299940000,
+          "sessionSha256": "4a5a940c867bac70ec16331e86e8cc3b341109f4364025da3cf70a3ae5af4d0b"
+        }
+      },
+      "status": 409,
+      "body": {
+        "ok": false,
+        "error": "resend_not_allowed",
+        "reason": "session_changed"
+      }
+    },
+    "resend.already_received": {
+      "note": "409 resend_not_allowed already_received",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/sends/11111111-1111-4111-8111-111111111111/resend",
+        "body": {
+          "message": "hello",
+          "originalAt": 1764299940000,
+          "sessionSha256": "500350f230ef17d0de44182d1a0889f590ca4a69e345199b40c3c88fb0828890"
+        }
+      },
+      "status": 409,
+      "body": {
+        "ok": false,
+        "error": "resend_not_allowed",
+        "reason": "already_received"
+      }
+    },
+    "resend.reconcile_incomplete": {
+      "note": "409 resend_not_allowed reconcile_incomplete",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/sends/11111111-1111-4111-8111-111111111111/resend",
+        "body": {
+          "message": "hello",
+          "originalAt": 1764299940000,
+          "sessionSha256": "500350f230ef17d0de44182d1a0889f590ca4a69e345199b40c3c88fb0828890"
+        }
+      },
+      "status": 409,
+      "body": {
+        "ok": false,
+        "error": "resend_not_allowed",
+        "reason": "reconcile_incomplete"
+      }
+    },
+    "resend.busy": {
+      "note": "409 busy on resend (the cap)",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/sends/11111111-1111-4111-8111-111111111111/resend",
+        "body": {
+          "message": "hello",
+          "originalAt": 1764299940000,
+          "sessionSha256": "500350f230ef17d0de44182d1a0889f590ca4a69e345199b40c3c88fb0828890"
+        }
+      },
+      "status": 409,
+      "body": {
+        "ok": false,
+        "error": "busy",
+        "busyThread": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    },
+    "resend.conflict": {
+      "note": "409 conflict: a resend whose body differs from the original",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/sends/11111111-1111-4111-8111-111111111111/resend",
+        "body": {
+          "message": "other text",
+          "originalAt": 1764299940000,
+          "sessionSha256": "500350f230ef17d0de44182d1a0889f590ca4a69e345199b40c3c88fb0828890"
+        }
+      },
+      "status": 409,
+      "body": {
+        "ok": false,
+        "error": "conflict"
+      }
+    },
+    "resend.other_thread": {
+      "note": "409 resend_not_allowed other_thread",
+      "request": {
+        "method": "POST",
+        "path": "/threads/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/sends/11111111-1111-4111-8111-111111111111/resend",
+        "body": {
+          "message": "hello",
+          "originalAt": 1764299940000,
+          "sessionSha256": "500350f230ef17d0de44182d1a0889f590ca4a69e345199b40c3c88fb0828890"
+        }
+      },
+      "status": 409,
+      "body": {
+        "ok": false,
+        "error": "resend_not_allowed",
+        "reason": "other_thread"
+      }
+    },
+    "review.busy_then_send": {
+      "note": "send refused busy in a conversation with turns",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/send",
+        "body": {
+          "message": "hello",
+          "clientMsgId": "11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "status": 409,
+      "body": {
+        "ok": false,
+        "error": "busy",
+        "busyThread": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    },
+    "review.resend_after_busy_null_hash": {
+      "note": "then the same-id resend with no session hash (the API has none for a refused send): session_changed, never accepted",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/sends/11111111-1111-4111-8111-111111111111/resend",
+        "body": {
+          "message": "hello",
+          "originalAt": 1764299940000,
+          "sessionSha256": null,
+          "previousRefusal": "busy"
+        }
+      },
+      "status": 409,
+      "body": {
+        "ok": false,
+        "error": "resend_not_allowed",
+        "reason": "session_changed"
+      }
+    },
+    "review.successor_send": {
+      "note": "the path the API takes instead: a NEW id through the ordinary send route: 202",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/send",
+        "body": {
+          "message": "hello",
+          "clientMsgId": "22222222-2222-4222-8222-222222222222"
+        }
+      },
+      "status": 202,
+      "body": {
+        "ok": true,
+        "runId": "22222222-2222-4222-8222-222222222222",
+        "thread": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "ack": "started",
+        "boot": "a1b2c3d4e5f6",
+        "sessionSha256": "500350f230ef17d0de44182d1a0889f590ca4a69e345199b40c3c88fb0828890"
+      }
+    },
+    "review.resend_unknown_no_record_null_hash": {
+      "note": "unknown id, no bridge record, no hash, existing session: session_changed (final for that id)",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/sends/33333333-3333-4333-8333-333333333333/resend",
+        "body": {
+          "message": "hello",
+          "originalAt": 1764299940000,
+          "sessionSha256": null
+        }
+      },
+      "status": 409,
+      "body": {
+        "ok": false,
+        "error": "resend_not_allowed",
+        "reason": "session_changed"
+      }
+    },
+    "runs.running": {
+      "note": "a live run (events: status + delta)",
+      "request": {
+        "method": "GET",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/runs/11111111-1111-4111-8111-111111111111"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "runId": "11111111-1111-4111-8111-111111111111",
+        "thread": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "status": "running",
+        "text": "partial",
+        "phase": "starting_model",
+        "steps": [],
+        "startedAt": 1764300000000,
+        "finishedAt": null,
+        "interrupted": false,
+        "resumed": null,
+        "boot": "a1b2c3d4e5f6"
+      }
+    },
+    "runs.done": {
+      "note": "a final reply event",
+      "request": {
+        "method": "GET",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/runs/11111111-1111-4111-8111-111111111111"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "runId": "11111111-1111-4111-8111-111111111111",
+        "thread": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "status": "done",
+        "text": "the answer",
+        "phase": null,
+        "steps": [],
+        "startedAt": 1764300000000,
+        "finishedAt": 1764300000000,
+        "interrupted": false,
+        "resumed": null,
+        "boot": "a1b2c3d4e5f6"
+      }
+    },
+    "runs.done_truncated": {
+      "note": "a final with stopReason length: done + truncated",
+      "request": {
+        "method": "GET",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/runs/11111111-1111-4111-8111-111111111111"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "runId": "11111111-1111-4111-8111-111111111111",
+        "thread": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "status": "done",
+        "text": "cut",
+        "phase": null,
+        "steps": [],
+        "startedAt": 1764300000000,
+        "finishedAt": 1764300000000,
+        "interrupted": false,
+        "resumed": null,
+        "truncated": true,
+        "boot": "a1b2c3d4e5f6"
+      }
+    },
+    "runs.error": {
+      "note": "an error event",
+      "request": {
+        "method": "GET",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/runs/11111111-1111-4111-8111-111111111111"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "runId": "11111111-1111-4111-8111-111111111111",
+        "thread": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "status": "error",
+        "text": "",
+        "phase": null,
+        "steps": [],
+        "startedAt": 1764300000000,
+        "finishedAt": 1764300000000,
+        "interrupted": false,
+        "resumed": null,
+        "boot": "a1b2c3d4e5f6"
+      }
+    },
+    "runs.error_rate_limited": {
+      "note": "an error event of kind rate_limit: errorCode rate_limited",
+      "request": {
+        "method": "GET",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/runs/11111111-1111-4111-8111-111111111111"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "runId": "11111111-1111-4111-8111-111111111111",
+        "thread": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "status": "error",
+        "text": "",
+        "phase": null,
+        "steps": [],
+        "startedAt": 1764300000000,
+        "finishedAt": 1764300000000,
+        "errorCode": "rate_limited",
+        "interrupted": false,
+        "resumed": null,
+        "boot": "a1b2c3d4e5f6"
+      }
+    },
+    "runs.stopped": {
+      "note": "an aborted event",
+      "request": {
+        "method": "GET",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/runs/11111111-1111-4111-8111-111111111111"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "runId": "11111111-1111-4111-8111-111111111111",
+        "thread": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "status": "stopped",
+        "text": "",
+        "phase": null,
+        "steps": [],
+        "startedAt": 1764300000000,
+        "finishedAt": 1764300000000,
+        "interrupted": false,
+        "resumed": null,
+        "boot": "a1b2c3d4e5f6"
+      }
+    },
+    "runs.interrupted_resumed": {
+      "note": "no live record; the engine continued K in another run after a restart: unknown + interrupted + resumed",
+      "request": {
+        "method": "GET",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/runs/11111111-1111-4111-8111-111111111111"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "runId": "11111111-1111-4111-8111-111111111111",
+        "thread": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "status": "unknown",
+        "text": "",
+        "phase": null,
+        "steps": [],
+        "startedAt": null,
+        "finishedAt": null,
+        "interrupted": true,
+        "resumed": {
+          "runId": "run-r2-event",
+          "text": "continuing after restart",
+          "textPending": false
+        },
+        "boot": "a1b2c3d4e5f6"
+      }
+    },
+    "runs.done_from_history": {
+      "note": "no live record; K's final row in history (after a bridge restart)",
+      "request": {
+        "method": "GET",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/runs/11111111-1111-4111-8111-111111111111"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "runId": "11111111-1111-4111-8111-111111111111",
+        "thread": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "status": "done",
+        "text": "the answer",
+        "phase": null,
+        "steps": [],
+        "startedAt": null,
+        "finishedAt": null,
+        "interrupted": false,
+        "resumed": null,
+        "boot": "a1b2c3d4e5f6"
+      }
+    },
+    "runs.done_text_pending": {
+      "note": "agent.wait ok, K's final row not readable yet: done + textPending",
+      "request": {
+        "method": "GET",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/runs/11111111-1111-4111-8111-111111111111"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "runId": "11111111-1111-4111-8111-111111111111",
+        "thread": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "status": "done",
+        "text": "",
+        "phase": null,
+        "steps": [],
+        "startedAt": null,
+        "finishedAt": null,
+        "interrupted": false,
+        "resumed": null,
+        "textPending": true,
+        "boot": "a1b2c3d4e5f6"
+      }
+    },
+    "runs.done_incomplete": {
+      "note": "agent.wait ok, no final row 30 s after K's last row: done + incomplete",
+      "request": {
+        "method": "GET",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/runs/11111111-1111-4111-8111-111111111111"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "runId": "11111111-1111-4111-8111-111111111111",
+        "thread": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "status": "done",
+        "text": "preamble",
+        "phase": null,
+        "steps": [],
+        "startedAt": null,
+        "finishedAt": null,
+        "interrupted": false,
+        "resumed": null,
+        "incomplete": true,
+        "boot": "a1b2c3d4e5f6"
+      }
+    },
+    "runs.queued": {
+      "note": "agent.wait pending before K's user row exists: queued, located:false",
+      "request": {
+        "method": "GET",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/runs/11111111-1111-4111-8111-111111111111"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "runId": "11111111-1111-4111-8111-111111111111",
+        "thread": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "status": "queued",
+        "text": "",
+        "phase": null,
+        "steps": [],
+        "startedAt": null,
+        "finishedAt": null,
+        "interrupted": false,
+        "resumed": null,
+        "located": false,
+        "boot": "a1b2c3d4e5f6"
+      }
+    },
+    "runs.unknown_unreachable": {
+      "note": "history unreadable, no live record: 502 engine_unavailable",
+      "request": {
+        "method": "GET",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/runs/11111111-1111-4111-8111-111111111111"
+      },
+      "status": 502,
+      "body": {
+        "ok": false,
+        "error": "engine_unavailable"
+      }
+    },
+    "runs.not_found": {
+      "note": "no live record, K not in this conversation: 404",
+      "request": {
+        "method": "GET",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/runs/11111111-1111-4111-8111-111111111111"
+      },
+      "status": 404,
+      "body": {
+        "ok": false,
+        "error": "not_found"
+      }
+    },
+    "runs.abort": {
+      "note": "chat.abort over the write link",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/runs/11111111-1111-4111-8111-111111111111/abort",
+        "body": {}
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "aborted": true
+      }
+    },
+    "history.rows": {
+      "note": "GET history: rows with runId and resumed",
+      "request": {
+        "method": "GET",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/history?limit=50"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "thread": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "messages": [
+          {
+            "role": "user",
+            "text": "hello",
+            "at": 1764299999950,
+            "id": "row0001",
+            "media": [],
+            "runId": "11111111-1111-4111-8111-111111111111"
+          },
+          {
+            "role": "assistant",
+            "text": "the answer",
+            "at": 1764299999960,
+            "id": "row0002",
+            "media": [],
+            "runId": "11111111-1111-4111-8111-111111111111",
+            "provider": "mock",
+            "model": "echo"
+          },
+          {
+            "role": "assistant",
+            "text": "continued",
+            "at": 1764299999980,
+            "id": "row0003",
+            "media": [],
+            "provider": null,
+            "model": null,
+            "resumed": true
+          }
+        ],
+        "earlier": null,
+        "found": true
+      }
+    },
+    "state.mixed": {
+      "note": "GET /threads/state: archived / new / unreadable",
+      "request": {
+        "method": "GET",
+        "path": "/threads/state?tids=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,legacy"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "threads": {
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+            "exists": true,
+            "archived": true,
+            "archiveReason": "age-retention",
+            "lastActivityAt": 1764299999000,
+            "hasActiveRun": false
+          },
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
+            "exists": false
+          },
+          "legacy": {
+            "exists": false
+          }
+        }
+      }
+    },
+    "restore.restored": {
+      "note": "POST restore of an archived conversation",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/restore",
+        "body": {}
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "thread": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "restored": true
+      }
+    },
+    "restore.not_found": {
+      "note": "POST restore of a conversation the engine never saw",
+      "request": {
+        "method": "POST",
+        "path": "/threads/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/restore",
+        "body": {}
+      },
+      "status": 404,
+      "body": {
+        "ok": false,
+        "error": "not_found"
+      }
+    },
+    "legacy.reset": {
+      "note": "POST /threads/legacy/reset",
+      "request": {
+        "method": "POST",
+        "path": "/threads/legacy/reset",
+        "body": {}
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "at": 1764300000000,
+        "earlier": false
+      }
+    },
+    "legacy.reset_busy": {
+      "note": "POST /threads/legacy/reset while an app conversation runs",
+      "request": {
+        "method": "POST",
+        "path": "/threads/legacy/reset",
+        "body": {}
+      },
+      "status": 409,
+      "body": {
+        "ok": false,
+        "error": "busy",
+        "busyThread": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    "search.results": {
+      "note": "POST /threads/search",
+      "request": {
+        "method": "POST",
+        "path": "/threads/search",
+        "body": {
+          "q": "hello",
+          "tids": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "legacy"
+          ]
+        }
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "results": [
+          {
+            "tid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "messageId": "msg000x",
+            "role": "user",
+            "at": 1764299999995,
+            "snippet": "hello there"
+          },
+          {
+            "tid": "legacy",
+            "messageId": "msg001x",
+            "role": "user",
+            "at": 1764299999995,
+            "snippet": "hello there"
+          }
+        ],
+        "truncated": false
+      }
+    },
+    "model.not_started": {
+      "note": "GET model of a never-used conversation",
+      "request": {
+        "method": "GET",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/model"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "thread": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "started": false,
+        "model": {
+          "id": null,
+          "source": "default"
+        },
+        "thinking": {
+          "level": null,
+          "default": null,
+          "levels": []
+        },
+        "fast": {
+          "enabled": null,
+          "source": null
+        },
+        "archived": false
+      }
+    },
+    "model.started": {
+      "note": "GET model of a used conversation",
+      "request": {
+        "method": "GET",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/model"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "thread": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "started": true,
+        "model": {
+          "id": "mock/echo",
+          "source": "default"
+        },
+        "thinking": {
+          "level": "low",
+          "default": null,
+          "levels": [
+            "low",
+            "high"
+          ]
+        },
+        "fast": {
+          "enabled": false,
+          "source": null
+        },
+        "archived": false
+      }
+    },
+    "model.set_not_started": {
+      "note": "POST model on a never-used conversation: 409 not_started",
+      "request": {
+        "method": "POST",
+        "path": "/threads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/model",
+        "body": {
+          "model": "mock/echo"
+        }
+      },
+      "status": 409,
+      "body": {
+        "ok": false,
+        "error": "not_started"
+      }
+    }
+  }
+}

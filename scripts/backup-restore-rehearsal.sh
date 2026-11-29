@@ -57,6 +57,12 @@ for acct, name in ((A, "A"), (B, "B")):
 for i in range(5): c.execute("INSERT INTO sync_records (account_id, kind, id, body) VALUES (%s,'task',gen_random_uuid(),%s::jsonb)", (A, '{"n":%d}' % i))
 for i in range(3): c.execute("INSERT INTO sync_records (account_id, kind, id) VALUES (%s,'task',gen_random_uuid())", (B,))
 c.execute("INSERT INTO audit_log (account_id, event) VALUES (%s,'bk.test')", (A,))
+# B4 (0007): A is the oldest account = the approved owner; it holds the legacy conversation, a thread and an accepted send
+c.execute("UPDATE accounts SET created_at = now() - interval '1 day' WHERE id = %s", (A,))
+L, T, KS = UUID("6c656761-6379-4000-8000-000000000000"), UUID("aaaaaaaa-0000-4000-8000-000000000001"), UUID("aaaaaaaa-0000-4000-8000-0000000000ff")
+c.execute("INSERT INTO basht_threads (account_id, id, legacy, title) VALUES (%s, %s, true, 'legacy'), (%s, %s, false, 'thread')", (A, L, A, T))
+c.execute("INSERT INTO basht_sends (account_id, client_msg_id, thread_id, body_sha256, state, run_id, engine_boot) "
+          "VALUES (%s, %s, %s, %s, 'accepted', %s, 'a1b2c3d4e5f6')", (A, KS, T, b"\x01" * 32, str(KS)))
 live, _ = create_session(c, A); dead, _ = create_session(c, B)
 assert revoke_session(c, B, dead)
 print(live, dead)
@@ -116,8 +122,9 @@ check("migrations are recorded and the runner is a no-op on the restored databas
 check("row counts survived (accounts 2, sync_records 8, audit 1, sessions 2)",
       [owner.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in ("accounts", "sync_records", "audit_log", "sessions")] == [2, 8, 1, 2])
 flags = {r[0]: (r[1], r[2]) for r in owner.execute("SELECT relname, relrowsecurity, relforcerowsecurity FROM pg_class WHERE relnamespace='public'::regnamespace AND relkind='r'")}
-check("RLS / FORCE flags are identical", flags == {"accounts": (True, False), "sessions": (True, False), "sync_records": (True, True),
-                                                   "audit_log": (True, True), "service_nonces": (False, False), "schema_migrations": (False, False)})
+from app.db import smoke
+check("RLS / FORCE flags are identical (every table, 0007 included)", flags == smoke.EXPECTED_RLS_FLAGS)
+check("B4 rows survived (legacy + 1 thread, 1 send)", [owner.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in ("basht_threads", "basht_sends")] == [2, 1])
 
 psycopg.connect(admin, autocommit=True).execute(f"CREATE ROLE {login} LOGIN PASSWORD 'bk' IN ROLE safwan_app NOSUPERUSER NOBYPASSRLS")
 rt = connect_runtime(make_conninfo(dst, user=login, password="bk"), production=True)
@@ -133,11 +140,23 @@ with owner_transaction(rt, A):
 with owner_transaction(rt, B):
     check("account B sees only its own 3 rows", rt.execute("SELECT count(*) FROM sync_records").fetchone()[0] == 3)
 check("no scope => no rows", rt.execute("SELECT count(*) FROM sync_records").fetchone()[0] == 0)
-privs = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE")
-got = {t: {p for p in privs if rt.execute("SELECT has_table_privilege(current_user,%s,%s)", (f"public.{t}", p)).fetchone()[0]}
-       for t in ("accounts", "sessions", "sync_records", "audit_log", "service_nonces", "schema_migrations")}
-check("runtime privilege set is exactly the intended one", got == {"accounts": {"SELECT"}, "sessions": {"SELECT", "INSERT"},
-      "sync_records": {"SELECT", "INSERT", "UPDATE"}, "audit_log": {"SELECT", "INSERT"}, "service_nonces": set(), "schema_migrations": set()})
+check("runtime privilege set is exactly the intended one (tables and column-level UPDATE, app.db.smoke)", smoke._privilege_matrix(rt))
+with owner_transaction(rt, B):
+    check("account B sees none of A's conversations or sends", rt.execute("SELECT (SELECT count(*) FROM basht_threads) + (SELECT count(*) FROM basht_sends)").fetchone()[0] == 0)
+with owner_transaction(rt, A):
+    check("account A still holds the legacy conversation", rt.execute("SELECT count(*) FROM basht_threads WHERE legacy").fetchone()[0] == 1)
+try:
+    with owner_transaction(rt, B):
+        rt.execute("INSERT INTO basht_threads (account_id, id, legacy, title) VALUES (%s, '6c656761-6379-4000-8000-000000000000', true, 'x') ON CONFLICT DO NOTHING", (B,))
+    check("a non-owner still cannot claim the legacy conversation (policy survived)", False)
+except psycopg.errors.InsufficientPrivilege:
+    check("a non-owner still cannot claim the legacy conversation (policy survived)", True)
+try:
+    with owner_transaction(rt, A):
+        rt.execute("UPDATE basht_sends SET state = 'reserved'")
+    check("the send state machine trigger survived", False)
+except psycopg.errors.CheckViolation:
+    check("the send state machine trigger survived", True)
 try:
     with owner_transaction(rt, B):  # B owns the revoked session; the trigger must survive the dump/restore
         rt.execute("UPDATE sessions SET revoked_at = NULL")

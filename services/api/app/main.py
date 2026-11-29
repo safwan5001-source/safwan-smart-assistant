@@ -6,6 +6,9 @@ from typing import Any
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from . import browser_token
@@ -20,6 +23,7 @@ from .basht_chat import router as basht_chat_router
 from .basht_live import router as basht_live_router
 from .basht_media import router as basht_media_router
 from .basht_control import router as basht_control_router
+from .basht_threads import router as basht_threads_router
 from .auth.owner import router as owner_auth_router
 from .permissions import PermissionMode, Risk, policy_matrix
 from .security import require_auth
@@ -28,6 +32,20 @@ from .tools import execute_tool, registry
 from .tools.builtin import register_builtin
 
 app = FastAPI(title="Safwan Assistant API", version=SERVICE_VERSION)
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_error(request, exc):
+    """FastAPI's own 422, unchanged, except when it cannot even be rendered: a lone UTF-16 surrogate in a JSON string ("\\ud800")
+    is refused by pydantic, and echoing it back raised UnicodeEncodeError (a 500). That one case is a plain 400 bad_request."""
+    try:
+        return await request_validation_exception_handler(request, exc)
+    except UnicodeEncodeError:
+        return JSONResponse(status_code=400, content={"detail": {"code": "bad_request", "reason": "bad_message"}})
+
+
+def _thread_photo_cap() -> int:
+    return 19 * 1024 * 1024 if get_settings().basht_threads else 1_048_576
 register_builtin(registry)
 app.include_router(internal_router)
 app.include_router(browser_tasks_router)
@@ -35,6 +53,7 @@ app.include_router(basht_chat_router)
 app.include_router(basht_live_router)
 app.include_router(basht_media_router)
 app.include_router(basht_control_router)
+app.include_router(basht_threads_router)  # B4: 404 for every route unless BASHT_THREADS=on
 app.include_router(owner_auth_router)
 # Ceilings applied BEFORE any body is buffered (independent review IR-A1). The browser routes take a ~100-byte JSON; the signed
 # prefix matches service_auth.MAX_BODY_BYTES. This layer only rejects; each route keeps its own authentication.
@@ -43,7 +62,14 @@ app.include_router(owner_auth_router)
 # The longest matching prefix wins (body_limit.py), so both route entries override the generic "/internal/" ceiling.
 app.add_middleware(BodyLimitMiddleware, limits=[("/internal/browser/", 4096), ("/internal/v1/browser/", 4096),
                                                 ("/internal/v1/basht/transcribe", 10 * 1024 * 1024),
-                                                ("/internal/v1/basht/send-media", 19 * 1024 * 1024), ("/internal/", 1_048_576)])
+                                                ("/internal/v1/basht/send-media", 19 * 1024 * 1024),
+                                                # B4: the two thread routes that carry photos (base64 JSON, same cap as send-media)
+                                                # ONLY while BASHT_THREADS=on (review M-6: flag off = the generic 1 MiB, as before);
+                                                # every other /threads/sends/* route keeps the generic 1 MiB
+                                                ("/internal/v1/basht/threads/send", _thread_photo_cap),
+                                                ("/internal/v1/basht/threads/sends/", 1_048_576),
+                                                ("/internal/v1/basht/threads/sends/resend", _thread_photo_cap),
+                                                ("/internal/", 1_048_576)])
 
 
 class TaskRequest(BaseModel):

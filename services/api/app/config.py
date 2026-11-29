@@ -25,6 +25,9 @@ class Settings:
     service_auth_secret: str | None = field(default=None, repr=False)
     service_auth_secret_previous: str | None = field(default=None, repr=False)
     service_nonce_store: str = "postgres"  # "memory" is honoured outside production only
+    # BASHT batch 4 (P2-B4-2): independent conversations. ON only for the exact value "on" (the engine's flag has the same name and
+    # rule); anything else, unset included, is OFF and every existing route behaves exactly as before (app/basht_threads.py).
+    basht_threads: bool = False
 
     @property
     def is_production(self) -> bool:
@@ -60,4 +63,5 @@ def get_settings() -> Settings:
         service_auth_secret=os.environ.get("SERVICE_AUTH_SECRET") or None,
         service_auth_secret_previous=os.environ.get("SERVICE_AUTH_SECRET_PREVIOUS") or None,
         service_nonce_store="memory" if os.environ.get("SERVICE_NONCE_STORE", "").strip().lower() == "memory" else "postgres",
+        basht_threads=os.environ.get("BASHT_THREADS") == "on",
     )

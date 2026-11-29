@@ -266,13 +266,23 @@ def history(body: HistoryBody, _: ServiceCall = Depends(require_service_call)):
     """POST with a JSON body: the BFF only ever calls fixed /internal/v1/* paths (no query strings, see apps/web/server/backend.ts)."""
     if not _KEY_RE.fullmatch(body.key):
         raise HTTPException(status_code=400, detail={"code": "bad_request"})
-    from .basht_media import cursor, row_extras
+    from .basht_media import cursor
     q = f"/history?key={quote(body.key, safe='')}&limit={body.limit}" + (f"&offset={body.offset}" if body.offset is not None else "")
     if body.before or body.around:
         q += f"&before={body.before}" if body.before else f"&around={body.around}"
     # an anchored read runs through the engine's CLI (a few seconds)
     j = _guard(lambda: _call("GET", q, timeout=30.0 if body.before or body.around else READ_TIMEOUT))
     msgs = j.get("messages") if isinstance(j.get("messages"), list) else []
+    out = history_rows(msgs)
+    nxt = j.get("nextOffset")
+    return {"key": body.key, "messages": out, "next_offset": nxt if isinstance(nxt, int) else None, "has_more": j.get("hasMore") is True,
+            "earlier": cursor(j.get("earlier"))}
+
+
+def history_rows(msgs: list, *, thread: bool = False) -> list[dict]:
+    """Engine history rows -> the fixed row shape (legacy /history and, B4, /threads/history). A thread row may also carry
+    `resumed: true` (the reply the engine continued after a restart, never re-executed)."""
+    from .basht_media import row_extras
     out: list[dict] = []
     pending_fallback: dict | None = None
     for m in msgs:
@@ -295,10 +305,13 @@ def history(body: HistoryBody, _: ServiceCall = Depends(require_service_call)):
             if pending_fallback and "fallback" not in row:
                 row["fallback"] = pending_fallback
             pending_fallback = None
+            if thread and m.get("resumed") is True:
+                row["resumed"] = True
+            run = m.get("runId")
+            if thread and isinstance(run, str) and _RUN_RE.fullmatch(run):  # the run this reply belongs to (= its clientMsgId)
+                row["runId"] = run
         out.append(row)
-    nxt = j.get("nextOffset")
-    return {"key": body.key, "messages": out, "next_offset": nxt if isinstance(nxt, int) else None, "has_more": j.get("hasMore") is True,
-            "earlier": cursor(j.get("earlier"))}
+    return out
 
 
 class SendBody(BaseModel):
@@ -559,6 +572,14 @@ def voice_status(_: ServiceCall = Depends(require_service_call)):
 
 # ── Engine status: version, build, capabilities, limits, link (the same cached engine read) ──
 ENGINE_FEATURES = VOICE_FEATURES + ("history.images.v1", "media.inline.v1", "media.guard.v1", "runs.runId.v1", "errorCode.rate_limited.v1")  # allow-list
+# B4 (P2-B4-2): the engine's thread capabilities (src/thread-keys.js THREAD_FEATURES). Passed on ONLY while the API's BASHT_THREADS
+# flag is on: with it off /engine-status is exactly what it was, whatever the engine advertises.
+THREAD_FEATURES = ("sessions.multi.v1", "send.ws.v1", "events.thread.v1")
+
+
+def _engine_features() -> tuple[str, ...]:
+    from .config import get_settings
+    return ENGINE_FEATURES + (THREAD_FEATURES if get_settings().basht_threads else ())
 ATTACHMENT_KEYS = ("maxImages", "maxImageBytes", "maxTotalImageBytes", "maxFileBytes", "maxInlineBytes")
 LINK_STATES = ("off", "connecting", "up", "down")
 SIGNING_MODES = ("off", "optional", "required")
@@ -590,7 +611,7 @@ def _engine_status_view(j: Any) -> dict[str, Any]:
     feats = j.get("features")
     if isinstance(feats, list):
         have = {f for f in feats[:64] if isinstance(f, str) and len(f) <= 40}
-        out["features"] = [f for f in ENGINE_FEATURES if f in have]
+        out["features"] = [f for f in _engine_features() if f in have]
     att = j.get("attachments")
     if isinstance(att, dict):
         out["attachments"] = {k: v for k in ATTACHMENT_KEYS
