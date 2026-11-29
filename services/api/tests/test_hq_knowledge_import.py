@@ -90,3 +90,22 @@ def test_leak_check_is_a_pure_function():
     f = knowledge_import.leak_findings([_rec(body="عميل شركة  النور يدفع متأخرًا")], tenants, [])
     assert f == [{"index": 0, "field": "body", "kind": "tenant_identifier", "tenant_id": "alnoor"}]
     assert knowledge_import.leak_findings([_rec(body="alnoorish is a word")], tenants, []) == []   # token, not substring
+
+
+@pytest.mark.parametrize("body,kind", [("call 055 123 4567", "mobile_sa"), ("+966-55-123-4567", "mobile_sa"),
+                                       ("٠٥٥١٢٣٤٥٦٧", "mobile_sa"), ("05\u200b51234567", "mobile_sa"),
+                                       ("هوية ١٠١٢٣٤٥٦٧٨", "national_id_sa")])
+def test_leak_check_formatted_and_arabic_digits(body, kind):
+    """P2-R M5: separators, Arabic-Indic digits and zero-width characters do not hide a mobile / national id."""
+    assert [f["kind"] for f in knowledge_import.leak_findings([_rec(body=body)], [], [])] == [kind]
+
+
+def test_leak_check_arabic_spelling_variants_and_tenant_records():
+    tenants = [{"tenant_id": "alamal", "display_name": "شركة الأمل للتجارة"}, {"tenant_id": "beta", "display_name": "مؤسسة النور"}]
+    for body in ("عميل شركة الامل للتجاره", "شركة الأمـــل للتجارة", "شركة الأَمَل للتجارة"):
+        assert [f["kind"] for f in knowledge_import.leak_findings([_rec(body=body)], tenants, [])] == ["tenant_identifier"], body
+    own = _rec(scope="tenant", tenant="beta", body="هوية المفوض 1012345678")       # personal ids are blocked in tenant records too
+    assert [f["kind"] for f in knowledge_import.leak_findings([own], tenants, [])] == ["national_id_sa"]
+    vat = _rec(scope="tenant", tenant="beta", body="Beta VAT TRN 300000000000003")   # the tenant's own company VAT number is allowed
+    assert knowledge_import.leak_findings([vat], tenants, []) == []
+    assert knowledge_import.leak_findings([_rec(body="Due 2026-11-30, amount 1,150.00 SAR")], tenants, []) == []

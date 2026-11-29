@@ -41,8 +41,21 @@ def _err(status: int, code: str, **extra):
     return HQError(status, code, **extra)
 
 
+_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")   # Arabic-Indic + Extended (NFKC keeps them)
+_PERSONAL_ID_HINT = re.compile(r"(?:هويه|هوية|اقامه|اقامة|سجل مدني|رقم مدني|iqama|national\s*id|\bid\s*(?:no|number|#)?\b|passport|جواز)")
+_NUM_SEP = re.compile(r"(?<=\d)[\s\-./()\u00a0]+(?=\d)")
+
+
 def _norm(s: str) -> str:
-    return " ".join(unicodedata.normalize("NFKC", s).casefold().split())
+    """P2-R M5: the SAME folding as business.norm_text (NFKC, casefold, Arabic diacritics/tatweel removed, alef/yeh/teh-marbuta
+    folded, zero-width/bidi marks removed) plus Arabic-Indic digits -> ASCII, so spelling variants of a tenant name match."""
+    from .business import norm_text
+    return norm_text(s).translate(_DIGITS)
+
+
+def _numeric_view(raw: str) -> str:
+    """Digits with their separators removed ('055 123 4567', '+966-55-123-4567', Arabic-Indic, zero-width) for the PII patterns."""
+    return _NUM_SEP.sub("", _norm(raw).replace("\u2212", "-"))
 
 
 def _squash(s: str) -> str:
@@ -76,7 +89,8 @@ def leak_findings(records: list[dict], tenants: list[dict], markers: list[dict])
                 if tid == own:
                     continue
                 name = _norm(t.get("display_name") or "")
-                if _has_token(text, tid) or (len(name) >= 3 and name in text):
+                sq = _squash(t.get("display_name") or "")
+                if _has_token(text, tid) or (len(name) >= 3 and name in text) or (len(sq) >= 6 and sq in squashed):
                     out.append({"index": i, "field": field, "kind": "tenant_identifier", "tenant_id": tid})
             for m in idents:
                 if m["tenant_id"] == own:
@@ -84,10 +98,20 @@ def leak_findings(records: list[dict], tenants: list[dict], markers: list[dict])
                 v = _norm(m["value"])
                 if v in text or (len(_squash(m["value"])) >= 6 and _squash(m["value"]) in squashed):
                     out.append({"index": i, "field": field, "kind": "tenant_identifier", "tenant_id": m["tenant_id"]})
-            if own is None:
-                for kind, rx in _BUILTIN.items():
-                    if rx.search(raw) or rx.search(unicodedata.normalize("NFKC", raw)):
+            # P2-R M5: personal identifiers (national id / iqama, mobile) are blocked in EVERY record: tenant knowledge is redacted too.
+            # Company-level identifiers (VAT TRN, IBAN) may legitimately appear in that tenant's own records, so only global ones.
+            views = (raw, unicodedata.normalize("NFKC", raw), _numeric_view(raw))
+            for kind, rx in _BUILTIN.items():
+                if own is not None and kind in ("vat_trn_sa", "iban_sa"):
+                    continue
+                if own is not None and kind == "national_id_sa":
+                    # A 10-digit number is also the shape of a commercial registration (CR), which a tenant's own records may hold:
+                    # in tenant records a national id / iqama is flagged when it is labelled as a personal id.
+                    if any(rx.search(v) for v in views) and _PERSONAL_ID_HINT.search(_norm(raw)):
                         out.append({"index": i, "field": field, "kind": kind})
+                    continue
+                if any(rx.search(v) for v in views):
+                    out.append({"index": i, "field": field, "kind": kind})
     seen, uniq = set(), []
     for f in out:
         key = tuple(sorted(f.items()))

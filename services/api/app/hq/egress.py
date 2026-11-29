@@ -29,6 +29,27 @@ TTL_DEFAULT = 24 * 3600
 TTL_MAX = 7 * 24 * 3600
 PRIVATE_SUFFIXES = ("localhost", "local", "internal", "railway.internal", "home.arpa", "lan", "intranet", "corp", "localdomain",
                     "invalid", "test", "example", "onion")
+# P2-R M8: multi-tenant hosting suffixes (anyone can get a subdomain) and public second-level suffixes. A grant that includes
+# subdomains of one of these would open arbitrary third-party hosts, so it is refused; an exact grant of a bare public suffix too.
+# Curated (no network fetch of the full Public Suffix List at runtime); extend here.
+SHARED_SUFFIXES = frozenset((
+    "github.io", "githubusercontent.com", "gitlab.io", "bitbucket.io", "codeberg.page", "herokuapp.com", "vercel.app", "now.sh",
+    "netlify.app", "netlify.com", "pages.dev", "workers.dev", "r2.dev", "web.app", "firebaseapp.com", "appspot.com",
+    "azurewebsites.net", "cloudapp.net", "blob.core.windows.net", "cloudfront.net", "amazonaws.com", "s3.amazonaws.com",
+    "storage.googleapis.com", "run.app", "blogspot.com", "wordpress.com", "wixsite.com", "weebly.com", "squarespace.com",
+    "notion.site", "sharepoint.com", "glitch.me", "repl.co", "replit.app", "onrender.com", "railway.app", "up.railway.app",
+    "fly.dev", "deno.dev", "supabase.co", "ngrok.io", "ngrok-free.app", "ngrok.app", "trycloudflare.com", "loca.lt",
+    "surge.sh", "000webhostapp.com", "pythonanywhere.com", "neocities.org", "framer.website", "webflow.io", "carrd.co",
+    "translate.goog", "duckdns.org", "no-ip.org", "dyndns.org"))
+_PUBLIC_2LD_LABELS = frozenset(("com", "net", "org", "gov", "edu", "co", "ac", "med", "sch", "pub", "mil", "or", "ne", "go"))
+
+
+def is_shared_suffix(d: str) -> bool:
+    """True for a multi-tenant hosting suffix or a public suffix (a bare TLD or e.g. com.sa / gov.sa / co.uk)."""
+    labels = d.split(".")
+    return d in SHARED_SUFFIXES or len(labels) == 1 or (len(labels) == 2 and labels[0] in _PUBLIC_2LD_LABELS)
+
+
 _HOST = re.compile(r"(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})")
 _GRANT_COLS = ("grant_id, agent_id, domain, include_subdomains, tenant_id, task_id, reason, status, category, ttl_seconds,"
                " requested_by, requested_at, decided_by, decided_at, valid_until, revoked_by, revoked_at,"
@@ -71,6 +92,8 @@ def request_grant(conn: psycopg.Connection, p: Principal, *, agent_id: str, doma
     if not p.is_owner and p.agent_id != agent_id:
         raise _err(403, "egress_request_of_another_agent")
     host = normalize_domain(domain)
+    if is_shared_suffix(host) and (include_subdomains or host not in SHARED_SUFFIXES):
+        raise _err(422, "domain_shared_suffix")              # P2-R M8: would open every tenant of a shared host / a whole public suffix
     try:
         with conn.transaction():
             r = conn.execute("SELECT * FROM hq.egress_request(%s, %s, %s, %s, %s, %s, %s)",

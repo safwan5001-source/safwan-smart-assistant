@@ -94,6 +94,19 @@ def test_domain_rules(hq, bad):
     assert _req(hq, "rawaj", bad).status_code == 422
 
 
+@pytest.mark.parametrize("domain,subs,ok_", [("github.io", True, False), ("herokuapp.com", True, False), ("com.sa", False, False),
+                                            ("gov.sa", True, False), ("vercel.app", True, False), ("github.io", False, True),
+                                            ("myorg.github.io", True, True), ("zatca.gov.sa", True, True)])
+def test_shared_hosting_and_public_suffixes(hq, domain, subs, ok_):
+    """P2-R M8: a grant that would open every tenant of a shared host (or a whole public suffix) is refused."""
+    seed(hq)
+    r = _req(hq, "rawaj", domain, include_subdomains=subs)
+    if ok_:
+        ok(r)
+    else:
+        assert r.status_code == 422 and code(r) == "domain_shared_suffix"
+
+
 def test_idn_domains_are_punycoded(hq):
     seed(hq)
     g = ok(_req(hq, "rawaj", "مثال.السعودية"))["grant"]

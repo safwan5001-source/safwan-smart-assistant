@@ -62,8 +62,14 @@ def test_normalisation_collides_descriptions_of_one_operation_and_nothing_else()
     assert business.compute(pay)[1] != business.compute({**pay, "target": {"id": "INV-1002"}})[1]
     j = {"kind": "journal", "date": "2026-11-01", "lines": [{"account": {"id": "1100"}, "debit": 10}, {"account": {"id": "4000"}, "credit": "10.0"}]}
     assert business.compute(j) == business.compute({**j, "lines": list(reversed(j["lines"]))})
-    g = {"kind": "generic", "payload": {"to": "x@example.com", "subject": "Hi", "id": 1, "client_id": 7, "notes": "n", "amount": 3}}
+    g = {"kind": "generic", "payload": {"to": "x@example.com", "subject": "Hi", "id": 1, "request_id": "r-7", "notes": "n", "amount": 3}}
     assert business.compute(g) == business.compute({"kind": "generic", "payload": {"subject": "hi", "to": "X@example.com", "amount": 3.0}})
+    # P2-R M6: business ids are kept (Daftra's client_id IS the customer): different customers never collide
+    gc = {"kind": "generic", "payload": {"action": "statement.send", "client_id": 7, "amount": 3}}
+    assert business.compute(gc)[1] != business.compute({**gc, "payload": {**gc["payload"], "client_id": 8}})[1]
+    assert business.compute(gc) == business.compute({**gc, "payload": {**gc["payload"], "Request_ID": "x", "trace_id": "t"}})
+    # a missing currency is the tenant default (SAR), not a different operation
+    assert business.compute({**INVOICE, "currency": None}) == business.compute({**INVOICE, "currency": "SAR"})
     for bad in ({"kind": "invoice"}, {"kind": "nope"}, {**INVOICE, "total": "abc"}, {**INVOICE, "date": "29/11/2026"},
                 {"kind": "journal", "date": "2026-11-01"}, {"kind": "generic", "payload": {}}, {**INVOICE, "currency": "riyal"}):
         with pytest.raises(business.FingerprintInvalid):

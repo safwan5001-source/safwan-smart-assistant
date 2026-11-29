@@ -4,8 +4,14 @@ The control plane computes the fingerprint itself from the business fields the e
 reservation; a caller never sends a fingerprint. Normalisation is deliberately conservative (it can only make two descriptions of
 the SAME operation collide, never split one operation into two): Unicode NFKC + casefold + whitespace collapse, Arabic tatweel
 and diacritics removed and alef / yeh / teh-marbuta variants folded; amounts as exact decimals without trailing zeros; dates as
-YYYY-MM-DD; line items as a sorted multiset; ids / notes / timestamps dropped from generic payloads (the broker writes the
-effect id into a document's notes, so notes must never distinguish two copies of one operation).
+YYYY-MM-DD; a missing currency is the tenant default (SAR); line items as a sorted multiset; OPERATIONAL ids (request / effect /
+task / trace / run ids, nonces), notes and timestamps dropped from generic payloads (the broker writes the effect id into a
+document's notes, so notes must never distinguish two copies of one operation). BUSINESS ids (customer_id, client_id, item_id,
+invoice_id, ...) are kept: two payloads for different customers never collide (P2-R M6; fingerprint v2).
+
+Scope (P2-R M6): this is a DOUBLE-SUBMIT guard for the same operation described the same way (retries, a second task, a second
+agent, the legacy path). It is not fraud protection: a deliberately different description (an extra field, another date, a
+counterparty by id instead of by name) is a different fingerprint by design. Oversight (Miyar) and the effects ledger cover the rest.
 
 Families (migrations_hq/0005): invoice / estimate / credit_note, payment, journal, generic. Window per family: hq.limits
 `business_fp_window_seconds_<kind>`. Blocking states: effect pending / in_flight / confirmed / unknown; legacy reserved /
@@ -28,15 +34,16 @@ from .auth import Principal
 
 KINDS = ("invoice", "estimate", "credit_note", "payment", "journal", "generic")
 DOC_KINDS = ("invoice", "estimate", "credit_note")
-FINGERPRINT_VERSION = 1
+FINGERPRINT_VERSION = 2                    # v2 (P2-R M6): business *_id keys kept; missing currency = DEFAULT_CURRENCY
 FP_LOCK = 72_620_245                      # advisory-lock namespace (two-int form): one (tenant, kind, fingerprint) at a time
 BLOCKING_EFFECT_STATES = ("pending", "in_flight", "confirmed", "unknown")
 MAX_LINES = 500
 MAX_DEPTH = 6
+DEFAULT_CURRENCY = "SAR"
 _IGNORED_GENERIC_KEYS = {"id", "ids", "uuid", "notes", "note", "comment", "comments", "memo", "remarks", "idempotency_key",
-                         "request_id", "client_msg_id", "nonce", "ts", "timestamp", "created_at", "updated_at", "effect_id",
-                         "task_id", "trace_id", "run_id"}
-_ID_SUFFIX = re.compile(r"(?:_ids?|Ids?)$")
+                         "idempotencykey", "request_id", "requestid", "client_msg_id", "message_id", "nonce", "ts", "timestamp",
+                         "created_at", "updated_at", "effect_id", "task_id", "trace_id", "run_id", "session_id", "proposal_ref",
+                         "correlation_id"}
 _DATE = re.compile(r"(\d{4})-(\d{2})-(\d{2})(?:[T ].*)?")
 _AR_DIACRITICS = re.compile("[ؐ-ًؚ-ٰٟۖ-ۭـ]")
 _AR_FOLD = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا", "ى": "ي",
@@ -100,7 +107,7 @@ def _ref(v: Any, what: str) -> str:
 
 def _currency(v: Any) -> str:
     if v in (None, ""):
-        return ""
+        return DEFAULT_CURRENCY
     if not isinstance(v, str) or not re.fullmatch(r"[A-Za-z]{3}", v.strip()):
         raise FingerprintInvalid("currency_invalid")
     return v.strip().upper()
@@ -130,7 +137,7 @@ def _canon_generic(v: Any, depth: int = 0) -> Any:
         raise FingerprintInvalid("payload_too_deep")
     if isinstance(v, dict):
         return {str(k): _canon_generic(x, depth + 1) for k, x in sorted(v.items(), key=lambda kv: str(kv[0]))
-                if str(k) not in _IGNORED_GENERIC_KEYS and not _ID_SUFFIX.search(str(k))}
+                if str(k).casefold() not in _IGNORED_GENERIC_KEYS}
     if isinstance(v, list):
         if len(v) > MAX_LINES:
             raise FingerprintInvalid("payload_too_large")
