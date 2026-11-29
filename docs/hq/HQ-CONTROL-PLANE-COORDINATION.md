@@ -63,29 +63,41 @@ Why this is safe for both:
 6. **Merging:** whichever lands first, the other rebases with no renumbering. A reviewer only checks that no file was added to
    the other team's directory.
 
-## 4. Shared session-key convention: `agent:<agentId>:app:<threadId>`
+## 4. Shared session-key convention — aligned with what B4 shipped (P2 Track C)
 
-B4 threads and HQ multi-agent sessions use **one** mapping, implemented once in `services/api/app/hq/session_keys.py`
-(`build()` / `parse()`, pure functions with no dependency on the HQ flag or database):
+**What B4 actually implemented** (origin/main `5809481` API + `0e03b24` app; engine `src/thread-keys.js`, sha256 `b9aea25e…`,
+pinned in `tests/fixtures/basht-threads-contract.json`):
+
+* The app and the API never handle an engine key. The API speaks **tids**: `legacy` or exactly 32 lowercase hex
+  (`app/basht_threads.py` `LEGACY_TID` / `TID_RE`; the one legacy row has the fixed id `6c656761-6379-4000-8000-000000000000`).
+* The engine bridge is the only builder of keys, in two forms, from a validated tid:
+
+| tid | qualified (history, `sessions.*`, `models.list`) | unqualified (write link: `chat.send` / `chat.abort`) |
+|---|---|---|
+| `legacy` | `agent:main:app:owner` | `app:owner` |
+| `<32 hex>` | `agent:main:app:owner:<32 hex>` | `app:owner:<32 hex>` |
+
+R1's draft (`agent:<agentId>:app:<threadId>`, threadId a dashed UUID) **did not match** and was never deployed; it is withdrawn.
+`services/api/app/hq/session_keys.py` now implements B4's format exactly (`build`, `unqualified`, `parse`, `thread_of_key`
+= the engine's `threadKeys` / `threadOfKey`), and HQ uses the same shape for app conversations with other agents:
 
 | Key | Meaning |
 |---|---|
-| `agent:main:app:owner` | the existing owner app session — the **legacy thread**, never renamed or reused |
-| `agent:main:app:<threadId>` | a B4 independent conversation with BASHT |
-| `agent:<agentId>:app:<threadId>` | an app thread with another agent (HQ), same shape |
+| `agent:main:app:owner` | B4's legacy owner conversation (never renamed or reused) |
+| `agent:main:app:owner:<tid>` | a B4 independent conversation with BASHT |
+| `agent:<agentId>:app:owner:<tid>` | (future, HQ) an app conversation of the owner with another agent; same tid grammar; `legacy` is main's only |
 
-Grammar: `agentId` = `[a-z][a-z0-9_-]{1,31}` (the HQ registry id grammar; `owner` is never an agent);
-`threadId` = `[a-z0-9][a-z0-9-]{2,63}` (a lowercase UUID fits). `owner` as a thread id is reserved for agent `main`. Every key
-built this way also matches the existing engine-key validator `basht_chat._KEY_RE` (tested).
+Rules (both tracks):
+* the **server builds keys**, a client sends a tid; nothing is lowercased, trimmed or decoded (B4 lab E1: the engine merges
+  unqualified keys case-insensitively and an uppercase qualified key hangs a request);
+* `thread_of_key()` maps **only** main's keys back to a B4 tid: an HQ agent's app key is never mistaken for a B4 conversation;
+* WhatsApp / channel keys (`agent:main:whatsapp:…`) and HQ hook keys (`hook:hq:…`, §4.1) are never produced or parsed as app keys;
+* B4 owns its tables in `public` (`basht_threads`, `basht_sends`); HQ refers to a conversation only by its key text and never reads
+  or references those tables (tested: no `basht_threads` / `basht_sends` / `public.` in the HQ SQL; no `hq.` in the app SQL).
 
-Rules:
-* The **server builds keys**; a client never sends a free-form key (B02: "no broad arbitrary session IDs").
-* B4 owns the thread table (in `public`, its own `0007`); it stores `agent_id` + `thread_id` and derives the key with the same
-  grammar (the B4 simulation in `tests/test_hq_migrations.py` uses a generated column for exactly that). HQ refers to an app
-  thread only by its key text.
-* WhatsApp and other channel sessions (`agent:main:whatsapp:…`) are never produced or parsed as app keys, and their mappings
-  are not altered.
-* Recommended for B4: import `app.hq.session_keys` (it is flag-independent) or mirror its grammar with the same tests.
+Drift protection: `tests/test_hq_b4_alignment.py` checks `session_keys` against B4's API constants, against the contract fixture
+(`legacyTid`, `tidPattern`) and against the engine's two key patterns pinned to the fixture's sha256 of `thread-keys.js`; a B4
+regeneration from a changed `thread-keys.js` fails it.
 
 ### 4.1 Hook sessions (HQ wake-ups) are a separate namespace
 
@@ -95,12 +107,29 @@ When the control plane wakes an agent for a task through the gateway's `/hooks`,
 `0002`). Lookups accept the logical key and the agent-scoped stored form `agent:<agentId>:hook:hq:<id>`. These keys never use the
 `:app:` segment, so they cannot collide with B4 threads, and B4 never writes or reads `hook:hq:` keys.
 
-## 5. Checklist for the P2-B4 implementer
+## 5. Checklist for the P2-B4 implementer — status after B4 merged
 
-- [ ] Your migration is `services/api/migrations/0007_<name>.sql` (or the next free number); nothing under `migrations_hq/`.
-- [ ] No `REFERENCES hq.…`, no view over `hq`.
-- [ ] Thread keys are built with `session_keys.build(agent_id, thread_id)`; the legacy `agent:main:app:owner` stays readable.
-- [ ] `tests/test_hq_migrations.py` still passes (it applies a B4-like `0007` before and after the HQ track).
+- [x] B4's migration is `services/api/migrations/0007_basht_threads.sql`; nothing under `migrations_hq/`.
+- [x] No `REFERENCES hq.…`, no view over `hq` (tested on the real file).
+- [x] Thread keys: B4's engine builds them (`threadKeys(tid)`); HQ's `session_keys` now mirrors that exactly (tested).
+- [x] `tests/test_hq_migrations.py` applies the **real** 0007 before and after the HQ track (both orders), plus a simulated next app
+      batch after HQ, and rolls HQ back with B4 rows in place (B4 data untouched).
+
+### 5.1 Dependency and merge order (both tracks, concrete)
+
+| Step | What | Depends on | Who |
+|---|---|---|---|
+| 1 | App `0001..0007` on `main` (B4-2 `5809481`, B4-3/4 `0e03b24`), `BASHT_THREADS` off | — | done (app) |
+| 2 | Branch `hq-p2-controlplane` rebased on `0e03b24`; HQ track `0001..0004` (R1–R1.3) + `0005..0007` (P2 Track C) | step 1 | HQ (local, not pushed) |
+| 3 | Review / PR of the HQ branch (after DEC-02: repos private) — merge **after** any app PR that is already open, rebasing HQ, never the other way | step 2 | owner |
+| 4 | Next app migration: takes `0008` in `migrations/` with no HQ coordination needed (HQ owns only `migrations_hq/`) | — | app |
+| 5 | Deploy: `python -m app.db.migrate` (app track, `safwan-db-job`, unchanged) **first**; then, only when the owner turns HQ on, `python -m app.hq.migrate` (nothing runs it today) | steps 3/4 | owner |
+| 6 | `HQ_CONTROL_PLANE_ENABLED=1` on the API (never before step 5 for HQ); `BASHT_THREADS` is independent of it | step 5 | owner |
+| 7 | Engine: broker `hq-cp-client` gets the P2 routes (§8); plugin sends `/usage/model-events` and `/budget/precheck` | step 6 | engine team |
+
+Conflict rules: whichever lands first, the other rebases with **no renumbering**; a reviewer only checks that no file was added to
+the other team's directory. Both tracks are independently re-runnable and independently roll back (§2, §3). The only shared file
+edited by both is `tests/test_internal_auth_boundary.py` (route inventory): resolve a conflict there by keeping both lists.
 
 ## 6. What the HQ track contains (for reviewers)
 

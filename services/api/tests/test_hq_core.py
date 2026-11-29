@@ -257,14 +257,21 @@ def test_preflight_reports_readiness_tenant_and_grant(hq):
     assert hq.agent("mizan", f"{P}/preflight", {"agent_id": "mimar"}).status_code == 403
 
 
-# ── session keys (shared with B4) ─────────────────────────────────────────────────────────────────────────────────────
+# ── session keys (shared with B4; aligned in P2 Track C with what B4 actually shipped) ────────────────────────────────────
 def test_session_key_convention():
-    assert session_keys.build("main", "owner") == "agent:main:app:owner"
-    k = session_keys.build("mizan", "6f1c0e2a-0000-4000-8000-000000000001")
-    assert session_keys.parse(k).agent_id == "mizan" and session_keys.parse("agent:main:app:owner").is_legacy_owner_thread
-    for bad in ("agent:mizan:app:owner", "agent:main:whatsapp:direct:+966", "agent:Main:app:x1y", "agent:main:app:a b",
-                "agent:owner:app:abc", "agent:main:app:" + "a" * 65):
+    tid = "6f1c0e2a00004000800000000000000a"
+    assert session_keys.build("main", "legacy") == "agent:main:app:owner"
+    assert session_keys.build("main", tid) == f"agent:main:app:owner:{tid}"
+    assert session_keys.unqualified("legacy") == "app:owner" and session_keys.unqualified(tid) == f"app:owner:{tid}"
+    k = session_keys.build("mizan", tid)
+    assert k == f"agent:mizan:app:owner:{tid}" and session_keys.parse(k).agent_id == "mizan"
+    assert session_keys.parse("agent:main:app:owner").is_legacy_owner_thread
+    assert session_keys.thread_of_key("agent:main:app:owner") == "legacy" and session_keys.thread_of_key(k) is None
+    for bad in ("agent:mizan:app:owner", "agent:main:whatsapp:direct:+966", "agent:Main:app:owner", "agent:main:app:owner:" + tid.upper(),
+                "agent:owner:app:owner:" + tid, "agent:main:app:owner:" + tid + "0", "agent:main:app:" + tid,
+                "agent:main:app:6f1c0e2a-0000-4000-8000-000000000001", "app:owner", "hook:hq:abc", "agent:main:hook:hq:abc",
+                " agent:main:app:owner", "agent:main:app:owner:legacy"):
         with pytest.raises(ValueError):
             session_keys.parse(bad)
     from app.basht_chat import _KEY_RE  # the existing engine-key validator accepts every key we build
-    assert _KEY_RE.fullmatch(k) and _KEY_RE.fullmatch(session_keys.build("main", "owner"))
+    assert _KEY_RE.fullmatch(k) and _KEY_RE.fullmatch(session_keys.build("main", "legacy"))

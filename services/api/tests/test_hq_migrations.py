@@ -1,8 +1,9 @@
 """Owner review point 1: the HQ migration track can never collide with the app track (B4's 0007 and later).
 
 HQ lives in schema `hq`, its files in migrations_hq/, its versions in hq.schema_migrations; the app runner and its files are
-untouched. These tests simulate B4 landing `0007` before AND after HQ, roll HQ back independently, and pin the security properties
-the existing suite pins for `public`.
+untouched. P2 Track C: B4's REAL `0007_basht_threads.sql` is on main now; these tests apply it before AND after the HQ track
+(and a simulated next app batch after HQ), roll HQ back independently with B4 data in place, and pin that HQ adds nothing to the
+security properties of `public` (compared with the same app track without HQ).
 """
 import re
 import shutil
@@ -18,14 +19,11 @@ from tests import pg_support
 from tests.hq_support import *  # noqa: F403
 
 HQ_VERSIONS = [m.version for m in discover(HQ_MIGRATIONS_DIR)]  # 0001, 0002, ... (its own contiguous sequence)
-B4_SQL = """-- simulated P2-B4 (B02 independent conversations): additive app-track migration
-CREATE TABLE app_threads (
-  account_id uuid NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-  thread_id  text NOT NULL CHECK (thread_id ~ '^[a-z0-9][a-z0-9-]{2,63}$'),
-  agent_id   text NOT NULL DEFAULT 'main',
-  session_key text GENERATED ALWAYS AS ('agent:' || agent_id || ':app:' || thread_id) STORED,
-  PRIMARY KEY (account_id, thread_id)
-);
+APP_VERSIONS = [m.version for m in discover()]                     # the real app track (B4's 0007 is on main since 5809481)
+B4_VERSION = "0007"                                                # P2-B4-2: migrations/0007_basht_threads.sql
+NEXT_APP = f"{len(APP_VERSIONS) + 1:04d}"                          # whatever number the app track takes next
+NEXT_APP_SQL = """-- simulated next app-track batch (additive, public only), to keep the property for every future app number
+CREATE TABLE app_next_batch (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, note text);
 """
 
 
@@ -37,44 +35,86 @@ def fresh_db():
     next(gen, None)
 
 
-@pytest.fixture
-def app_dir_with_b4(tmp_path: Path) -> Path:
-    d = tmp_path / "migrations"
+def _app_dir(tmp_path: Path, name: str, *, upto: str | None = None, extra: str | None = None) -> Path:
+    d = tmp_path / name
     d.mkdir()
     for f in MIGRATIONS_DIR.glob("*.sql"):
-        shutil.copy(f, d / f.name)
-    (d / "0007_b4_independent_threads.sql").write_text(B4_SQL)
+        if upto is None or f.name[:4] <= upto:
+            shutil.copy(f, d / f.name)
+    if extra:
+        (d / f"{NEXT_APP}_simulated_next_batch.sql").write_text(extra)
     return d
 
 
+@pytest.fixture
+def app_dir_before_b4(tmp_path: Path) -> Path:
+    return _app_dir(tmp_path, "before_b4", upto="0006")
+
+
+@pytest.fixture
+def app_dir_with_next(tmp_path: Path) -> Path:
+    return _app_dir(tmp_path, "with_next", extra=NEXT_APP_SQL)
+
+
+def _b4_and_hq_present(conn) -> bool:
+    return conn.execute("SELECT to_regclass('public.basht_threads') IS NOT NULL AND to_regclass('public.basht_sends') IS NOT NULL"
+                        " AND to_regclass('hq.tasks') IS NOT NULL AND to_regclass('hq.effects') IS NOT NULL").fetchone()[0]
+
+
 def test_hq_files_never_enter_the_app_track():
-    app_versions = [m.version for m in discover()]
-    assert app_versions == [f"{i:04d}" for i in range(1, len(app_versions) + 1)]
+    assert APP_VERSIONS == [f"{i:04d}" for i in range(1, len(APP_VERSIONS) + 1)]
+    assert B4_VERSION in APP_VERSIONS and any(m.filename == "0007_basht_threads.sql" for m in discover())
     assert not any("hq" in m.filename for m in discover())
     assert HQ_MIGRATIONS_DIR != MIGRATIONS_DIR and HQ_MIGRATIONS_DIR.parent == MIGRATIONS_DIR.parent
-    assert HQ_VERSIONS[:2] == ["0001", "0002"]  # its own contiguous sequence; R1.1 added 0002 without touching 0001
+    assert HQ_VERSIONS == [f"{i:04d}" for i in range(1, len(HQ_VERSIONS) + 1)]  # its own contiguous sequence
     for m in discover(HQ_MIGRATIONS_DIR):  # HQ never references a public object (no cross-track dependency in either direction)
         code_only = re.sub(r"--[^\n]*", "", m.sql)
         assert "public." not in code_only.lower()
         assert not re.search(r"\breferences\s+(?!hq\.)", code_only, re.I)
+        assert "basht_threads" not in code_only and "basht_sends" not in code_only
+    for m in discover():  # and the app track (B4 included) never references hq
+        code_only = re.sub(r"--[^\n]*", "", m.sql)
+        assert not re.search(r"\bhq\.", code_only), m.filename
 
 
-def test_b4_0007_before_hq_then_hq(fresh_db, app_dir_with_b4):
+def test_real_b4_0007_before_hq_then_hq(fresh_db):
+    """Order 1 (what main has now): the app track incl. B4's real 0007, then the HQ track."""
     with psycopg.connect(fresh_db, autocommit=True) as conn:
-        assert migrate(conn, app_dir_with_b4)[-1] == "0007"
+        assert migrate(conn) == APP_VERSIONS and APP_VERSIONS[-1] >= B4_VERSION
         assert migrate_hq(conn) == HQ_VERSIONS
-        assert migrate(conn, app_dir_with_b4) == [] and migrate_hq(conn) == []
+        assert migrate(conn) == [] and migrate_hq(conn) == []
         app = [r[0] for r in conn.execute("SELECT version FROM public.schema_migrations ORDER BY 1")]
-        assert app[-1] == "0007" and applied_hq(conn) == HQ_VERSIONS
+        assert app == APP_VERSIONS and applied_hq(conn) == HQ_VERSIONS and _b4_and_hq_present(conn)
 
 
-def test_hq_before_b4_then_b4_lands(fresh_db, app_dir_with_b4):
+def test_hq_before_real_b4_then_b4_lands(fresh_db, app_dir_before_b4):
+    """Order 2: a database at app 0006 gets the HQ track first, then B4's real 0007 lands: no renumbering, no conflict."""
     with psycopg.connect(fresh_db, autocommit=True) as conn:
-        migrate(conn)                           # today's app track (0001..0006)
+        assert migrate(conn, app_dir_before_b4) == [f"{i:04d}" for i in range(1, 7)]
         assert migrate_hq(conn) == HQ_VERSIONS
-        assert migrate(conn, app_dir_with_b4) == ["0007"]  # B4 ships later: no renumbering, no conflict
+        assert migrate(conn) == [v for v in APP_VERSIONS if v >= B4_VERSION]
+        assert migrate_hq(conn) == [] and migrate(conn) == []
+        assert _b4_and_hq_present(conn)
+
+
+def test_the_next_app_migration_lands_after_hq_too(fresh_db, app_dir_with_next):
+    with psycopg.connect(fresh_db, autocommit=True) as conn:
+        migrate(conn)
+        migrate_hq(conn)
+        assert migrate(conn, app_dir_with_next) == [NEXT_APP]
         assert migrate_hq(conn) == []
-        assert conn.execute("SELECT to_regclass('public.app_threads') IS NOT NULL AND to_regclass('hq.tasks') IS NOT NULL").fetchone()[0]
+
+
+def test_b4_threads_work_with_the_hq_track_installed(fresh_db):
+    """B4's own invariants (legacy row bound to the owner, FK, RLS) are unaffected by schema hq."""
+    with psycopg.connect(fresh_db, autocommit=True) as conn:
+        migrate(conn)
+        migrate_hq(conn)
+        acct = conn.execute("INSERT INTO accounts (display_name) VALUES ('owner') RETURNING id").fetchone()[0]
+        conn.execute("INSERT INTO basht_threads (account_id, id, title) VALUES (%s, gen_random_uuid(), 't')", (acct,))
+        assert conn.execute("SELECT count(*) FROM basht_threads").fetchone()[0] == 1
+        rollback_hq(conn, confirm=True)
+        assert conn.execute("SELECT count(*) FROM basht_threads").fetchone()[0] == 1
 
 
 def test_hq_refuses_to_run_before_the_app_track(fresh_db):
@@ -83,9 +123,9 @@ def test_hq_refuses_to_run_before_the_app_track(fresh_db):
             migrate_hq(conn)
 
 
-def test_independent_rollback_drops_only_hq(fresh_db, app_dir_with_b4):
+def test_independent_rollback_drops_only_hq(fresh_db):
     with psycopg.connect(fresh_db, autocommit=True) as conn:
-        migrate(conn, app_dir_with_b4)
+        migrate(conn)
         migrate_hq(conn)
         conn.execute("INSERT INTO accounts (display_name) VALUES ('kept')")
         with pytest.raises(MigrationError, match="confirmation"):
@@ -93,7 +133,7 @@ def test_independent_rollback_drops_only_hq(fresh_db, app_dir_with_b4):
         rollback_hq(conn, confirm=True)
         assert conn.execute("SELECT to_regnamespace('hq')").fetchone()[0] is None
         assert conn.execute("SELECT count(*) FROM accounts").fetchone()[0] == 1
-        assert migrate(conn, app_dir_with_b4) == []  # app track untouched and still up to date
+        assert migrate(conn) == []  # app track untouched and still up to date
         assert migrate_hq(conn) == HQ_VERSIONS          # and HQ can be re-applied from scratch
 
 
@@ -113,11 +153,15 @@ def test_hq_checksum_and_ahead_of_build_are_refused(fresh_db, tmp_path):
             migrate_hq(conn)
 
 
-def test_hq_does_not_change_the_public_security_properties(hq_db, owner_sql):
+def test_hq_does_not_change_the_public_security_properties(hq_db, owner_sql, fresh_db):
     q = lambda sql: owner_sql.execute(sql).fetchall()  # noqa: E731
-    public_defs = q("SELECT proname FROM pg_proc WHERE prosecdef AND pronamespace = 'public'::regnamespace ORDER BY 1")
-    assert [d[0] for d in public_defs] == ["auth_claim_nonce", "auth_ensure_owner", "auth_passkey_lookup", "auth_passkey_used",
-                                           "auth_resolve_session"]
+    defs_sql = "SELECT proname FROM pg_proc WHERE prosecdef AND pronamespace = 'public'::regnamespace ORDER BY 1"
+    public_defs = [d[0] for d in q(defs_sql)]
+    with psycopg.connect(fresh_db, autocommit=True) as app_only:   # the same app track WITHOUT hq: HQ adds no public definer
+        migrate(app_only)
+        assert public_defs == [d[0] for d in app_only.execute(defs_sql).fetchall()]
+    assert {"auth_claim_nonce", "auth_ensure_owner", "auth_passkey_lookup", "auth_passkey_used", "auth_resolve_session",
+            "basht_is_owner", "basht_owner_account"} <= set(public_defs)
     hq_defs = q("SELECT proname, proconfig FROM pg_proc WHERE prosecdef AND pronamespace = 'hq'::regnamespace ORDER BY 1")
     assert len(hq_defs) >= 10
     for name, cfg in hq_defs:
