@@ -58,9 +58,18 @@ export async function startThreadsStack({ dsn, threads = true, apiThreads = true
   const apiEnv = { PATH: process.env.PATH, HOME: process.env.HOME, APP_ENV: "development", SERVICE_NONCE_STORE: "memory", SERVICE_AUTH_SECRET: SERVICE_SECRET,
     APP_DATABASE_URL: runtimeDsn, OWNER_ACCESS_CODE: OWNER_CODE, BASHT_CORE_URL: engine.url, BASHT_APP_TOKEN: TOKEN, SSL_CERT_FILE: engine.caFile,
     ...(apiThreads ? { BASHT_THREADS: "on" } : {}) };
-  start("api", py, ["-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", String(apiPort), "--log-level", "warning"], { cwd: join(root, "services", "api"), env: apiEnv });
+  const startApi = (env) => start("api", py, ["-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", String(apiPort), "--log-level", "warning"], { cwd: join(root, "services", "api"), env });
+  let apiProc = startApi(apiEnv);
   const api = `http://127.0.0.1:${apiPort}`;
   await waitHttp(`${api}/health`, "API");
+  /** Restarts the API with the flag on or off (a rollback of BASHT_THREADS), same database and secrets. */
+  const restartApi = async ({ threads: on }) => {
+    apiProc.kill("SIGTERM");
+    await new Promise((r) => apiProc.once("exit", r));
+    const env = { ...apiEnv }; if (on) env.BASHT_THREADS = "on"; else delete env.BASHT_THREADS;
+    apiProc = startApi(env);
+    await waitHttp(`${api}/health`, "API (restarted)");
+  };
 
   // ── web (BFF): next start, unified owner login on ──
   const webPort = await freePort();
@@ -81,5 +90,5 @@ export async function startThreadsStack({ dsn, threads = true, apiThreads = true
     await tick(300);
     for (const f of cleanups.reverse()) { try { await f(); } catch { /* best effort */ } }
   };
-  return { web, api, engine, login, sql, ownerCode: OWNER_CODE, logs: () => Object.fromEntries(children.map((c) => [c.label, c.logOf().slice(-4000)])), stop };
+  return { web, api, engine, login, sql, restartApi, ownerCode: OWNER_CODE, logs: () => Object.fromEntries(children.map((c) => [c.label, c.logOf().slice(-4000)])), stop };
 }

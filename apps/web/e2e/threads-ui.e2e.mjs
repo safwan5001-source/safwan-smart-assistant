@@ -40,6 +40,8 @@ const newPage = async () => {
 const api = (ctx) => ({
   post: async (p, b) => (await ctx.request.post(`${s.web}/api/basht/${p}`, { headers: { origin: s.web, "sec-fetch-site": "same-origin" }, data: b })).json(),
 });
+// an 8×8 PNG (test data)
+const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEUlEQVR4nGOosDmBFTEMLQkACvNfAewFCf4AAAAASUVORK5CYII=", "base64");
 const shot = (page, name) => page.screenshot({ path: join(SHOTS, `${name}.png`) });
 const openList = async (page) => {
   if (await page.locator("dialog[open] .thread-list").count()) return;
@@ -176,6 +178,12 @@ try {
   const card = page.locator(".approval-card.critical");
   await card.waitFor({ timeout: 30_000 }).catch(() => {});
   check("resume guard: a critical card «تشغيل مستأنف بعد إعادة التشغيل» with the §12 text", (await card.count()) === 1 && (await card.innerText()).includes("النتيجة السابقة غير معروفة؛ تحقق من الحالة في دفترة قبل الموافقة"));
+  check("review I5: the critical card names the tool (passed by the API)", (await card.locator(".approval-tool").innerText().catch(() => "")) === "daftra-mcp__execute_tools");
+  // approve_sensitive: the guard's other request («أداة حساسة», severity critical, in every run) is styled critical too
+  s.engine.state.approvals.push({ id: "plugin:6f4d2e1b-2c3d-4e5f-8a9b-b2c3d4e5f6a7", kind: "plugin", summary: "أداة حساسة", title: "أداة حساسة",
+    session: "app", isApp: true, createdAt: Date.now() + 1, expiresAt: Date.now() + 30 * 60_000, decisions: ["allow-once", "deny"], thread: reports, severity: "critical", toolName: "message" });
+  await page.locator(".approval-card.critical", { hasText: "أداة حساسة" }).waitFor({ timeout: 30_000 }).catch(() => {});
+  check("review I5: approve_sensitive («أداة حساسة · message») is a critical card with its tool", await page.locator(".approval-card.critical", { hasText: "أداة حساسة" }).locator(".approval-tool", { hasText: "message" }).count() === 1);
   await card.scrollIntoViewIfNeeded().catch(() => {});
   await shot(page, "07-resume-guard-card");
   await openList(page);
@@ -213,21 +221,106 @@ try {
   await banner.waitFor();
   check("banner: «أُرشفت هذه المحادثة تلقائيًا بعد فترة دون نشاط.» with «استعادة»", (await banner.innerText()).includes("أُرشفت هذه المحادثة تلقائيًا بعد فترة دون نشاط.") && await banner.getByRole("button", { name: "استعادة" }).count() === 1);
   await page.getByRole("textbox", { name: "اكتب رسالة" }).fill("هل ما زلت هنا؟");
-  await page.getByRole("button", { name: "إرسال", exact: true }).click();
-  check("sending waits until it is restored (nothing reaches the engine)", !s.engine.state.calls.some((x) => x.path === `/threads/${old.thread.tid}/send`));
+  await page.keyboard.press("Enter"); // (Enter sends on a desktop only; on a phone the button is the way)
+  check("review m8: sending is disabled under the banner, and nothing reaches the engine", await page.getByRole("button", { name: "إرسال", exact: true }).isDisabled()
+    && !s.engine.state.calls.some((x) => x.path === `/threads/${old.thread.tid}/send`));
   await shot(page, "09-auto-archived-banner");
   await banner.getByRole("button", { name: "استعادة" }).click();
   await banner.waitFor({ state: "detached", timeout: 10_000 }).catch(() => {});
+  await page.getByRole("textbox", { name: "اكتب رسالة" }).fill("");
   check("restore: the banner goes and the engine was asked to restore", await page.locator(".thread-banner").count() === 0 && s.engine.state.calls.some((x) => x.path === `/threads/${old.thread.tid}/restore`));
 
   console.log("── ?c=<tid> (a push link): a deleted conversation says so");
   const gone = await c.post("threads", { title: "ستُحذف" });
   await c.post(`threads/${gone.thread.tid}`, { hidden: true, version: gone.thread.version });
   await page.goto(`${s.web}/chat?c=${gone.thread.tid}`);
-  check("?c= of a deleted conversation: «حُذفت هذه المحادثة…» and the current conversation stays", await waitText(page.locator(".composer"), "حُذفت هذه المحادثة. يمكنك استعادتها من «المحذوفة مؤخرًا».")
+  await sheet(page).waitFor({ timeout: 15_000 }).catch(() => {});
+  check("?c= of a deleted conversation (phone): the list opens on «المحذوفة مؤخرًا» and says «حُذفت هذه المحادثة…»; the current conversation stays",
+    await waitText(sheet(page), "حُذفت هذه المحادثة. يمكنك استعادتها من «المحذوفة مؤخرًا».")
+    && await sheet(page).getByRole("button", { name: "المحذوفة مؤخرًا" }).getAttribute("aria-pressed") === "true" && await waitText(sheet(page), "ستُحذف")
     && !(await header(page).innerText()).includes("ستُحذف"));
+  await shot(page, "11-deleted-link-opens-list");
+  await closeList(page);
   await page.goto(`${s.web}/chat?c=${old.thread.tid}`);
   check("?c= of a visible conversation opens it", await waitText(header(page), "محادثة قديمة"));
+
+  console.log("── review b43: switching conversations never carries a photo, a draft or a send along (I1–I3, I6)");
+  const B = (await c.post("threads", { title: "بي" })).thread.tid;
+  const openRow = async (title) => { await openList(page); await page.evaluate(() => window.dispatchEvent(new Event("focus"))); await tick(1700);
+    await page.evaluate(() => window.dispatchEvent(new Event("focus"))); const r = rowOf(page, title).locator(".thread-open"); await r.waitFor(); await r.click(); await waitText(header(page), title); };
+  const box = page.getByRole("textbox", { name: "اكتب رسالة" });
+  await openRow("المحادثة الأساسية");
+  await page.locator('input[type=file][aria-label="إضافة مرفقات من الجهاز"]').setInputFiles({ name: "p.png", mimeType: "image/png", buffer: PNG });
+  await page.locator(".composer img").first().waitFor({ timeout: 15_000 }).catch(() => {});
+  const inLegacy = await page.locator(".composer img").count();
+  await openRow("بي");
+  check("I1: a photo picked in one conversation is not in another's composer", inLegacy >= 1 && await page.locator(".composer img").count() === 0, `legacy ${inLegacy}`);
+  const sendsBefore = s.engine.sendCalls();
+  await box.fill("hello B");
+  await page.getByRole("button", { name: "إرسال", exact: true }).click();
+  await waitText(page.locator(".chat-log"), "رد باشت على: hello B");
+  const lastSend = s.engine.state.calls.filter((x) => x.method === "POST" && /\/threads\/[^/]+\/send$/.test(x.path)).at(-1);
+  check("I1: …and the message sent there carries no photo of the other conversation", s.engine.sendCalls() === sendsBefore + 1 && !lastSend?.body?.images, JSON.stringify(lastSend?.body?.images?.length));
+  await openRow("المحادثة الأساسية");
+  check("I1: the photo is still waiting in its own conversation", await page.locator(".composer img").count() === inLegacy);
+  await openRow("بي");
+  await box.fill("held #hold");
+  await page.getByRole("button", { name: "إرسال", exact: true }).click();
+  await tick(800);
+  await openRow("المحادثة الأساسية");
+  await box.fill("my legacy draft");
+  check("I2: another conversation is usable while a send is in flight elsewhere (send enabled)", await page.getByRole("button", { name: "إرسال", exact: true }).isEnabled());
+  await tick(10_000);
+  check("I2: the late answer of B's send leaves the legacy draft alone", await box.inputValue() === "my legacy draft");
+  const subLegacy = await page.locator(".chat-head small").innerText();
+  check("I6: the legacy header does not speak for B's run", !/يفكّر|يكتب الرد|تعذّر/.test(subLegacy), subLegacy);
+  await tick(5000);
+  await box.fill("draft written in legacy");
+  await page.evaluate((u) => navigator.serviceWorker?.dispatchEvent(new MessageEvent("message", { data: { type: "safwan:navigate", url: u } })), `/chat?c=${B}`);
+  await waitText(header(page), "بي");
+  check("I3: ?c= (a push opened in the app) switches like the list: the draft stays behind", await box.inputValue() === "");
+
+  console.log("── review B1: a delivered unknown message is never relabelled «لم تصل»");
+  await box.fill("cut msg #cut");
+  await page.getByRole("button", { name: "إرسال", exact: true }).click();
+  const pend = page.locator(".bubble.send-pending");
+  await pend.waitFor({ timeout: 20_000 });
+  const bt = (await (await ctx.request.get(`${s.web}/api/basht/threads/${B}`)).json()).thread;
+  await c.post(`threads/${B}`, { version: bt.version, hidden: true }); // deleted from another device
+  await pend.getByRole("button", { name: "عرض المحادثة" }).click();
+  await tick(3000);
+  check("B1: deleted elsewhere — the bubble still says «لم نتأكد هل وصلت الرسالة», never «لم تصل»", (await pend.innerText().catch(() => "")).includes("لم نتأكد هل وصلت الرسالة")
+    && !(await pend.innerText().catch(() => "")).includes("لم تصل هذه الرسالة"));
+  check("B1: …and the engine really has it", s.engine.state.threads.get(B)?.rows.some((r) => r.text === "cut msg #cut") === true);
+  await c.post(`threads/${B}`, { version: bt.version + 1, hidden: false });
+  await s.restartApi({ threads: false }); // a rollback of the flag
+  await pend.getByRole("button", { name: "عرض المحادثة" }).click();
+  await tick(3000);
+  check("B1: the flag switched off (rollback) — still «لم نتأكد…»", (await pend.innerText().catch(() => "")).includes("لم نتأكد هل وصلت الرسالة"));
+  await s.restartApi({ threads: true });
+  console.log("── follow-up (a): after a reload the unsettled send is shown again (no text on the device)");
+  s.engine.thread(B).rows = s.engine.thread(B).rows.filter((r) => r.text !== "cut msg #cut"); // (so the reconciliation cannot settle it)
+  await page.reload();
+  await waitText(header(page), "المحادثة الأساسية", 20_000);
+  await openRow("بي");
+  await pend.waitFor({ timeout: 20_000 }).catch(() => {});
+  check("(a): the bubble is back in its conversation, saying its text is not on this device, without «أرسل الآن»", (await pend.innerText().catch(() => "")).includes("نص هذه الرسالة غير محفوظ على هذا الجهاز")
+    && await pend.getByRole("button", { name: "أرسل الآن" }).count() === 0 && await pend.getByRole("button", { name: "تجاهل" }).count() === 1);
+  await shot(page, "12-restored-unknown-after-reload");
+  await pend.getByRole("button", { name: "تجاهل" }).click();
+  await pend.waitFor({ state: "detached", timeout: 10_000 }).catch(() => {});
+  check("(a): «تجاهل» settles it", await pend.count() === 0);
+
+  console.log("── review m6: the row menu by keyboard");
+  await openList(page);
+  await rowOf(page, "بي").getByRole("button", { name: "خيارات بي" }).click();
+  const first = await page.evaluate(() => document.activeElement?.textContent);
+  await page.keyboard.press("ArrowDown");
+  const second = await page.evaluate(() => document.activeElement?.textContent);
+  await page.keyboard.press("Escape");
+  const back = await page.evaluate(() => document.activeElement?.getAttribute("aria-label"));
+  check("m6: focus enters the menu, ↓ moves, Escape closes it and returns to «⋯» (the sheet stays)", first?.includes("إعادة تسمية") && second?.includes("تثبيت") && back === "خيارات بي" && await sheet(page).count() === 1, `${first} | ${second} | ${back}`);
+  await closeList(page);
 
   if (axeFile) {
     await openList(page);

@@ -9,6 +9,8 @@
 //             -> the API sees no HTTP answer -> `unknown`; a later read-only reconciliation finds "<K>:user"
 //   "#slow"   the reply takes 6 s (a run in flight: the busy line in another conversation)
 //   "#embed"  the reply carries the webchat markup ([embed …], <details>) the app must not render
+//   "#hold"   the engine accepts at once but its ANSWER to the send is held 8 s (a send still in flight while the owner moves on;
+//             adopted from the review's probe)
 import { createServer } from "node:https";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -114,7 +116,7 @@ export async function startFakeEngine({ certDir, token, threads = true, replyMs 
   const server = createServer({ key: readFileSync(join(certDir, "engine-key.pem")), cert: readFileSync(join(certDir, "engine-cert.pem")) }, (req, res) => {
     let raw = "";
     req.on("data", (d) => { raw += d; });
-    req.on("end", () => {
+    req.on("end", async () => {
       let body = null;
       try { body = raw ? JSON.parse(raw) : null; } catch { body = null; }
       const path = req.url ?? "/";
@@ -125,6 +127,7 @@ export async function startFakeEngine({ certDir, token, threads = true, replyMs 
         if (method !== req.method || !m) continue;
         const out = h(m, body, req);
         if (out === null) return; // the connection was dropped on purpose
+        if (/\/send$/.test(path) && /#hold/.test(body?.message ?? "")) await new Promise((r) => setTimeout(r, 8000));
         res.writeHead(out[0], { "content-type": "application/json" });
         res.end(JSON.stringify(out[1]));
         return;

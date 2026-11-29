@@ -94,6 +94,12 @@ await run(s, "threads", async () => {
   check("hide (delete) → into «recently deleted», pin cleared", hidden.status === 200 && hidden.j.thread.hidden === true && hidden.j.thread.pinned === false, JSON.stringify(hidden.j));
   const g = await get(`threads/${pinned[0]}`);
   check("?c= of a hidden conversation → 404 with hidden:true", g.status === 404 && g.j?.hidden === true, JSON.stringify(g.j));
+  const never = await get(`threads/${tid}/sends/${randomUUID()}`);
+  check("review B1: an id this conversation never recorded → 404 not_found {reason: no_send}", never.status === 404 && never.j?.reason === "no_send", JSON.stringify(never.j));
+  const hid = await get(`threads/${pinned[0]}/sends/${randomUUID()}`);
+  check("review B1: a hidden conversation → a bare 404 (never no_send)", hid.status === 404 && hid.j?.reason === undefined, JSON.stringify(hid.j));
+  const pend = await get("threads/sends/pending");
+  check("follow-up (a): the unsettled sends list (here: none left) answers, with the account", pend.status === 200 && Array.isArray(pend.j?.sends), JSON.stringify(pend.j));
   check("the legacy conversation cannot be hidden", (await post("threads/legacy", { hidden: true, version: 1 })).j?.error === "legacy_not_hideable");
   await tick(6500);
 });
