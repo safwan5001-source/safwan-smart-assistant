@@ -26,8 +26,29 @@ export const AXE_FILE = (() => {
  * reason, never silently: none today.
  */
 const AXE_EXCEPTIONS = {};
+/**
+ * Waits until the page's colours are final (review M-7): the theme attribute follows the emulated colour scheme (the app's
+ * preferences effect sets it after a media change, unless the owner chose one), no CSS transition or animation is running, and the
+ * computed colours of the body and the open dialog are the same over two consecutive frames. Never a fixed delay.
+ */
+export async function settled(page, ms = 5000) {
+  await page.evaluate(() => { window.__axeSample = null; });
+  await page.waitForFunction(() => {
+    const r = document.documentElement;
+    let chosen = null; try { chosen = localStorage.getItem("safwan-theme"); } catch { /* none */ }
+    const want = chosen === "dark" || chosen === "light" ? chosen : matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+    if (r.dataset.theme !== want) return false;
+    // a finite transition still running (an endless one — a spinner, a caret — never ends and is not a colour change)
+    if (document.getAnimations().some((a) => a.playState === "running" && a.effect?.getComputedTiming().endTime !== Infinity)) return false;
+    const els = [document.body, document.querySelector("dialog[open]"), document.querySelector(".composer"), document.querySelector(".chat-head")].filter(Boolean);
+    const sample = els.map((e) => { const c = getComputedStyle(e); return c.color + c.backgroundColor + c.borderColor; }).join("|");
+    const same = window.__axeSample === sample; window.__axeSample = sample;
+    return same;
+  }, null, { timeout: ms, polling: "raf" });
+}
+
 export async function axe(page, selector = "body") {
-  await page.waitForTimeout(700); // a theme switch or a sheet that just opened settles first (colours transition)
+  await settled(page); // a theme switch or a sheet that just opened settles first (review M-7: no fixed wait)
   if (!(await page.evaluate(() => "axe" in window))) await page.addScriptTag({ path: AXE_FILE });
   const r = await page.evaluate(async (sel) => {
     const out = await axe.run(document.querySelector(sel) ?? document, { runOnly: { type: "tag", values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"] }, resultTypes: ["violations"] });
