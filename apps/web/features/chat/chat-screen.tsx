@@ -186,7 +186,8 @@ export default function ChatScreen() {
     if (cParam === LEGACY_TID) { setTid(LEGACY_TID); setView({ kind: "main" }); return; }
     threadsClient.get(cParam).then(() => { setTid(cParam); setView({ kind: "main" }); setSheet(false); },
       (e: unknown) => {
-        if (e instanceof ThreadError && e.extra.hidden) { threadList.setTab("hidden"); setSheet(true); toast(THREAD_TEXT.hiddenOpened, "error"); }
+        // (a note in the conversation, not a toast: the list is a modal sheet on a phone, above the toasts)
+        if (e instanceof ThreadError && e.extra.hidden) { threadList.setTab("hidden"); setNotice(THREAD_TEXT.hiddenOpened); }
         else setNotice(e instanceof Error ? e.message : "المحادثة غير متاحة.");
       });
   }, [cParam, threadsOn, threadHook.gate]); // eslint-disable-line react-hooks/exhaustive-deps

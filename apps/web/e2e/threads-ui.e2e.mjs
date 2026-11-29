@@ -220,6 +220,15 @@ try {
   await banner.waitFor({ state: "detached", timeout: 10_000 }).catch(() => {});
   check("restore: the banner goes and the engine was asked to restore", await page.locator(".thread-banner").count() === 0 && s.engine.state.calls.some((x) => x.path === `/threads/${old.thread.tid}/restore`));
 
+  console.log("── ?c=<tid> (a push link): a deleted conversation says so");
+  const gone = await c.post("threads", { title: "ستُحذف" });
+  await c.post(`threads/${gone.thread.tid}`, { hidden: true, version: gone.thread.version });
+  await page.goto(`${s.web}/chat?c=${gone.thread.tid}`);
+  check("?c= of a deleted conversation: «حُذفت هذه المحادثة…» and the current conversation stays", await waitText(page.locator(".composer"), "حُذفت هذه المحادثة. يمكنك استعادتها من «المحذوفة مؤخرًا».")
+    && !(await header(page).innerText()).includes("ستُحذف"));
+  await page.goto(`${s.web}/chat?c=${old.thread.tid}`);
+  check("?c= of a visible conversation opens it", await waitText(header(page), "محادثة قديمة"));
+
   if (axeFile) {
     await openList(page);
     await tick(800); // the sheet's opening animation (opacity) must be over before contrast is measured
