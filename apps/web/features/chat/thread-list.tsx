@@ -236,6 +236,7 @@ export function PendingSendBubble({ p, now, onView, onSendNow, onIgnore, onCopy,
   const text = p.state === "interrupted" ? SEND_BUBBLE_TEXT.interrupted : p.state === "rejected" ? SEND_BUBBLE_TEXT.rejected : SEND_BUBBLE_TEXT.unknown;
   return (
     <article className={"bubble user send-pending " + p.state} data-send={p.clientMsgId} aria-label={text}>
+      <h2 className="sr-only">أنت، {formatTime(p.createdAt)}</h2>
       <span className="send-pending-text">{p.text || <span className="muted">{SEND_BUBBLE_TEXT.noText}</span>}{p.images.length ? <small className="muted"> · {p.images.length} صورة</small> : null}</span>
       <div className="send-state" role="status">
         <Icon name={p.state === "interrupted" ? "alert" : "info"} size={15} />

@@ -61,7 +61,9 @@
   border-radius: 99px; background: var(--surface-2); color: var(--text); border: 1px solid var(--border); font-size: 13px; font-weight: 600; }
 @media (min-width: 390px) { .model-chip { max-inline-size: 164px; } }
 .model-chip::after { content: ""; position: absolute; inset: -5px -2px; }
-.model-chip-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; unicode-bidi: plaintext; } /* a Latin name keeps its start; the ellipsis cuts the end */
+.model-chip-text { display: inline-flex; align-items: center; gap: 4px; min-width: 0; white-space: nowrap; }
+.chip-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; } /* the name is cut at its end (LTR for a Latin name); the level stays */
+.chip-meta { flex-shrink: 0; }
 .model-chip svg { flex-shrink: 0; color: var(--muted); }
 .model-chip[data-tone="accent"] { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border); }
 .model-chip[data-tone="accent"] svg { color: var(--accent); }
@@ -95,8 +97,14 @@
 .bubble:not(.system):not(.assistant) .icon-btn:hover { background: rgba(255, 255, 255, .14); }
 .bubble:not(.system):not(.assistant) .attach-chip { background: rgba(255, 255, 255, .14); border-color: rgba(255, 255, 255, .25); color: #fff; }
 .bubble.system, .bubble.assistant { align-self: flex-end; background: var(--surface-2); color: var(--text); border-color: var(--border); border-start-start-radius: 20px; border-start-end-radius: 6px; box-shadow: none; }
-.bubble.assistant { background: var(--surface); box-shadow: var(--shadow-sm), var(--hl); }
 .bubble.system { background: var(--surface-2); font-size: 14.5px; }
+/* B5: the owner's bubble stays on the start side (right in RTL, as before); BASHT's reply is the full width — no bubble, read first */
+.bubble.user { max-width: min(82%, 560px); font-size: 15.5px; line-height: 1.65; }
+.bubble.assistant { align-self: stretch; max-width: var(--measure); padding: 0 2px; border: 0; border-radius: 0; background: transparent; box-shadow: none; font-size: 16px; line-height: 1.8; }
+.bubble.assistant .who { margin-block-end: 6px; }
+.bubble.assistant .meta { margin-block-start: 2px; color: var(--muted); }
+.bubble.assistant .meta .icon-btn { color: var(--muted); }
+.bubble.focused { outline-offset: 6px; border-radius: 12px; }
 .bubble .who { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 700; color: var(--muted); margin-block-end: 4px; }
 .bubble.assistant .who { color: var(--accent); }
 .bubble .who .brand-mark { width: 20px; height: 20px; }
@@ -138,8 +146,8 @@
 .composer-line { display: block; padding-inline: 10px; font-size: 13px; line-height: 1.5; }
 .composer-error { color: var(--danger); }
 .primary-btn { flex-shrink: 0; }
-.primary-btn[data-kind="voice"] { background: var(--accent-soft); color: var(--accent); box-shadow: none; }
-.primary-btn.stop-btn { background: var(--text); color: var(--bg); box-shadow: none; }
+.primary-btn[data-kind="voice"], .primary-btn[data-kind="voice"]:hover:not(:disabled) { background: var(--accent-soft); color: var(--accent); box-shadow: none; filter: none; }
+.primary-btn.stop-btn, .primary-btn.stop-btn:hover:not(:disabled) { background: var(--text); color: var(--bg); box-shadow: none; }
 .primary-btn[data-kind="stopping"]:disabled { opacity: .7; }
 .primary-btn .spinner { width: 18px; height: 18px; border-color: currentColor; border-top-color: transparent; }
 @media (min-width: 900px) { .composer { padding: 8px 14px 14px; } }
@@ -154,7 +162,7 @@
 
 /* ── rich replies (Markdown, features/chat/message-body): logical properties; every block picks its own direction, code is LTR ── */
 .bubble .md-body { white-space: normal; display: grid; gap: 8px; min-width: 0; }
-.bubble:has(.md-table, .md-code) { max-width: min(96%, 680px); }
+.bubble.system:has(.md-table, .md-code) { max-width: min(96%, 680px); }
 .md-body :is(p, ul, ol, blockquote, pre, hr, h3, h4, h5, h6) { margin: 0; }
 .md-body :is(p, td) { white-space: pre-line; } /* a single line break in a reply stays a line break, as in plain text */
 .md-body :is(h3, h4, h5, h6) { line-height: 1.45; font-weight: 700; margin-block-start: 4px; }
@@ -168,24 +176,40 @@
 .md-body hr { width: 100%; border: 0; border-block-start: 1px solid var(--border-strong); }
 .md-body a { color: var(--accent); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px; }
 .md-body code { font-size: .88em; padding: .08em .4em; border-radius: 6px; background: var(--surface-2); border: 1px solid var(--border); unicode-bidi: isolate; overflow-wrap: anywhere; }
-.md-body .md-code { min-width: 0; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2); overflow: hidden; }
+.md-body .md-code { min-width: 0; border: 1px solid var(--border); border-radius: var(--radius); background: var(--code-bg); overflow: hidden; }
 .md-body .md-code-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-inline: 12px 2px; border-block-end: 1px solid var(--border); color: var(--muted); }
 .md-body .md-code-lang { font-family: var(--font-mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .md-body .md-code-copy { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding-inline: 12px; border-radius: 10px; color: var(--text); font-size: 13px; font-weight: 600; flex-shrink: 0; }
 .md-body .md-code-copy:hover { background: var(--surface-3); }
-.md-body pre { --cover: var(--surface-2); padding: 12px 14px; overflow-x: auto; font-size: 13px; line-height: 1.6; white-space: pre; tab-size: 2; overscroll-behavior-x: contain; }
+.md-body pre { --cover: var(--code-bg); padding: 12px 14px; overflow-x: auto; font-size: 13px; line-height: 1.6; white-space: pre; tab-size: 2; overscroll-behavior-x: contain; }
 .md-body pre code { padding: 0; border: 0; border-radius: 0; background: none; font-size: inherit; white-space: inherit; overflow-wrap: normal; }
-.md-body .md-table { overflow: auto; max-block-size: 60vh; border: 1px solid var(--border); border-radius: var(--radius); overscroll-behavior-x: contain; --cover: var(--surface); }
+/* B5 tables: SIDEWAYS scrolling inside the table only — no vertical scroll inside the log (A16) */
+.md-body .md-table { overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; --cover: var(--surface); }
 /* scroll shadows: a soft edge appears on the side that has more columns / code to scroll to (CSS only; works in both directions) */
 .md-body :is(.md-table, pre) {
   background: linear-gradient(to right, var(--cover) 40%, transparent) left / 32px 100% no-repeat local, linear-gradient(to left, var(--cover) 40%, transparent) right / 32px 100% no-repeat local,
     radial-gradient(farthest-side at 0 50%, var(--scroll-shade), transparent) left / 12px 100% no-repeat scroll, radial-gradient(farthest-side at 100% 50%, var(--scroll-shade), transparent) right / 12px 100% no-repeat scroll;
   --scroll-shade: rgba(23, 19, 43, .18); }
 :root[data-theme="dark"] .md-body :is(.md-table, pre) { --scroll-shade: rgba(0, 0, 0, .6); }
-.md-body table { width: max-content; min-width: 100%; font-size: 14px; }
-.md-body :is(th, td) { padding: 8px 12px; border-block-end: 1px solid var(--border); }
-.md-body td { white-space: normal; min-inline-size: 5em; max-inline-size: 18em; font-variant-numeric: tabular-nums; }
-.md-body thead th { position: sticky; inset-block-start: 0; z-index: 1; background: var(--surface-2); color: var(--text); font-size: 13px; }
+.md-body table { width: max-content; min-width: 100%; font-size: 14px; border-collapse: separate; border-spacing: 0; }
+.md-body :is(th, td) { padding: 8px 12px; border-block-end: 1px solid var(--border); line-height: 1.6; }
+.md-body td { white-space: normal; min-inline-size: 5em; max-inline-size: 18em; font-variant-numeric: tabular-nums; background: var(--surface); }
+.md-body tbody tr:nth-child(even) td { background-image: linear-gradient(var(--table-row), var(--table-row)); }
+.md-body thead th { position: sticky; inset-block-start: 0; z-index: 1; background: var(--table-head); color: var(--text); font-size: 12.5px; font-weight: 600; }
+/* the first column stays at the start side while the rest scrolls */
+.md-body :is(td, th).first { position: sticky; inset-inline-start: 0; z-index: 1; background-color: var(--sticky-col); border-inline-end: 1px solid var(--border); }
+.md-body thead th.first { z-index: 2; background: var(--table-head); }
+/* numeric columns: left-to-right, aligned on the units, tabular digits — never reversed by the paragraph's direction */
+.md-body :is(td, th).num { direction: ltr; text-align: end; font-variant-numeric: tabular-nums; white-space: nowrap; min-inline-size: 0; }
+.md-tablebox { margin: 0; min-width: 0; display: grid; border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; background: var(--surface); }
+.md-table-bar { display: flex; align-items: center; gap: 2px; padding-inline: 12px 2px; font-size: 12.5px; color: var(--muted); border-block-end: 1px solid var(--border); background: var(--surface); }
+.md-table-bar .grow { flex: 1; }
+.md-tool { display: inline-flex; align-items: center; gap: 4px; min-block-size: 44px; padding: 0 10px; border-radius: 10px; font-size: 13px; font-weight: 600; color: var(--text); }
+.md-tool:hover { background: var(--surface-2); }
+.md-body .md-table[data-folded="true"] tbody tr:nth-child(n+26) { display: none; }
+.md-more { justify-self: start; min-block-size: 44px; padding: 0 12px; font-size: 13.5px; font-weight: 600; color: var(--accent); }
+.md-body pre[data-folded="true"] { max-block-size: calc(30 * 1.6em + 24px); overflow: hidden; -webkit-mask-image: linear-gradient(to bottom, #000 82%, transparent); mask-image: linear-gradient(to bottom, #000 82%, transparent); }
+.md-table-sheet .md-table-big { overflow: auto; max-block-size: calc(92dvh - 120px); border: 1px solid var(--border); border-radius: var(--radius); }
 .md-body tbody tr:last-child td { border-block-end: 0; }
 .md-body :is(pre, .md-table):focus-visible { outline-offset: -3px; }
 .md-body .md-img { max-width: 100%; height: auto; border-radius: var(--radius); }
@@ -227,3 +251,23 @@
 .sheet-row small { font-size: 12px; font-weight: 400; color: var(--muted); }
 .plus-foot { display: flex; gap: 8px; align-items: flex-start; font-size: 12.5px; line-height: 1.7; color: var(--muted); }
 .plus-foot svg { flex-shrink: 0; margin-block-start: 3px; color: var(--ok); }
+
+/* ── B5 a new conversation and loading ── */
+.chat-empty { display: grid; justify-items: center; gap: 10px; padding: 24px 4px 8px; text-align: center; margin-block: auto; }
+.chat-empty-mark { inline-size: 84px; block-size: 84px; border-radius: 50%; box-shadow: 0 0 0 3px var(--surface), 0 0 0 5px var(--accent-border), var(--elev-float); }
+.chat-empty-title { font-size: 21px; font-weight: 700; }
+.chat-empty p { max-inline-size: 34ch; font-size: 14px; line-height: 1.7; }
+.suggest-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; inline-size: 100%; max-inline-size: 460px; margin-block-start: 6px; }
+.suggest-card { display: grid; gap: 2px; min-block-size: 64px; padding: 10px 12px; border-radius: var(--radius-lg); background: var(--surface); border: 1px solid var(--border); text-align: start; box-shadow: var(--shadow-sm); }
+.suggest-card span { display: flex; align-items: center; gap: 6px; font-size: 14px; font-weight: 700; }
+.suggest-card svg { color: var(--accent); flex-shrink: 0; }
+.suggest-card small { font-size: 12px; color: var(--muted); }
+.suggest-card:hover { border-color: var(--accent-border); }
+.chat-skel { display: grid; gap: 10px; }
+.chat-skel .skel { display: block; block-size: 14px; border-radius: 8px; background: linear-gradient(100deg, var(--skel-a) 30%, var(--skel-b) 50%, var(--skel-a) 70%); background-size: 200% 100%; animation: media-shimmer 1.4s linear infinite; }
+.chat-skel .skel.own { justify-self: start; inline-size: 62%; block-size: 56px; border-radius: 20px; margin-block: 6px; }
+.chat-skel .skel.own.short { inline-size: 44%; block-size: 44px; }
+.chat-skel .skel.line.short { inline-size: 58%; }
+@media (prefers-reduced-motion: reduce) { .chat-skel .skel { animation: none; } }
+/* the «غير مؤكدة» bubble (B4): the owner's bubble on a light surface, a dashed warning edge */
+.bubble.send-pending { border: 1.5px dashed var(--warn); background: var(--surface); }

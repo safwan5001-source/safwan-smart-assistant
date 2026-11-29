@@ -17,7 +17,13 @@ export default function ModelChip({ chip, onOpen }: { chip: Chip; onOpen: () => 
   return (
     <button type="button" className="model-chip" data-tone={chip.tone} data-loading={chip.loading ? "true" : undefined} disabled={chip.disabled}
       onClick={onOpen} aria-haspopup="dialog" aria-label={chip.aria} title={chip.aria}>
-      <span className="model-chip-text"><Bidi text={chip.label} /></span>
+      <span className="model-chip-text">{(() => {
+        // the model's name (cut at its end if it must be) and the level / «سريع» after it (never cut)
+        const [name, ...rest] = chip.label.split(" · ");
+        const latin = /^[A-Za-z0-9]/.test(name);
+        return <><span className="chip-name" dir={latin ? "ltr" : undefined} lang={latin ? "en" : undefined}>{latin ? name : <Bidi text={name} />}</span>
+          {rest.length > 0 && <span className="chip-meta">· {rest.join(" · ")}</span>}</>;
+      })()}</span>
       <Icon name="chevron" size={14} aria-hidden="true" />
     </button>
   );

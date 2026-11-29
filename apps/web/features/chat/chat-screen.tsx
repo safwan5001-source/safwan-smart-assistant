@@ -17,7 +17,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import Icon from "@/components/icon";
 import Modal from "@/components/modal";
-import { BrandMark, Empty, ListSkeleton, Notice } from "@/components/ui";
+import { BrandMark, ChatSkeleton, Empty, ListSkeleton, Notice } from "@/components/ui";
 import { useDialogs } from "@/components/dialogs";
 import { aiReady, useAssistant } from "@/components/assistant-context";
 import { useHydrated, useMediaQuery, useStore, useStoreError } from "@/lib/hooks";
@@ -80,15 +80,22 @@ import ThreadActions from "./thread-actions";
 import "./chat.css";
 
 /** Tap-to-fill starters: they only put text in the composer; nothing is sent until the user presses send. */
-const STARTERS: { label: string; text: string }[] = [
-  { label: "أضف مهمة", text: "/مهمة " },
-  { label: "ذكّرني غدًا", text: "ذكرني بكرة الساعة 9 " },
-  { label: "تصفح تجريبي", text: "/متصفح" },
+const STARTERS: { label: string; hint: string; text: string; icon: "spark" | "tasks" | "clock" | "integrations" }[] = [
+  { label: "رتّب أولويات اليوم", hint: "من مهامك وتذكيراتك", text: "رتّب أولويات اليوم من مهامي وتذكيراتي", icon: "spark" },
+  { label: "أضف مهمة", hint: "«/مهمة» ثم النص", text: "/مهمة ", icon: "tasks" },
+  { label: "ذكّرني غدًا", hint: "تذكير على جهازك", text: "ذكرني بكرة الساعة 9 ", icon: "clock" },
+  { label: "تصفح تجريبي", hint: "قراءة فقط، بموافقتك", text: "/متصفح", icon: "integrations" },
 ];
 
 type Preview = { name: string; url: string; kind: "image" | "pdf" };
 type View = { kind: "main" } | { kind: "engine"; key: string } | { kind: "archive"; id: string };
 type Item = TimelineItem<Message, BashtMessage, PendingLocal>;
+
+/** B5: a hidden heading per message («باشت، 10:42» / «أنت، 10:41») so VoiceOver's headings rotor walks the conversation message by
+ *  message (h2 under the conversation's h1). */
+function MsgHeading({ who, at }: { who: string; at: number }) {
+  return <h2 className="sr-only">{who}{at > 0 ? `، ${formatTime(at)}` : ""}</h2>;
+}
 
 export default function ChatScreen() {
   const hydrated = useHydrated();
@@ -547,6 +554,7 @@ export default function ChatScreen() {
   /** A message kept on this device (the conversation's local events, or an archived thread). */
   const localBubble = (threadId: string, m: Message) => (
     <article key={m.id} className={"bubble " + (m.role ?? "user")}>
+      <MsgHeading who={(m.role ?? "user") === "user" ? "أنت" : m.role === "system" ? "النظام" : "باشت"} at={m.created} />
       {m.role && m.role !== "user" && <span className="who">{m.role === "system" ? <><Icon name="info" size={14} />النظام</> : <><BrandMark size="xs" />باشت</>}</span>}
       {m.browser
         ? (m.browser.mode === "interactive"
@@ -572,6 +580,7 @@ export default function ChatScreen() {
     const parsed = parseVoiceNote(p.text);
     return (
       <article key={"p-" + p.clientMsgId} className="bubble user">
+        <MsgHeading who="أنت" at={p.sentAt} />
         {parsed.text}
         {p.status === "loading" && <span className="media-thumb loading" aria-busy="true" aria-label="جارٍ تحميل الصورة" />}
         <MessageMedia sessionKey={null} messageId={null} media={[]} local={p.images} localFailed={p.status === "failed"} onOpen={openViewer} onRetry={retryMedia} localOnly />
@@ -590,6 +599,7 @@ export default function ChatScreen() {
     const localImgs = idx >= 0 ? localMedia.byRow.get(localRowKey(m, idx)) : undefined;
     return (
     <article key={key} id={m.id ? "m-" + m.id : undefined} className={"bubble " + m.role + (m.id && m.id === basht.focusId ? " focused" : "")}>
+      <MsgHeading who={m.role === "assistant" ? "باشت" : m.role === "system" ? "النظام" : "أنت"} at={m.at} />
       {m.role === "assistant" && <span className="who"><BrandMark size="xs" />باشت</span>}
       {m.role === "assistant" && m.resumed && <ResumedTag />}
       {note.voice && <span className="voice-tag"><Icon name="mic" size={13} />رسالة صوتية</span>}
@@ -750,14 +760,18 @@ export default function ChatScreen() {
             announce={announce}>
             {view.kind === "main" && (
               <>
-                {bashtOn && basht.gate === "open" && basht.messages === null && <ListSkeleton rows={3} h={48} />}
+                {bashtOn && basht.gate === "open" && basht.messages === null && <ChatSkeleton />}
                 {!items.length && !live && !claudeLive && (bashtOn ? basht.messages !== null || basht.gate !== "open" : true) && (
-                  <Empty icon="spark" brand title="أهلًا، أنا باشت. بماذا أبدأ؟"
-                    action={<div className="suggest" aria-label="اقتراحات للبدء">{STARTERS.map((s) => (
-                      <button key={s.label} type="button" onClick={() => { fillDraft(s.text); input.current?.focus(); }}><Icon name="spark" size={15} />{s.label}</button>))}</div>}>
-                    اكتب ما تريد إنجازه؛ ينفّذه باشت بصلاحياتك وذاكرته المشتركة، وتبقى الموافقات الحساسة في مساراتها.
-                    <span style={{ display: "block", marginBlockStart: 8 }}>أوامر سريعة على جهازك: <span className="kbd">/مهمة</span> · <span className="kbd">/متصفح</span> (قراءة فقط) · <span className="kbd">/متصفح تفاعلي</span> (بموافقتك لكل خطوة)</span>
-                  </Empty>
+                  <div className="chat-empty">
+                    <BrandMark size="lg" className="chat-empty-mark" />
+                    <h2 className="chat-empty-title">مرحبًا، بماذا نبدأ؟</h2>
+                    <p className="muted">{threadsOn && tid !== LEGACY_TID ? "محادثة جديدة بسياقها الخاص. شخصية باشت وذاكرته المعتمدة مشتركة."
+                      : "اكتب ما تريد إنجازه؛ ينفّذه باشت بصلاحياتك وذاكرته المشتركة، وتبقى الموافقات الحساسة في مساراتها."}</p>
+                    {/* tap-to-fill: a suggestion only puts text in the composer; nothing is sent until «إرسال» */}
+                    <div className="suggest-grid" role="group" aria-label="اقتراحات للبدء">{STARTERS.map((s) => (
+                      <button key={s.label} type="button" className="suggest-card" onClick={() => { fillDraft(s.text); input.current?.focus(); }}>
+                        <span><Icon name={s.icon} size={16} />{s.label}</span><small>{s.hint}</small></button>))}</div>
+                  </div>
                 )}
                 {timeline}
                 {threadsOn && threadHook.pending.map((p) => (
@@ -767,8 +781,9 @@ export default function ChatScreen() {
                 ))}
                 {live && (
                   <>
-                    <article className="bubble user">{parseVoiceNote(live.prompt).voice && <span className="voice-tag"><Icon name="mic" size={13} />رسالة صوتية</span>}{parseVoiceNote(live.prompt).text}<LiveImages images={live.images} onOpen={(its, i) => setViewer({ items: its, index: i })} /></article>
+                    <article className="bubble user"><MsgHeading who="أنت" at={live.at} />{parseVoiceNote(live.prompt).voice && <span className="voice-tag"><Icon name="mic" size={13} />رسالة صوتية</span>}{parseVoiceNote(live.prompt).text}<LiveImages images={live.images} onOpen={(its, i) => setViewer({ items: its, index: i })} /></article>
                     <article className="bubble assistant streaming" aria-busy="true">
+                      <MsgHeading who="باشت" at={0} />
                       <span className="who"><BrandMark size="xs" />باشت</span>
                       {liveText ? <MessageBody text={liveText} /> : <span className="muted"><span className="typing" aria-hidden="true"><i /><i /><i /></span> باشت يفكّر…</span>}
                       <RunSteps steps={live.steps} />
