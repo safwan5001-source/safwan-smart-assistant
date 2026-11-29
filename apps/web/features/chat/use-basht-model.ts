@@ -22,7 +22,7 @@ export function useBashtModel(open: boolean, replying: boolean, tid?: string | n
   const gen = useRef(0);
   // one conversation's settings never show in another: a different conversation starts from nothing and is read afresh
   const shownTid = useRef(tid);
-  if (shownTid.current !== tid) { shownTid.current = tid; gen.current++; if (state !== null) setState(null); }
+  if (shownTid.current !== tid) { shownTid.current = tid; gen.current++; if (state !== null) setState(null); if (error) setError(""); } // (review m4: nor its error)
   const read = useCallback(() => (tid ? threadsClient.modelState(tid) : bashtClient.modelState()), [tid]);
 
   /** Reads the engine. With `settled`, re-reads (≤ ~2 s) until the requested change shows. Returns true only when the state was

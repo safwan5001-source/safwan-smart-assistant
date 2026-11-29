@@ -1111,3 +1111,6 @@ dialog[open].voice-dialog .vs { animation: vs-in var(--t-slow) var(--ease); }
 @media (prefers-reduced-motion: reduce) { .thread-live { animation: none; } .thread-menu { animation: none; } }
 .thread-msg { position: sticky; inset-block-start: 0; z-index: 6; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px; align-items: start;
   padding-block: 4px; background: var(--surface); }
+/* review m5: every action of the B4 pieces is a 44 px target */
+.thread-busy .icon-btn.sm, .thread-msg .icon-btn.sm { width: 44px; height: 44px; }
+.thread-busy .btn-link, .thread-intro .btn, .thread-banner .btn, .thread-rows .thread-item > .btn { min-height: 44px; min-width: 44px; }

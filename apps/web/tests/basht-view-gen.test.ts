@@ -11,7 +11,7 @@ describe("keyboard send respects the photo-preparation barrier", () => {
     expect(chat).toMatch(/if \(e\.key === "Enter" && !e\.shiftKey && desktop\) \{ e\.preventDefault\(\); void send\(\); \}/);
     const send = body(chat, /const send = async \(\) => \{/);
     const barrier = send.search(/if \(bashtOn && pics\.preparing\) \{ setNotice\([^)]*\); return; \}/);
-    const busyLine = send.search(/setBusy\(true\)/);
+    const busyLine = send.search(/setBusyFor\(sendKey, true\)/); // (B4: busy per conversation)
     expect(barrier).toBeGreaterThan(-1);
     expect(barrier).toBeLessThan(busyLine);
   });

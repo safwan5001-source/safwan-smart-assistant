@@ -11,7 +11,7 @@ import Icon from "@/components/icon";
 import { useDialogs } from "@/components/dialogs";
 import { Empty, ListSkeleton, Notice } from "@/components/ui";
 import { formatTime } from "@/lib/format";
-import { canSendNow, LEGACY_TID, LEGACY_TITLE, MAX_PINS, PIN_LIMIT_TEXT, RESUMED_TAG, SEND_BUBBLE_TEXT, threadErrorText, type BashtThread, type PendingSend, type ThreadTab } from "@/lib/basht-threads";
+import { canSendNever, canSendNow, LEGACY_TID, LEGACY_TITLE, MAX_PINS, PIN_LIMIT_TEXT, RESUMED_TAG, SEND_BUBBLE_TEXT, threadErrorText, type BashtThread, type PendingSend, type ThreadTab } from "@/lib/basht-threads";
 import type { ThreadListApi } from "./use-thread-list";
 
 const TABS: { id: ThreadTab; label: string }[] = [{ id: "active", label: "النشطة" }, { id: "archived", label: "المؤرشفة" }, { id: "hidden", label: "المحذوفة مؤخرًا" }];
@@ -51,9 +51,11 @@ type Props = {
   runningIn: string | null; disabled?: boolean;
   /** false inside the phone's sheet, which has its own «المحادثات» title. */
   heading?: boolean;
+  /** A note from outside the list (e.g. «حُذفت هذه المحادثة…» for a ?c= link to a deleted conversation). */
+  notice?: string;
 };
 
-export default function ThreadList({ list, openTid, onOpen, onResetLegacy, runningIn, disabled, heading = true }: Props) {
+export default function ThreadList({ list, openTid, onOpen, onResetLegacy, runningIn, disabled, heading = true, notice = "" }: Props) {
   const { confirm, prompt, toast } = useDialogs();
   const [menu, setMenu] = useState<string | null>(null);
   // a refusal is shown IN the list too: on a phone the list is a modal sheet, above the page's toasts
@@ -100,9 +102,9 @@ export default function ThreadList({ list, openTid, onOpen, onResetLegacy, runni
         {TABS.map((t) => <button key={t.id} type="button" aria-pressed={list.tab === t.id} onClick={() => { setMenu(null); list.setTab(t.id); }}>{t.label}</button>)}
       </div>
       {list.error && list.available !== false && <Notice tone="warn" role="status">{list.error}</Notice>}
-      {msg && (
+      {(msg || notice) && (
         <div className="thread-msg" role="alert">
-          <Notice tone="warn">{msg}</Notice>
+          <Notice tone="warn">{msg || notice}</Notice>
           <button type="button" className="icon-btn sm" onClick={() => setMsg("")} aria-label="إخفاء الرسالة"><Icon name="close" size={16} /></button>
         </div>
       )}
@@ -121,7 +123,7 @@ export default function ThreadList({ list, openTid, onOpen, onResetLegacy, runni
                 <button type="button" className="thread-open" disabled={t.hidden} onClick={() => { setMenu(null); onOpen(t.tid); }}>
                   <strong><bdi>{t.title}</bdi></strong>
                   <small className="thread-sub">
-                    {t.pinned && <span className="thread-pin" aria-label="مثبّتة"><Icon name="pin" size={13} /></span>}
+                    {t.pinned && <span className="thread-pin"><Icon name="pin" size={13} /><span className="sr-only">مثبّتة</span></span>}
                     {t.legacy && t.title !== LEGACY_TITLE && <span className="thread-tag">{THREAD_TEXT.legacyTag}</span>}
                     {running && <span className="thread-live" aria-hidden="true" />}
                     <span className="num">{sub}</span>
@@ -131,9 +133,9 @@ export default function ThreadList({ list, openTid, onOpen, onResetLegacy, runni
                   <button type="button" className="btn btn-sm" onClick={() => void unhide(t)} aria-label={`استعادة ${t.title}`}>{THREAD_TEXT.restore}</button>
                 ) : (
                   <span className="thread-menu-wrap">
-                    <button type="button" className="icon-btn sm" aria-haspopup="menu" aria-expanded={menu === t.tid} aria-label={`خيارات ${t.title}`} onClick={() => { setMsg(""); setMenu((m) => (m === t.tid ? null : t.tid)); }}><Icon name="more" size={18} /></button>
+                    <button type="button" id={`thread-menu-${t.tid}`} className="icon-btn sm" aria-haspopup="menu" aria-expanded={menu === t.tid} aria-label={`خيارات ${t.title}`} onClick={() => { setMsg(""); setMenu((m) => (m === t.tid ? null : t.tid)); }}><Icon name="more" size={18} /></button>
                     {menu === t.tid && (
-                      <ThreadMenu onClose={() => setMenu(null)} items={[
+                      <ThreadMenu triggerId={`thread-menu-${t.tid}`} onClose={() => setMenu(null)} items={[
                         { label: "إعادة تسمية", icon: "edit", run: () => rename(t) },
                         ...(!t.archived ? [{ label: t.pinned ? "إلغاء التثبيت" : "تثبيت", icon: "pin" as const, run: () => pin(t) }] : []),
                         { label: t.archived ? THREAD_TEXT.unarchive : "أرشفة", icon: "archive", run: () => archive(t) },
@@ -155,21 +157,37 @@ export default function ThreadList({ list, openTid, onOpen, onResetLegacy, runni
 }
 
 type MenuItem = { label: string; icon: "edit" | "pin" | "archive" | "trash" | "repeat"; run: () => unknown; danger?: boolean };
-function ThreadMenu({ items, onClose }: { items: MenuItem[]; onClose: () => void }) {
+/** The row menu (review m6): focus moves into it, ↑/↓/Home/End move between its items, Escape (or Tab) closes it and gives the focus
+ *  back to its «⋯» button; a tap outside closes it. Escape never closes the sheet around the list. */
+export function ThreadMenu({ items, onClose, triggerId }: { items: MenuItem[]; onClose: () => void; triggerId: string }) {
   const box = useRef<HTMLDivElement>(null);
+  const close = useRef(onClose);
+  close.current = onClose;
   useEffect(() => {
-    box.current?.querySelector<HTMLButtonElement>("button")?.focus();
-    const out = (e: PointerEvent) => { if (box.current && !box.current.contains(e.target as Node) && !(e.target as HTMLElement).closest?.("[aria-haspopup=menu]")) onClose(); };
-    // Escape closes the menu only (not the sheet around the list)
-    const key = (e: KeyboardEvent) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); onClose(); } };
+    box.current?.querySelector<HTMLButtonElement>("[role=menuitem]")?.focus();
+    const back = () => { close.current(); document.getElementById(triggerId)?.focus(); };
+    const out = (e: PointerEvent) => { if (box.current && !box.current.contains(e.target as Node) && !(e.target as HTMLElement).closest?.("[aria-haspopup=menu]")) close.current(); };
+    const key = (e: KeyboardEvent) => {
+      if (!box.current) return;
+      const all = [...box.current.querySelectorAll<HTMLButtonElement>("[role=menuitem]")];
+      const at = all.indexOf(document.activeElement as HTMLButtonElement);
+      const to = (i: number) => { e.preventDefault(); all[(i + all.length) % all.length]?.focus(); };
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); back(); }
+      else if (e.key === "Tab") back();
+      else if (e.key === "ArrowDown") to(at + 1);
+      else if (e.key === "ArrowUp") to(at < 0 ? -1 : at - 1);
+      else if (e.key === "Home") to(0);
+      else if (e.key === "End") to(-1);
+    };
     document.addEventListener("pointerdown", out);
     document.addEventListener("keydown", key, true);
     return () => { document.removeEventListener("pointerdown", out); document.removeEventListener("keydown", key, true); };
-  }, [onClose]);
+  }, [triggerId]);
   return (
-    <div ref={box} className="thread-menu" role="menu">
+    <div ref={box} className="thread-menu" role="menu" aria-labelledby={triggerId}>
       {items.map((it) => (
-        <button key={it.label} type="button" role="menuitem" className={it.danger ? "danger" : undefined} onClick={() => { onClose(); void it.run(); }}>
+        <button key={it.label} type="button" role="menuitem" tabIndex={-1} className={it.danger ? "danger" : undefined}
+          onClick={() => { close.current(); document.getElementById(triggerId)?.focus(); void it.run(); }}>
           <Icon name={it.icon} size={17} />{it.label}
         </button>
       ))}
@@ -208,22 +226,25 @@ export const ResumedTag = () => <span className="resumed-tag"><Icon name="repeat
  * sent. Buttons: «عرض المحادثة» (re-read), «أرسل الآن» (the API's resend route, only inside its window and rules), «تجاهل», and —
  * whenever «أرسل الآن» is not offered — «انسخ النص إلى المسودة». Nothing here is ever automatic.
  */
-export function PendingSendBubble({ p, now, onView, onSendNow, onIgnore, onCopy, busy }: { p: PendingSend; now: number; onView: () => void; onSendNow: () => void; onIgnore: () => void; onCopy: () => void; busy?: boolean }) {
-  // a send the API never recorded (`never_reserved`) can go again with the same id; an interrupted run never offers «أرسل الآن»
-  const sendable = p.reason === "never_reserved" || canSendNow(p, now);
+export function PendingSendBubble({ p, now, onView, onSendNow, onIgnore, onCopy, busy, acting }: { p: PendingSend; now: number; onView: () => void; onSendNow: () => void; onIgnore: () => void; onCopy: () => void; busy?: boolean;
+  /** An owner action on this bubble is in flight: its buttons wait (review m2). */
+  acting?: boolean }) {
+  // a send the API PROVED it never recorded (404 no_send) can go again with the same id; an interrupted run never offers «أرسل الآن»;
+  // a bubble read back after a reload has no text on this device: it cannot be resent or copied, only viewed or ignored
+  const sendable = canSendNever(p) || canSendNow(p, now);
   const text = p.state === "interrupted" ? SEND_BUBBLE_TEXT.interrupted : p.state === "rejected" ? SEND_BUBBLE_TEXT.rejected : SEND_BUBBLE_TEXT.unknown;
   return (
     <article className={"bubble user send-pending " + p.state} data-send={p.clientMsgId} aria-label={text}>
-      <span className="send-pending-text">{p.text}{p.images.length ? <small className="muted"> · {p.images.length} صورة</small> : null}</span>
+      <span className="send-pending-text">{p.text || <span className="muted">{SEND_BUBBLE_TEXT.noText}</span>}{p.images.length ? <small className="muted"> · {p.images.length} صورة</small> : null}</span>
       <div className="send-state" role="status">
         <Icon name={p.state === "interrupted" ? "alert" : "info"} size={15} />
-        <span>{text}{p.state === "rejected" && p.reason && p.reason !== "never_reserved" ? ` (${threadErrorText(p.reason)})` : ""}</span>
+        <span>{text}{p.state === "rejected" && p.reason && p.reason !== "never_reserved" ? ` (${threadErrorText(p.reason)})` : ""}{acting ? " · …" : ""}</span>
       </div>
       <div className="send-actions">
         <button type="button" className="btn btn-sm" onClick={onView}>{SEND_BUBBLE_TEXT.view}</button>
-        {sendable && <button type="button" className="btn btn-sm btn-primary" disabled={busy} onClick={onSendNow}>{SEND_BUBBLE_TEXT.sendNow}</button>}
-        {!sendable && <button type="button" className="btn btn-sm" onClick={onCopy}>{SEND_BUBBLE_TEXT.copy}</button>}
-        <button type="button" className="btn btn-sm" onClick={onIgnore}>{SEND_BUBBLE_TEXT.ignore}</button>
+        {sendable && <button type="button" className="btn btn-sm btn-primary" disabled={busy || acting} onClick={onSendNow}>{SEND_BUBBLE_TEXT.sendNow}</button>}
+        {!sendable && p.text && <button type="button" className="btn btn-sm" onClick={onCopy}>{SEND_BUBBLE_TEXT.copy}</button>}
+        <button type="button" className="btn btn-sm" disabled={acting} onClick={onIgnore}>{SEND_BUBBLE_TEXT.ignore}</button>
       </div>
       <div className="meta"><time className="num" dateTime={new Date(p.createdAt).toISOString()}>{formatTime(p.createdAt)}</time></div>
     </article>

@@ -79,6 +79,10 @@ export function EngineDetails({ snap }: { snap: EngineSnapshot }) {
   if (s.commit) rows.push(["بناء الواجهة الوسيطة", s.commit]);
   if (s.link.state !== "unknown") rows.push(["الاتصال الداخلي", LINK_TEXT[s.link.state]]);
   if (s.signing.mode !== "unknown") rows.push(["توقيع الطلبات", SIGNING_TEXT[s.signing.mode] + (s.signing.active === false ? " (غير فعّال)" : "")]);
+  // B4 (flag on only): the write link's profile (D-B4-10) and whether the resume guard (D-B4-9) is configured
+  if (s.writeLinkProfile) rows.push(["ملف صلاحيات اتصال الإرسال", s.writeLinkProfile]);
+  if (s.threads?.writeLink) rows.push(["اتصال الإرسال", LINK_TEXT[s.threads.writeLink]]);
+  if (s.threads?.resumeGuard) rows.push(["إضافة الحماية بعد إعادة التشغيل", s.threads.resumeGuard.configured === true ? "مهيّأة" : s.threads.resumeGuard.configured === false ? "غير مهيّأة" : "غير معروف"]);
   // §11.3 (the owner asked for these): the engine's own run count and whether that count is complete
   if (s.runs) {
     rows.push(["التشغيلات الجارية", s.runs.total === null ? "غير معروف" : String(s.runs.total)]);

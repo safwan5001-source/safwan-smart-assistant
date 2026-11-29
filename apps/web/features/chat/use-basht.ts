@@ -208,7 +208,7 @@ export function useBashtConversation(enabled: boolean, key: string | null) {
 
   /** Starts one owner turn and returns its run id. Throws BashtError (Arabic message) if the engine did not accept it — the caller
    *  keeps the draft. B2: `images` (already downscaled, EXIF-free) ride on the same turn. */
-  const send = useCallback(async (text: string, images: PreparedImage[] = [], opts: { supersedes?: string | null } = {}) => {
+  const send = useCallback(async (text: string, images: PreparedImage[] = [], opts: { supersedes?: string | null; tid?: string | null } = {}) => { // (`tid`: thread hook only)
     // R5: the photos stay on this device too (IndexedDB; memory-only where that is unavailable) so the message keeps its picture
     // after the history reloads (lib/local-attachments: registered before the request, forgotten if the engine refuses the turn).
     const stored = images.map(toStoredImage);
@@ -363,8 +363,13 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [live, setLive] = useState<BashtLive | null>(null);
   const [error, setError] = useState("");
-  /** «باشت يرد الآن في …»: the conversation the engine said it is busy in (a tid, "legacy", or "other"), until the next send. */
-  const [busyIn, setBusyIn] = useState<string | null>(null);
+  /** «باشت يرد الآن في …», PER conversation (review I2): the conversation the engine said it is busy in (a tid, "legacy", or
+   *  "other") when a send of THIS conversation was refused, until its next send. */
+  const [busyMap, setBusyMap] = useState<Record<string, string | null>>({});
+  const setBusy = useCallback((t: string, v: string | null) => setBusyMap((m) => (m[t] === v ? m : { ...m, [t]: v })), []);
+  /** Which conversation the shared agent phase (header orb, «يفكّر…») was last set for (review I6): another one shows neutral. */
+  const [phaseTid, setPhaseTid] = useState<string | null>(null);
+  const phase = useCallback((t: string, p: Parameters<typeof setAgentPhase>[0]) => { setAgentPhase(p); setPhaseTid(t); }, []);
   const [resetting, setResetting] = useState(false);
   const [focusId, setFocusId] = useState<string | null>(null);
   const [focusReq, setFocusReq] = useState(0);
@@ -413,7 +418,7 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
           state: "interrupted", send: null, reason: null });
         slots.update(run.tid, () => ({ activeRun: null, failedTurn: null }));
         settle(run.id, { status: "lost", text: "" });
-        setAgentPhase("reply_failed");
+        phase(run.tid, "reply_failed");
       } else if (status === "lost") {
         slots.update(run.tid, () => ({ activeRun: null }));
         settle(run.id, { status: "lost", text: "" });
@@ -422,7 +427,7 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
         slots.update(run.tid, () => ({ activeRun: null, lastTurn: out.nextLastTurn, failedTurn: out.failed ? { text: out.failed.text, images: out.failed.images.length } : null }));
         localAttachments().markDone(run.id, status);
         settle(run.id, { status, text: out.endText });
-        setAgentPhase(status === "done" ? "replied" : status === "stopped" ? "stopped" : "reply_failed");
+        phase(run.tid, status === "done" ? "replied" : status === "stopped" ? "stopped" : "reply_failed");
         if (out.error && tidRef.current === run.tid) setError(out.error);
         if (out.finished) turnPreviews.release(urlsOf(out.finished));
       }
@@ -434,7 +439,7 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
         const r = await client.run(run.tid, run.id);
         if (!mine()) return;
         const text = stripWebchatMarkup(r.text);
-        if (first && text) { first = false; setAgentPhase("responding"); }
+        if (first && text) { first = false; phase(run.tid, "responding"); }
         show({ prompt: run.prompt, text, at: run.at, images: run.images, steps: r.steps, runId: run.id });
         if (r.status === "done" || r.status === "error" || r.status === "stopped") { await end(r.status, r); return; }
         if (r.interrupted || r.state === "interrupted") { await end("interrupted"); return; }
@@ -447,7 +452,7 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
       }
       await new Promise((res) => setTimeout(res, POLL_MS));
     }
-  }, [client, load, slots]);
+  }, [client, load, slots, phase]);
 
   useEffect(() => {
     if (!enabled) { setGate("disabled"); return; }
@@ -459,7 +464,7 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
   useEffect(() => {
     if (gate !== "open" || !tid) return;
     messagesRef.current = null; olderRowsRef.current = [];
-    setMessages(null); setOlderRows([]); setEarlier(null); setFocusId(null); setLive(null); setError(""); setBusyIn(null);
+    setMessages(null); setOlderRows([]); setEarlier(null); setFocusId(null); setLive(null); setError("");
     void load(tid);
     const running = slots.runningIn();
     const run = running ? slots.get(running).activeRun : null;
@@ -483,12 +488,30 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
         dropPending(slots, p.tid, p.clientMsgId);
         if (tidRef.current === p.tid) void load(p.tid, true);
       } else if (o.kind === "refused") putPending(slots, { ...p, state: "rejected", send: s, reason: s.refusal });
-      else if (o.kind === "unknown") putPending(slots, { ...p, state: s.state === "interrupted" ? "interrupted" : "unknown", send: s, reason: o.reason });
+      else if (o.kind === "interrupted") putPending(slots, { ...p, state: "interrupted", send: s, reason: null });
+      else if (o.kind === "unknown") putPending(slots, { ...p, state: "unknown", send: s, reason: o.reason });
     } catch (e) {
-      // no record of this id at all: nothing was reserved, so nothing was sent (the same id may go again, by the owner's choice)
+      // ONLY the API's explicit «no record of this id in this conversation» (404 no_send) proves nothing was reserved, so nothing
+      // was sent (review B1). A bare 404 (the conversation was deleted elsewhere, the flag was switched off) proves nothing:
+      // the bubble stays «لم نتأكد…».
       if (neverReserved(e)) putPending(slots, { ...p, state: "rejected", send: null, reason: "never_reserved" });
     }
   }, [client, load, poll, slots]);
+
+  // follow-up (a): the account's unsettled sends, read back from the API after a reload (it keeps no text: such a bubble says so)
+  const restoredOnce = useRef(false);
+  useEffect(() => {
+    if (gate !== "open" || !enabled || restoredOnce.current) return;
+    restoredOnce.current = true;
+    void client.pendingSends().then((list) => {
+      for (const s of list) {
+        const known = slots.get(s.tid).pendingSends.find((x) => x.clientMsgId === s.clientMsgId);
+        if (known || slots.get(s.tid).activeRun?.id === s.clientMsgId) continue;
+        putPending(slots, { clientMsgId: s.clientMsgId, tid: s.tid, text: "", images: [], createdAt: s.createdAt ?? Date.now(),
+          state: s.state === "interrupted" ? "interrupted" : "unknown", send: s, reason: s.state === "reserved" ? "reserved" : s.reason, restored: true });
+      }
+    }, () => { restoredOnce.current = false; });
+  }, [gate, enabled, client, slots]);
 
   // unknown sends of the open conversation are re-checked (read-only) for a few minutes, so a late answer settles them by itself
   const pendingHere = slot?.pendingSends ?? [];
@@ -512,13 +535,16 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
     return ok;
   }, []);
 
-  /** What an answer of the send state machine means here. Returns the client message id, or throws (the draft stays). */
+  /** What an answer of the send state machine means for conversation `t` (captured when the send started: review I2 — whatever is
+   *  open when the answer comes back, the answer belongs to `t`). Returns the client message id, or throws (the draft stays). */
   const settleSend = useCallback((t: string, k: string, text: string, images: PreparedImage[], stored: ReturnType<typeof toStoredImage>[], o: SendOutcome, at: number, supersedes?: string | null): string => {
     const mgr = localAttachments();
+    const here = () => tidRef.current === t;
     if (o.kind === "accepted" || o.kind === "pending") {
       if (images.length) { mgr.attachRun(k, o.send.runId ?? k); if (supersedes) mgr.supersede(supersedes); }
-      setError(""); setFocusId(null); setBusyIn(null);
-      setAgentPhase("thinking");
+      if (here()) { setError(""); setFocusId(null); }
+      setBusy(t, null);
+      phase(t, "thinking");
       const prev = slots.get(t).lastTurn;
       const turn = { text, images, clientMsgId: k };
       turnPreviews.adopt(urlsOf(turn));
@@ -531,24 +557,26 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
     }
     if (o.kind === "refused") {
       if (images.length) mgr.discard(k); // a definite refusal: nothing was sent, no copy is kept
-      if (o.code === "busy") setBusyIn(o.busyThread ?? "other");
+      if (o.code === "busy") setBusy(t, o.busyThread ?? "other");
       if (o.code === "unauthorized") setGate("locked");
       throw new ThreadError(o.code, o.busyThread ? { busyThread: o.busyThread } : {});
     }
-    if (o.kind === "unknown") {
+    if (o.kind === "unknown" || o.kind === "interrupted") {
       if (images.length) mgr.markUncertain(k); // may have reached the engine: the copy is kept
-      putPending(slots, { clientMsgId: k, tid: t, text, images, createdAt: at, state: "unknown", send: o.send, reason: o.reason });
+      putPending(slots, { clientMsgId: k, tid: t, text, images, createdAt: at, state: o.kind === "interrupted" ? "interrupted" : "unknown", send: o.send,
+        reason: o.kind === "unknown" ? o.reason : null });
       settle(k, { status: "lost", text: "" }); // (no «تعذّر» phase: it may well have been delivered)
       return k;
     }
-    void load(t, true);
+    if (here()) void load(t, true);
     return k;
-  }, [load, poll, slots]);
+  }, [load, poll, slots, setBusy, phase]);
 
-  /** One owner message into the OPEN conversation (the client state machine: lib/basht-threads sendWithRetry). Throws ThreadError on a
-   *  definite refusal (the caller keeps the draft); an unknown outcome returns normally and leaves an «غير مؤكدة» bubble. */
-  const send = useCallback(async (text: string, images: PreparedImage[] = [], opts: { supersedes?: string | null } = {}) => {
-    const t = tidRef.current;
+  /** One owner message (the client state machine: lib/basht-threads sendWithRetry) into the OPEN conversation, or into `opts.tid`
+   *  (a voice session stays bound to the conversation it was opened in: review I3). Throws ThreadError on a definite refusal (the
+   *  caller keeps the draft); an unknown outcome returns normally and leaves an «غير مؤكدة» bubble in ITS conversation. */
+  const send = useCallback(async (text: string, images: PreparedImage[] = [], opts: { supersedes?: string | null; tid?: string | null } = {}) => {
+    const t = opts.tid ?? tidRef.current;
     if (!t) throw new ThreadError("not_found");
     const k = newClientMsgId();
     const at = Date.now();
@@ -558,17 +586,34 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
     return settleSend(t, k, text, images, stored, o, at, opts.supersedes);
   }, [client, settleSend]);
 
-  /** «أرسل الآن» on an unknown / refused bubble: the API's resend route (its own rules), or — when the API never recorded the id —
-   *  the same id through the ordinary send route (nothing was sent, so the same id is safe). Never automatic. */
+  /** Bubbles with an owner action in flight: a second click never starts a second action (review m2). */
+  const [acting, setActing] = useState<ReadonlySet<string>>(() => new Set());
+  const actingRef = useRef(new Set<string>());
+  const begin = useCallback((k: string): boolean => {
+    if (actingRef.current.has(k)) return false;
+    actingRef.current.add(k); setActing(new Set(actingRef.current)); return true;
+  }, []);
+  const finish = useCallback((k: string) => { actingRef.current.delete(k); setActing(new Set(actingRef.current)); }, []);
+
+  /** «أرسل الآن» on an unknown / refused bubble: the API's resend route (its own rules), or — when the API proved it never recorded
+   *  the id (404 no_send) — the SAME id through the ordinary send route (nothing was sent, so the same id is safe). Never automatic. */
   const sendNow = useCallback(async (k: string) => {
     const t = tidRef.current;
     const p = t ? slots.get(t).pendingSends.find((x) => x.clientMsgId === k) : undefined;
-    if (!t || !p) return;
+    if (!t || !p || p.restored || !begin(k)) return;
     const body = { message: p.text, ...(p.images.length ? { images: p.images.map((i) => ({ mime: i.mime, data: i.data })) } : {}) };
+    const say = (m: string) => { if (tidRef.current === t) setError(m); };
     try {
       if (p.reason === "never_reserved") {
-        dropPending(slots, t, k);
         const o = await sendWithRetry(client, t, { ...body, clientMsgId: k });
+        if (o.kind === "refused") {
+          // review I4: a refusal keeps the bubble (nothing was sent); «أرسل الآن» is not offered again, «انسخ النص إلى المسودة» is
+          putPending(slots, { ...p, state: "rejected", send: o.send, reason: o.code });
+          if (o.code === "busy") setBusy(t, o.busyThread ?? "other");
+          say(threadErrorText(o.code));
+          return;
+        }
+        dropPending(slots, t, k); // accepted, pending, unknown (re-added by settleSend) or final
         settleSend(t, k, p.text, p.images, p.images.map(toStoredImage), o, p.createdAt);
         return;
       }
@@ -576,36 +621,40 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
       const o = outcomeOf(s);
       if (o.kind === "accepted" || o.kind === "pending") {
         dropPending(slots, t, k);
-        settleSend(t, s.clientMsgId, p.text, p.images, p.images.map(toStoredImage), o, p.createdAt);
+        // review m3: a refused send goes again as a SUCCESSOR with its own id: the device's photo copy follows it (exact match)
+        if (s.clientMsgId !== k && p.images.length) localAttachments().attachRun(k, s.runId ?? s.clientMsgId);
+        settleSend(t, s.clientMsgId, p.text, p.images, [], o, p.createdAt);
       } else if (o.kind === "refused") {
         // a successor (the resend of a refused send) refused again: it stands in for the original from now on
         dropPending(slots, t, k);
         putPending(slots, { ...p, clientMsgId: s.clientMsgId, state: "rejected", send: s, reason: s.refusal });
-        if (s.refusal === "busy") setBusyIn(s.busyThread ?? "other");
-        setError(threadErrorText(s.refusal ?? "unavailable"));
-      } else if (o.kind === "unknown") {
-        putPending(slots, { ...p, state: "unknown", send: s, reason: o.reason });
-        setError(threadErrorText("outcome_unknown"));
-      } else { dropPending(slots, t, k); void load(t, true); }
+        if (s.refusal === "busy") setBusy(t, s.busyThread ?? "other");
+        say(threadErrorText(s.refusal ?? "unavailable"));
+      } else if (o.kind === "unknown" || o.kind === "interrupted") {
+        putPending(slots, { ...p, state: o.kind === "interrupted" ? "interrupted" : "unknown", send: s, reason: o.kind === "unknown" ? o.reason : null });
+        say(threadErrorText("outcome_unknown"));
+      } else { dropPending(slots, t, k); if (tidRef.current === t) void load(t, true); }
     } catch (e) {
       if (e instanceof ThreadError && e.code === "resend_not_allowed") {
-        // closed for good (or the window ended): only «انسخ النص إلى المسودة» stays
-        putPending(slots, { ...p, send: p.send ? { ...p.send, resendUntil: null, resendClosed: e.extra.reason ?? "closed" } : null, reason: e.extra.reason ?? "closed" });
+        if (e.extra.reason === "state") void check(p); // a race (another device/click moved it on): read it again, never «closed»
+        else putPending(slots, { ...p, send: p.send ? { ...p.send, resendUntil: null, resendClosed: e.extra.reason ?? "closed" } : null, reason: e.extra.reason ?? "closed" });
       }
-      if (e instanceof ThreadError && e.code === "busy") setBusyIn(e.extra.busyThread ?? "other");
-      setError(errText(e));
-    }
-  }, [client, load, settleSend, slots]);
+      if (e instanceof ThreadError && e.code === "busy") setBusy(t, e.extra.busyThread ?? "other");
+      say(errText(e));
+    } finally { finish(k); }
+  }, [client, load, settleSend, slots, begin, finish, setBusy, check]);
 
   /** «تجاهل»: the owner gives up on this message (final; nothing is sent). */
   const ignore = useCallback(async (k: string) => {
     const t = tidRef.current;
-    if (!t) return;
-    const p = slots.get(t).pendingSends.find((x) => x.clientMsgId === k);
-    try { if (p?.reason !== "never_reserved") await client.abandon(t, k); }
-    catch (e) { if (!(e instanceof ThreadError && (e.code === "not_found" || e.code === "not_abandonable"))) { setError(errText(e)); return; } }
-    dropPending(slots, t, k);
-  }, [client, slots]);
+    if (!t || !begin(k)) return;
+    try {
+      const p = slots.get(t).pendingSends.find((x) => x.clientMsgId === k);
+      try { if (p?.reason !== "never_reserved") await client.abandon(t, k); }
+      catch (e) { if (!(e instanceof ThreadError && (e.code === "not_found" || e.code === "not_abandonable"))) { setError(errText(e)); return; } }
+      dropPending(slots, t, k);
+    } finally { finish(k); }
+  }, [client, slots, begin, finish]);
 
   const waitRun = useCallback((id: string) => new Promise<RunEnd>((resolve) => {
     const done = ended.get(id);
@@ -624,9 +673,10 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
   const retry = useCallback(async () => {
     const t = tidRef.current;
     const turn = t ? retryFor(slots, t) : null;
-    if (!turn) return;
-    try { await send(turn.text, turn.images, { supersedes: turn.clientMsgId }); } catch (e) { setError(errText(e)); }
-  }, [send, slots]);
+    if (!t || !turn || !begin(`retry:${t}`)) return; // one retry at a time (review m2)
+    try { await send(turn.text, turn.images, { supersedes: turn.clientMsgId, tid: t }); } catch (e) { if (tidRef.current === t) setError(errText(e)); }
+    finally { finish(`retry:${t}`); }
+  }, [send, slots, begin, finish]);
   const refresh = useCallback(() => { const t = tidRef.current; if (t) { olderRowsRef.current = []; setOlderRows([]); setFocusId(null); void load(t); for (const p of slots.get(t).pendingSends) void check(p); } }, [load, check, slots]);
   const loadEarlier = useCallback(async () => {
     const t = tidRef.current;
@@ -667,6 +717,7 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
   return { gate, sessions, messages: shown, live,
     error, unlock, recheck, send, waitRun, stop, refresh, retry, failedTurn: slot && !slot.activeRun ? slot.failedTurn : null,
     newConversation: async () => null as string | null, resetting, loadEarlier, hasEarlier: earlier !== null, loadingOlder, jumpTo, focusId, focusReq, setFocusId,
-    windowed: false, backToLatest: refresh, refreshMedia, pending: pendingHere, sendNow, ignore, busyIn, clearBusy: () => setBusyIn(null), resetLegacy,
+    windowed: false, backToLatest: refresh, refreshMedia, pending: pendingHere, sendNow, ignore, acting,
+    busyIn: tid ? busyMap[tid] ?? null : null, clearBusy: () => { if (tid) setBusy(tid, null); }, resetLegacy, phaseTid,
     runningIn: slots.runningIn() };
 }

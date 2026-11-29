@@ -23,6 +23,8 @@ export const isTid = (v: unknown): v is string => typeof v === "string" && TID_R
 /** A client message id: a lowercase UUID (the API refuses uppercase, braces, URNs). It is also the engine's run id. */
 export const CLIENT_MSG_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export const newClientMsgId = (): string => crypto.randomUUID().toLowerCase();
+/** A new conversation's id, chosen by the client (32 lowercase hex) so a retried create is idempotent. */
+export const newTid = (): string => crypto.randomUUID().replace(/-/g, "").toLowerCase();
 /** The key the media/viewer layer uses for a thread's messages (never an engine session key: the BFF builds nothing from it). */
 export const threadMediaKey = (tid: string) => `thread:${tid}`;
 export const LEGACY_TITLE = "المحادثة الأساسية";
@@ -87,6 +89,7 @@ export const SEND_BUBBLE_TEXT = {
   interrupted: "انقطع التشغيل بسبب إعادة تشغيل باشت؛ قد يكمل باشت تلقائيًا — راجع قبل الإعادة",
   rejected: "لم تصل هذه الرسالة إلى باشت",
   view: "عرض المحادثة", sendNow: "أرسل الآن", ignore: "تجاهل", copy: "انسخ النص إلى المسودة",
+  noText: "نص هذه الرسالة غير محفوظ على هذا الجهاز",
 } as const;
 export const RESUMED_TAG = "تابع باشت بعد إعادة التشغيل";
 
@@ -168,13 +171,25 @@ export function createThreadsClient(fetchImpl: Fetch = (...a) => fetch(...a)) {
       return { threads: threads(j), nextCursor: str(obj(j).nextCursor, 200) };
     },
     get: async (tid: string) => one(await call(`/${tid}`)),
-    create: async (b: { title?: string; tid?: string } = {}) => { const j = await call<unknown>("", post(b)); return { thread: one(j), created: obj(j).created === true }; },
+    /** Idempotent (review m7): the tid is chosen HERE, so a retry after a transport failure returns the same conversation. */
+    create: async (b: { title?: string; tid?: string } = {}) => {
+      const body = { ...b, tid: b.tid ?? newTid() };
+      let j: unknown;
+      try { j = await call<unknown>("", post(body)); }
+      catch (e) { if (!(e instanceof ThreadError && e.transport)) throw e; j = await call<unknown>("", post(body)); } // one retry, same tid
+      return { thread: one(j), created: obj(j).created === true };
+    },
     patch: async (tid: string, fields: { version?: number; title?: string; pinned?: boolean; archived?: boolean; hidden?: boolean; read?: boolean }) => one(await call(`/${tid}`, post(fields))),
     /** ONE attempt (the retry rule lives in `sendWithRetry`). */
     sendOnce: async (tid: string, b: SendBody) => sendOf(await call(`/${tid}/send`, post(b))),
     sendStatus: async (tid: string, k: string) => { const j = await call<unknown>(`/${tid}/sends/${k}`); return { send: sendOf(j), reconcile: obj(obj(j).reconcile) }; },
     resend: async (tid: string, k: string, b: { message: string; images?: BashtImage[] }) => { const j = await call<unknown>(`/${tid}/sends/${k}/resend`, post(b)); return { send: sendOf(j), resent: obj(j).resent === true }; },
     abandon: async (tid: string, k: string) => sendOf(await call(`/${tid}/sends/${k}/abandon`, post({}))),
+    /** The account's unsettled sends in its visible conversations (after a reload; the API keeps no text). */
+    pendingSends: async (): Promise<SendView[]> => {
+      const j = obj(await call("/sends/pending"));
+      return (Array.isArray(j.sends) ? j.sends : []).map((x) => parseSend(x)).filter((x): x is SendView => !!x);
+    },
     run: async (tid: string, runId: string): Promise<ThreadRun> => {
       const j = obj(await call(`/${tid}/runs/${runId}`));
       const status = (["running", "done", "error", "stopped", "unknown"] as const).find((s) => s === j.status) ?? "unknown";
@@ -230,6 +245,7 @@ export const DEFINITE_SEND_REFUSALS = new Set(["bad_request", "command_not_allow
   "forbidden", "unauthorized", "disabled"]);
 export type SendOutcome =
   | { kind: "accepted"; send: SendView }
+  | { kind: "interrupted"; send: SendView }
   | { kind: "pending"; send: SendView }
   | { kind: "refused"; code: string; send: SendView | null; busyThread: string | null }
   | { kind: "unknown"; send: SendView | null; reason: string }
@@ -243,6 +259,8 @@ export function outcomeOf(s: SendView): SendOutcome {
     case "reserved": return { kind: "pending", send: s };
     case "rejected": return { kind: "refused", code: s.refusal ?? "unavailable", send: s, busyThread: s.busyThread };
     case "unknown": return { kind: "unknown", send: s, reason: s.reason ?? "unknown" };
+    // the run of this id was cut by an engine restart (§4.2): terminal for the id, but the owner must see the §4.4 text (review m1)
+    case "interrupted": return { kind: "interrupted", send: s };
     default: return { kind: "final", send: s };
   }
 }
@@ -274,7 +292,9 @@ export type ThreadActiveRun = { id: string; tid: string; prompt: string; at: num
 export type ThreadTurn = { text: string; images: PreparedImage[]; clientMsgId?: string };
 /** A message whose fate needs the owner: `unknown`, `interrupted`, or `rejected` (a later status read showed it was refused). */
 export type PendingSend = { clientMsgId: string; tid: string; text: string; images: PreparedImage[]; createdAt: number;
-  state: "unknown" | "interrupted" | "rejected"; send: SendView | null; reason: string | null };
+  state: "unknown" | "interrupted" | "rejected"; send: SendView | null; reason: string | null;
+  /** Read back from the API after a reload (/threads/sends/pending): the API keeps no text, so this device may not know it. */
+  restored?: boolean };
 export type ThreadSlot = { activeRun: ThreadActiveRun | null; lastTurn: ThreadTurn | null; failedTurn: { text: string; images: number } | null; pendingSends: PendingSend[] };
 const EMPTY: ThreadSlot = Object.freeze({ activeRun: null, lastTurn: null, failedTurn: null, pendingSends: [] }) as ThreadSlot;
 
@@ -319,6 +339,12 @@ export function dropPending(slots: ThreadSlots, tid: string, k: string): void {
 }
 /** «أرسل الآن» may be offered for this bubble right now (the API's window and rules; never for an interrupted run). */
 export const canSendNow = (p: PendingSend, now: number): boolean =>
-  p.state !== "interrupted" && !!p.send && p.send.resendUntil !== null && p.send.resendUntil > now && !p.send.resendClosed;
-/** A status read that never reached the API's record (404) proves nothing was reserved, so nothing was sent: the same id may go again. */
-export const neverReserved = (e: unknown): boolean => e instanceof ThreadError && e.code === "not_found" && e.httpStatus === 404;
+  p.state !== "interrupted" && !p.restored && !!p.send && p.send.resendUntil !== null && p.send.resendUntil > now && !p.send.resendClosed;
+/** «أرسل الآن» on a bubble whose id the API never recorded: the SAME id through the ordinary send route (nothing was sent). */
+export const canSendNever = (p: PendingSend): boolean => p.reason === "never_reserved" && !p.restored;
+/**
+ * Review B1: ONLY the API's explicit 404 `no_send` (the conversation is there and has no record of this id) proves nothing was
+ * reserved, so nothing was sent. A bare 404 is a hidden / unknown conversation or the flag switched off (a rollback): the message
+ * may well have been delivered, so the bubble stays «لم نتأكد…».
+ */
+export const neverReserved = (e: unknown): boolean => e instanceof ThreadError && e.code === "not_found" && e.httpStatus === 404 && e.extra.reason === "no_send";

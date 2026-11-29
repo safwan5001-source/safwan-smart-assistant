@@ -83,11 +83,11 @@ export function ApprovalCard({ a, now, onDone, compact = false, focused = false 
       aria-label={guard ? `طلب موافقة حرج: ${RESUME_GUARD_TITLE}` : `طلب موافقة: ${a.summary ?? KIND_LABEL[a.kind]}`} data-approval={a.id} data-critical={critical ? "true" : undefined}>
       <div className="section-head">
         <span className="approval-head"><Icon name={critical ? "alert" : "shield"} size={18} />
-          <strong>{guard ? <>{RESUME_GUARD_TITLE}{a.toolName ? <> · <bdi dir="ltr">{a.toolName}</bdi></> : null}</> : "باشت ينتظر موافقتك"}</strong></span>
+          <strong>{critical ? <>{guard ? RESUME_GUARD_TITLE : a.title || "باشت ينتظر موافقتك"}{a.toolName ? <> · <bdi dir="ltr" className="approval-tool">{a.toolName}</bdi></> : null}</> : "باشت ينتظر موافقتك"}</strong></span>
         <span className={"num approval-left" + (left.urgent ? " urgent" : "")} aria-live="off">{left.text}</span>
       </div>
       {guard && <Notice tone="danger">{RESUME_GUARD_TEXT}</Notice>}
-      {a.summary && !(guard && a.summary === RESUME_GUARD_TITLE) && <code className="approval-cmd" dir="ltr">{a.summary}</code>}
+      {a.summary && !(critical && a.summary === a.title) && !(guard && a.summary === RESUME_GUARD_TITLE) && <code className="approval-cmd" dir="ltr">{a.summary}</code>}
       {a.warning && <Notice tone="warn">{a.warning}</Notice>}
       <span className="task-meta">
         <Badge tone={critical ? "danger" : "warn"}>{critical ? "حرج" : KIND_LABEL[a.kind]}</Badge>

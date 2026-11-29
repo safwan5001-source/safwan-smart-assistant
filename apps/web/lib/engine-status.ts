@@ -56,6 +56,10 @@ export type EngineStatus = {
   voice: { speak: VoiceSpeak; reason?: (typeof ENGINE_VOICE_REASONS)[number] };
   runs: EngineRuns | null;
   signing: { mode: SigningMode; active: boolean | null };
+  /** B4 (the API passes these only with its flag on): the write link's permission profile (D-B4-10) and the thread block —
+   *  the write link's state and whether the D-B4-9 resume guard is configured (null = the engine could not tell). */
+  writeLinkProfile?: "A" | "B";
+  threads?: { writeLink?: LinkState; resumeGuard?: { configured: boolean | null } };
 };
 
 export const UNKNOWN_ENGINE_STATUS: EngineStatus = {
@@ -120,6 +124,16 @@ export function parseEngineStatus(j: unknown): EngineStatus {
 
   const sg = obj(o.signing);
   if (sg) out.signing = { mode: oneOf(SIGNING_MODES, sg.mode) ?? "unknown", active: typeof sg.active === "boolean" ? sg.active : null };
+  if (o.writeLinkProfile === "A" || o.writeLinkProfile === "B") out.writeLinkProfile = o.writeLinkProfile;
+  const th = obj(o.threads);
+  if (th) {
+    const t: NonNullable<EngineStatus["threads"]> = {};
+    const wl = oneOf(LINK_STATES, th.writeLink);
+    if (wl) t.writeLink = wl;
+    const rg = obj(th.resumeGuard);
+    if (rg && "configured" in rg && (rg.configured === null || typeof rg.configured === "boolean")) t.resumeGuard = { configured: rg.configured as boolean | null };
+    out.threads = t;
+  }
   return out;
 }
 
@@ -143,5 +157,7 @@ export function engineStatusWire(s: EngineStatus): Record<string, unknown> {
     ...(s.voice.speak !== "unknown" ? { voice: s.voice } : {}),
     ...(s.runs ? { runs: { active: s.runs.active, total: s.runs.total, approvalsPending: s.runs.approvalsPending, complete: s.runs.complete } } : {}),
     ...(s.signing.mode !== "unknown" || s.signing.active !== null ? { signing: { ...(s.signing.mode !== "unknown" ? { mode: s.signing.mode } : {}), ...(s.signing.active !== null ? { active: s.signing.active } : {}) } } : {}),
+    ...(s.writeLinkProfile ? { writeLinkProfile: s.writeLinkProfile } : {}),
+    ...(s.threads ? { threads: s.threads } : {}),
   };
 }

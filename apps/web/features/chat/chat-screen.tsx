@@ -104,7 +104,9 @@ export default function ChatScreen() {
   // login gate: a lapsed owner session goes back to the login page (and returns to this conversation), never to a form in the chat
   const ownerGate = useOwnerGate();
   const [attachments, setAttachments] = useState<Attachment[]>([]);
-  const [busy, setBusy] = useState(false);
+  // B4 (review I2): «يُرسل…» belongs to the conversation the send was made from; another conversation stays usable meanwhile
+  const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const setBusyFor = (k: string, on: boolean) => setBusyKeys((s) => { const n = new Set(s); if (on) n.add(k); else n.delete(k); return n; });
   const [streaming, setStreaming] = useState<{ threadId: string; text: string } | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const [notice, setNotice] = useState("");
@@ -117,7 +119,7 @@ export default function ChatScreen() {
   const player = usePlayer();
   const [noteBusy, setNoteBusy] = useState(false);
   const input = useRef<HTMLTextAreaElement>(null);
-  const agent = agentState(status, useAgentActivity());
+  const activity = useAgentActivity();
 
   // Which brain backs the conversation. BASHT whenever the server has it configured; Claude only without an engine.
   // A health re-check passes through "checking": keep the last known configuration meanwhile, so nothing flickers or resets.
@@ -129,12 +131,14 @@ export default function ChatScreen() {
   // B4: independent conversations, ONLY when the engine (through the API) offers them; otherwise everything below is the legacy app.
   const engineSnap = useEngineStatus(bashtOn);
   const threadsCap = bashtOn && threadsSupported(engineSnap.status);
+  // review m10: until the engine status was read once, nobody knows which screen is right: a neutral skeleton, never a legacy flash
+  const capKnown = !bashtOn || engineSnap.at > 0;
   const [tid, setTid] = useState<string>(LEGACY_TID); // the conversation open in the writable view
   const threadHook = useBashtThread(threadsCap, threadsCap && view.kind === "main" ? tid : null);
   const threadList = useThreadList(threadsCap && threadHook.gate === "open");
   const threadsOn = threadsCap && threadList.available !== false; // no owner session / an engine without threads: the legacy UI
   const engineKey = view.kind === "main" ? (threadsOn ? threadMediaKey(tid) : APP_SESSION_KEY) : view.kind === "engine" ? view.key : null;
-  const legacyHook = useBashtConversation(bashtOn, bashtOn ? (threadsOn ? (view.kind === "engine" ? view.key : null) : engineKey) : null);
+  const legacyHook = useBashtConversation(bashtOn, bashtOn && capKnown ? (threadsOn ? (view.kind === "engine" ? view.key : null) : engineKey) : null);
   const basht = threadsOn && view.kind !== "engine" ? threadHook : legacyHook;
   const openThread = threadList.byTid(tid);
   const listRef = useRef(threadList);
@@ -142,8 +146,16 @@ export default function ChatScreen() {
   const threadEngine = threadsOn ? threadList.engine[tid] : undefined;
   const autoArchived = threadsOn && !!threadEngine && !threadEngine.unknown && threadEngine.archived;
   const ownerArchived = threadsOn && !!openThread?.archived;
-  const pics = useComposerImages(); // B2: photos waiting to go to BASHT with the next message
-  const [jump, setJump] = useState<{ key: string; id: string } | null>(null); // B1: a search hit to open once its conversation is loaded
+  /** The conversation the composer belongs to right now (one key, "main", for the legacy app). */
+  const convKey = threadsOn ? tid : "main";
+  const convKeyRef = useRef(convKey);
+  convKeyRef.current = convKey;
+  const busy = busyKeys.has(convKey);
+  // review I6: the shared agent phase («يفكّر…», «تعذّر…») speaks for the conversation it was set in; another one reads neutral
+  const agent = agentState(status, threadsOn && view.kind === "main" && threadHook.phaseTid !== null && threadHook.phaseTid !== tid ? { phase: "idle", at: 0 } : activity);
+  const pics = useComposerImages(convKey); // B2: photos waiting to go to BASHT with the next message — B4: per conversation (review I1)
+  const [jump, setJump] = useState<{ key: string; id: string } | null>(null);
+  const [listNotice, setListNotice] = useState(""); // B4: a note shown inside the conversation list (it is a modal sheet on a phone) // B1: a search hit to open once its conversation is loaded
   useEffect(() => { if ((ownerGate.on || auth?.owner_auth) && basht.gate === "locked") ownerGate.signInAgain(); }, [ownerGate, auth, basht.gate]);
   // Voice with BASHT's engine (its own voice and transcription): only inside an open BASHT conversation, never pretended.
   const voiceOn = bashtOn && basht.gate === "open";
@@ -183,11 +195,12 @@ export default function ChatScreen() {
     if (!cParam || !threadsOn || threadHook.gate !== "open") return;
     router.replace("/chat", { scroll: false });
     if (!isTid(cParam)) { setNotice("المحادثة غير متاحة."); return; }
-    if (cParam === LEGACY_TID) { setTid(LEGACY_TID); setView({ kind: "main" }); return; }
-    threadsClient.get(cParam).then(() => { setTid(cParam); setView({ kind: "main" }); setSheet(false); },
+    // review I3: the same switch as a tap in the list (draft, photos, voice note and voice session stay with their conversation)
+    if (cParam === LEGACY_TID) { goThread(LEGACY_TID); return; }
+    threadsClient.get(cParam).then(() => goThread(cParam),
       (e: unknown) => {
-        // (a note in the conversation, not a toast: the list is a modal sheet on a phone, above the toasts)
-        if (e instanceof ThreadError && e.extra.hidden) { threadList.setTab("hidden"); setNotice(THREAD_TEXT.hiddenOpened); }
+        // a deleted conversation: «المحذوفة مؤخرًا» is opened (on a phone, the list sheet) and says why (§12, review m8)
+        if (e instanceof ThreadError && e.extra.hidden) { threadList.setTab("hidden"); setListNotice(THREAD_TEXT.hiddenOpened); setNotice(THREAD_TEXT.hiddenOpened); if (!desktop) setSheet(true); }
         else setNotice(e instanceof Error ? e.message : "المحادثة غير متاحة.");
       });
   }, [cParam, threadsOn, threadHook.gate]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -281,11 +294,17 @@ export default function ChatScreen() {
   useEffect(() => () => { if (preview) URL.revokeObjectURL(preview.url); }, [preview]);
 
   /** The voice panel takes the microphone: a composer voice note still recording is cancelled (never kept running behind it). */
-  const openVoice = (autostart = false) => { recorder.cancel(); setVoiceAuto(autostart); setVoice(true); };
+  /** The conversation a voice session was opened in: its turns go there even if another one is opened meanwhile (review I3, §3.6). */
+  const voiceKey = useRef<string>("main");
+  const openVoice = (autostart = false) => { recorder.cancel(); voiceKey.current = convKeyRef.current; setVoiceAuto(autostart); setVoice(true); };
   const closeVoice = () => { setVoice(false); setVoiceAuto(false); };
   const resetComposer = () => { dictation.abort(); recorder.cancel(); notes.current?.cancel(); setDraft(""); setAttachments([]); setNotice(""); };
   /** B4: open one of the owner's conversations in the writable view. */
-  const goThread = (t: string) => { resetComposer(); setTid(t); setView({ kind: "main" }); setSheet(false); if (params.get("t")) router.replace("/chat", { scroll: false }); };
+  const goThread = (t: string) => {
+    resetComposer(); setListNotice("");
+    if (voice && convKeyRef.current !== t) closeVoice(); // a voice session never follows the owner into another conversation
+    setTid(t); setView({ kind: "main" }); setSheet(false); if (params.get("t")) router.replace("/chat", { scroll: false });
+  };
   const go = (v: View) => {
     resetComposer(); setView(v); setSheet(false);
     const t = v.kind === "archive" ? v.id : null;
@@ -304,7 +323,10 @@ export default function ChatScreen() {
     // same barrier as the send button (Enter submits here too): never send while photos are still being prepared
     if (bashtOn && pics.preparing) { setNotice("انتظر حتى تُجهَّز الصور، ثم أرسل."); return; }
     if ((!text && !attachments.length && !photos.length) || busy || view.kind !== "main") return;
-    setBusy(true); dictation.abort(); stick.current = true;
+    // review I2: this send belongs to the conversation it was made from, whatever is open when its answer comes back
+    const sendKey = convKey;
+    const stillHere = () => convKeyRef.current === sendKey;
+    setBusyFor(sendKey, true); dictation.abort(); stick.current = true;
     try {
       const quick: QuickReply = text ? await runQuickCommand(text) : { handled: false };
       // Free text needs a brain that is really reachable: otherwise nothing is recorded as sent and the draft stays.
@@ -349,11 +371,11 @@ export default function ChatScreen() {
           if (photos.length && modelReadsImages(model.state?.model.id, model.models) === false
             && !(await confirm({ title: "النموذج الحالي لا يقرأ الصور", message: "لن يرى باشت الصور مع هذا النموذج. يمكنك اختيار نموذج يقرأ الصور من زر النموذج، أو الإرسال على أي حال.", confirmLabel: "إرسال على أي حال" }))) return;
           pics.lock(photos.map((p) => p.id)); // until accepted, the sent photos cannot be removed or revoked (ownership in transit)
-          try { await basht.send(text, photos); setDraft(""); pics.clear(photos.map((p) => p.id)); } // the draft is cleared only once BASHT accepted the turn
-          catch (e) { pics.unlock(photos.map((p) => p.id)); if (!(e instanceof ThreadError && e.code === "busy")) setAgentPhase("reply_failed");
+          try { await basht.send(text, photos, threadsOn ? { tid: sendKey } : {}); if (stillHere()) setDraft(""); pics.clear(photos.map((p) => p.id)); } // the draft is cleared only once BASHT accepted the turn
+          catch (e) { pics.unlock(photos.map((p) => p.id)); if (stillHere() && !(e instanceof ThreadError && e.code === "busy")) setAgentPhase("reply_failed");
             // B4: the busy line names the other conversation itself (BusyElsewhere); an engine archive shows its banner
             if (e instanceof ThreadError && e.code === "archived") void threadList.reload("active");
-            setNotice(e instanceof ThreadError && e.code === "busy" ? "" : e instanceof Error ? e.message : "تعذّر الإرسال إلى باشت.");
+            if (stillHere()) setNotice(e instanceof ThreadError && e.code === "busy" ? "" : e instanceof Error ? e.message : "تعذّر الإرسال إلى باشت.");
           }
         } else if (id) {
           // Direct Claude (CHAT-AI-1) backing the same conversation: the server owns its context, keyed by this thread's id.
@@ -387,7 +409,7 @@ export default function ChatScreen() {
           } finally { setStreaming(null); abortRef.current = null; }
         }
       } else setDraft("");
-    } finally { setBusy(false); }
+    } finally { setBusyFor(sendKey, false); }
   };
 
   /** A voice note: recorded here, transcribed by the engine, then sent to BASHT as the owner's message (marked as a voice note).
@@ -422,7 +444,7 @@ export default function ChatScreen() {
     ready: voiceOn && engineUp,
     ask: async (text: string) => {
       if (basht.live) throw new Error("باشت ينفّذ طلبًا سابقًا الآن؛ انتظر حتى يكتمل.");
-      const id = await basht.send(text);
+      const id = await basht.send(text, [], threadsOn ? { tid: voiceKey.current } : {});
       const end = await basht.waitRun(id);
       if (end.status === "done" && end.text.trim()) return end.text;
       throw new Error(end.status === "stopped" ? "أُوقف الرد." : "تعذّر الحصول على رد باشت.");
@@ -587,7 +609,7 @@ export default function ChatScreen() {
       <div className="stack" style={{ padding: sheet && !desktop ? 12 : 0 }}>
         {threadsOn ? (
           <>
-            <ThreadList list={threadList} openTid={view.kind === "main" ? tid : ""} onOpen={goThread} onResetLegacy={threadHook.resetLegacy} runningIn={threadHook.runningIn} disabled={threadHook.gate !== "open"} heading={desktop} />
+            <ThreadList list={threadList} openTid={view.kind === "main" ? tid : ""} onOpen={goThread} onResetLegacy={threadHook.resetLegacy} runningIn={threadHook.runningIn} disabled={threadHook.gate !== "open"} heading={desktop} notice={listNotice} />
             {others.length > 0 && (
               <ul className="threads" aria-label="محادثات للقراءة فقط">
                 {others.map((s) => (
@@ -712,7 +734,7 @@ export default function ChatScreen() {
                 )}
                 {timeline}
                 {threadsOn && threadHook.pending.map((p) => (
-                  <PendingSendBubble key={"s-" + p.clientMsgId} p={p} now={Date.now()} busy={busy || !!live}
+                  <PendingSendBubble key={"s-" + p.clientMsgId} p={p} now={Date.now()} busy={busy || !!live} acting={threadHook.acting.has(p.clientMsgId)}
                     onView={() => threadHook.refresh()} onSendNow={() => void threadHook.sendNow(p.clientMsgId)} onIgnore={() => void threadHook.ignore(p.clientMsgId)}
                     onCopy={() => { setDraft(p.text); requestAnimationFrame(() => input.current?.focus()); }} />
                 ))}
@@ -770,7 +792,7 @@ export default function ChatScreen() {
                       onClick={() => (dictation.listening ? dictation.stop() : dictation.start(draft, setDraft))}><Icon name={dictation.listening ? "stop" : "mic"} size={20} /><span className="mic-kind" aria-hidden="true">إملاء</span></button>}
                 {live || claudeLive
                   ? <button className="icon-btn send-btn stop-btn" onClick={() => (live ? void basht.stop() : abortRef.current?.abort())} aria-label="إيقاف الرد" title="إيقاف الرد"><Icon name="stop" size={20} /></button>
-                  : <button className="icon-btn send-btn" onClick={() => void send()} disabled={busy || pics.preparing || (!draft.trim() && !attachments.length && !pics.images.length)} aria-label="إرسال"><Icon name="send" size={20} style={{ transform: "scaleX(-1)" }} /></button>}
+                  : <button className="icon-btn send-btn" onClick={() => void send()} disabled={busy || pics.preparing || autoArchived || ownerArchived || (!draft.trim() && !attachments.length && !pics.images.length)} aria-label="إرسال"><Icon name="send" size={20} style={{ transform: "scaleX(-1)" }} /></button>}
               </div>
               {(recorder.phase !== "idle" || noteBusy) && (
                 <div className="voice-note-bar" role="status">

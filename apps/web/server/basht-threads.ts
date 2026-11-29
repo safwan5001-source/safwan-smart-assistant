@@ -45,7 +45,9 @@ export const THREAD_CODES: Record<string, number> = {
 const REASONS = new Set(["bad_tid", "bad_client_msg_id", "bad_message", "too_many_images", "unsupported_image", "bad_image", "image_too_large",
   "images_too_large", "bad_cursor", "nothing_to_change", "version_required", "auto_titles_off", "refusal_final", "window", "session_changed",
   "reconcile_incomplete", "already_received", "other_thread", "precheck_failed", "state", "closed", "attempts", "successor_taken", "engine",
-  "already_sent", "no_answer", "unexpected_answer", "ack_lost", "ack_timeout", "not_written", "precheck_refused", "unrecorded"]);
+  "already_sent", "no_answer", "unexpected_answer", "ack_lost", "ack_timeout", "not_written", "precheck_refused", "unrecorded",
+  // review b43: B1 «no record of this id in this conversation» (the only proof of "never sent"), m9 a refused title
+  "no_send", "bad_title"]);
 const SEND_STATES = new Set(["reserved", "accepted", "rejected", "unknown", "superseded", "done", "failed", "stopped", "interrupted", "abandoned"]);
 
 const HEADERS = { "Cache-Control": "no-store", "Content-Type": "application/json; charset=utf-8", "X-Content-Type-Options": "nosniff" } as const;
@@ -221,6 +223,10 @@ export async function handleBashtThreads(req: Request, route: string, ctx: Threa
     const tids = raw ? raw.split(",") : [];
     if (!tids.length || tids.length > 100 || !tids.every((t) => TID.test(t))) return err("bad_request", 400);
     return api("state", { tids }, (j) => ok({ threads: Object.fromEntries(Object.entries(obj(j.threads)).filter(([k]) => TID.test(k)).map(([k, v]) => [k, stateRow(v)])) }));
+  }
+  if (parts.length === 2 && parts[0] === "sends" && parts[1] === "pending" && req.method === "GET") {
+    // the account's unsettled sends in its visible conversations (a read; the API keeps no text)
+    return api("sends/pending", { limit: 100 }, (j) => ok({ sends: (Array.isArray(j.sends) ? j.sends : []).map(sendView).filter(Boolean) }));
   }
   if (parts.length === 1 && parts[0] === "search" && req.method === "GET") {
     const q = (new URL(req.url).searchParams.get("q") ?? "").trim();

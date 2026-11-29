@@ -12,6 +12,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ThreadError, threadErrorText, threadsClient, type BashtThread, type ThreadEngineState, type ThreadsClient, type ThreadTab } from "@/lib/basht-threads";
 
 const FOCUS_MIN_MS = 1500;
+export const RECHECK_MS = 60_000;
 export type ThreadListApi = ReturnType<typeof useThreadList>;
 
 export function useThreadList(enabled: boolean, client: ThreadsClient = threadsClient) {
@@ -65,6 +66,13 @@ export function useThreadList(enabled: boolean, client: ThreadsClient = threadsC
     document.addEventListener("visibilitychange", again);
     return () => { window.removeEventListener("focus", again); document.removeEventListener("visibilitychange", again); };
   }, [enabled, reload]);
+
+  // review m10: «not available» is never final — a rollback window, a session being renewed: asked again every minute (and on focus)
+  useEffect(() => {
+    if (!enabled || available !== false) return;
+    const t = setInterval(() => { if (document.visibilityState !== "hidden") void reload("active"); }, RECHECK_MS);
+    return () => clearInterval(t);
+  }, [enabled, available, reload]);
 
   const all = useMemo(() => [...(lists.active ?? []), ...(lists.archived ?? []), ...(lists.hidden ?? [])], [lists]);
   const byTid = useCallback((tid: string) => all.find((t) => t.tid === tid) ?? null, [all]);

@@ -14,13 +14,13 @@ import { historyRows, sendView, THREAD_CODES } from "@/server/basht-threads";
 import { pendingView } from "@/server/basht-live";
 import { alertFor, apiFeed, replyUrl } from "@/server/notify/basht-events";
 import {
-  canSendNow, createThreadSlots, createThreadsClient, DEFINITE_SEND_REFUSALS, modelStateOf, outcomeOf, parseSend, PIN_LIMIT_TEXT, putPending, retryFor,
+  canSendNever, canSendNow, createThreadSlots, neverReserved, createThreadsClient, DEFINITE_SEND_REFUSALS, modelStateOf, outcomeOf, parseSend, PIN_LIMIT_TEXT, putPending, retryFor,
   SEND_BUBBLE_TEXT, sendWithRetry, stopTargetFor, stripWebchatMarkup, ThreadError, type PendingSend, type SendView,
 } from "@/lib/basht-threads";
 import { planLocal, recordsForThread, type MatchRow } from "@/lib/attachment-match";
 import { answerable, isCritical, isResumeGuard, RESUME_GUARD_TEXT, RESUME_GUARD_TITLE, threadLabel, type PendingApproval } from "@/lib/basht-approvals";
 import { bashtMediaUrl } from "@/lib/basht-client";
-import { KNOWN_FEATURES, parseEngineStatus, threadsSupported } from "@/lib/engine-status";
+import { engineStatusWire, KNOWN_FEATURES, parseEngineStatus, threadsSupported } from "@/lib/engine-status";
 import { readRestartReadiness } from "@/lib/status-model";
 import { threadRows } from "@/features/chat/use-basht";
 import MessageBody from "@/features/chat/message-body";
@@ -203,7 +203,8 @@ describe("§4.4 the client send state machine: one retry, same id, only after a 
     expect(outcomeOf(view({ state: "reserved" })).kind).toBe("pending");
     expect(outcomeOf(view({ state: "rejected", refusal: "busy", busyThread: "legacy" }))).toMatchObject({ kind: "refused", code: "busy", busyThread: "legacy" });
     expect(outcomeOf(view({ state: "unknown", reason: "ack_lost" }))).toMatchObject({ kind: "unknown", reason: "ack_lost" });
-    for (const st of ["done", "failed", "stopped", "superseded", "abandoned", "interrupted"] as const) expect(outcomeOf(view({ state: st })).kind, st).toBe("final");
+    for (const st of ["done", "failed", "stopped", "superseded", "abandoned"] as const) expect(outcomeOf(view({ state: st })).kind, st).toBe("final");
+    expect(outcomeOf(view({ state: "interrupted" })).kind).toBe("interrupted"); // review m1: the §4.4 interrupted bubble, never dropped
   });
   it("recorded:false (the engine answered, the API could not write it) is unknown, never «accepted» nor «not sent»", () => {
     expect(outcomeOf(view({ recorded: false }))).toMatchObject({ kind: "unknown", reason: "unrecorded" });
@@ -296,8 +297,11 @@ describe("approvals by conversation, exec AND plugin (the resume guard)", () => 
     expect(answerable(list, NOW, true).length).toBe(4); // flag off: the app's own, as before
   });
   it("the BFF passes thread / title / plugin fields only in their fixed shapes", () => {
-    expect(pendingView({ id: "plugin:5e3c1f0a-1b2c-4d5e-8f90-a1b2c3d4e5f6", kind: "plugin", title: RESUME_GUARD_TITLE, session: "app", is_app: true, decisions: ["allow-once", "deny", "allow-always"],
-      thread: T1, thread_title: "تقارير", severity: "critical", tool_name: "daftra-mcp__execute_tools" }))
+    // the API's own row (services/api app/basht_live.py _approval with the flag on: _with_thread + _plugin_fields, then _titled)
+    const apiRow = { id: "plugin:5e3c1f0a-1b2c-4d5e-8f90-a1b2c3d4e5f6", kind: "plugin", summary: RESUME_GUARD_TITLE, title: RESUME_GUARD_TITLE, host: null, agent_id: "main",
+      session: "app", is_app: true, warning: null, created_at: NOW, expires_at: NOW + 1_800_000, decisions: ["allow-once", "deny"],
+      thread: T1, severity: "critical", tool_name: "daftra-mcp__execute_tools", thread_title: "تقارير" };
+    expect(pendingView(apiRow))
       .toMatchObject({ kind: "plugin", thread: T1, threadTitle: "تقارير", severity: "critical", toolName: "daftra-mcp__execute_tools", decisions: ["allow-once", "deny"] });
     expect(pendingView({ id: "exec:00000001", kind: "exec", thread: "../x", thread_title: "t" })).toMatchObject({ thread: "unknown" });
     expect(pendingView({ id: "exec:00000001", kind: "exec", thread: "unknown", thread_title: "t" })?.threadTitle).toBeUndefined();
@@ -412,5 +416,71 @@ describe("the unknown / interrupted bubble (§4.4, §12 wording)", () => {
   });
   it("the pin limit message is exactly the plan's", () => {
     expect(PIN_LIMIT_TEXT).toBe("يمكن تثبيت 5 محادثات كحد أقصى. ألغِ تثبيت إحداها أولًا");
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+describe("review B1: «never sent» only from the API's explicit no_send", () => {
+  it("neverReserved is true for 404 not_found {reason: no_send} ONLY (kills «any error / any 404 ⇒ never reserved»)", () => {
+    expect(neverReserved(new ThreadError("not_found", { reason: "no_send" }, false, 404))).toBe(true);
+    for (const e of [new ThreadError("not_found", {}, false, 404), new ThreadError("not_found", { hidden: true }, false, 404), new ThreadError("threads_unavailable", {}, false, 404),
+      new ThreadError("unavailable", {}, false, 503), new ThreadError("network", {}, true), new ThreadError("not_found", { reason: "no_send" }, false, 409), new Error("x")]) {
+      expect(neverReserved(e), JSON.stringify(e)).toBe(false);
+    }
+  });
+  it("the BFF passes the API's no_send reason, and nothing for a bare 404 (hidden conversation, flag off)", async () => {
+    answer = () => ok(404, { detail: { code: "not_found", reason: "no_send" } });
+    expect(await (await call("GET", `threads/${T1}/sends/${K}`)).json()).toEqual({ error: "not_found", reason: "no_send" });
+    answer = () => ok(404, { detail: { code: "not_found" } });
+    expect(await (await call("GET", `threads/${T1}/sends/${K}`)).json()).toEqual({ error: "not_found" });
+    const client = createThreadsClient((async () => new Response(JSON.stringify({ error: "not_found", reason: "no_send" }), { status: 404 })) as unknown as typeof fetch);
+    const e = await client.sendStatus(T1, K).catch((x: unknown) => x);
+    expect(neverReserved(e)).toBe(true);
+  });
+  it("a restored bubble (read back after a reload, no text here) is never resent; never_reserved is", () => {
+    const base: PendingSend = { clientMsgId: K, tid: T1, text: "", images: [], createdAt: NOW, state: "unknown", send: parseSend({ clientMsgId: K, tid: T1, state: "unknown", resendUntil: NOW + 1000 }), reason: null, restored: true };
+    expect(canSendNow(base, NOW)).toBe(false);
+    expect(canSendNever({ ...base, restored: false, reason: "never_reserved" })).toBe(true);
+    expect(canSendNever({ ...base, reason: "never_reserved" })).toBe(false);
+  });
+});
+
+describe("review: unsettled sends, create idempotency, reasons", () => {
+  it("GET threads/sends/pending → the API's sends/pending with the account, rebuilt", async () => {
+    answer = () => ok(200, { sends: [apiSend({ state: "unknown", run_id: null }), { client_msg_id: "bad" }] });
+    const r = await call("GET", "threads/sends/pending");
+    expect(calls[0]).toMatchObject({ path: "/internal/v1/basht/threads/sends/pending", account: ACCOUNT });
+    expect((await r.json()).sends).toEqual([expect.objectContaining({ clientMsgId: K, tid: T1, state: "unknown" })]);
+  });
+  it("create chooses the tid on the client and retries ONCE with the same tid after a transport failure (m7)", async () => {
+    const bodies: { tid?: string }[] = [];
+    let n = 0;
+    const client = createThreadsClient((async (_u: string, init: RequestInit) => {
+      bodies.push(JSON.parse(String(init.body)));
+      if (++n === 1) throw new TypeError("Failed to fetch");
+      return new Response(JSON.stringify({ thread: { tid: bodies[0].tid, title: "محادثة", version: 1 }, created: true }), { status: 200 });
+    }) as unknown as typeof fetch);
+    const r = await client.create();
+    expect(bodies).toHaveLength(2);
+    expect(bodies[0].tid).toMatch(/^[0-9a-f]{32}$/);
+    expect(bodies[1].tid).toBe(bodies[0].tid);
+    expect(r.thread.tid).toBe(bodies[0].tid);
+    let m = 0;
+    const answered = createThreadsClient((async () => { m++; return new Response(JSON.stringify({ error: "unavailable" }), { status: 503 }); }) as unknown as typeof fetch);
+    await answered.create().catch(() => null);
+    expect(m).toBe(1); // an HTTP answer is never retried
+  });
+  it("m9: the BFF passes reason bad_title", async () => {
+    answer = () => ok(400, { detail: { code: "bad_request", reason: "bad_title" } });
+    expect(await (await call("POST", `threads/${T1}`, { title: "x", version: 1 })).json()).toEqual({ error: "bad_request", reason: "bad_title" });
+  });
+  it("engine-status: writeLinkProfile and the thread block are parsed (allow-listed) and travel the wire", () => {
+    const s = parseEngineStatus({ ok: true, writeLinkProfile: "A", threads: { writeLink: "up", resumeGuard: { configured: false } } });
+    expect(s.writeLinkProfile).toBe("A");
+    expect(s.threads).toEqual({ writeLink: "up", resumeGuard: { configured: false } });
+    expect(parseEngineStatus(engineStatusWire(s))).toEqual(s);
+    const bad = parseEngineStatus({ ok: true, writeLinkProfile: "C", threads: { writeLink: "x", resumeGuard: { configured: "yes" } } });
+    expect(bad.writeLinkProfile).toBeUndefined();
+    expect(bad.threads).toEqual({});
   });
 });

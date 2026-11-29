@@ -165,7 +165,7 @@ describe("one conversation, one mic", () => {
     // self-contained: the button reads the shared player and the engine's availability itself (safe inside a memoized timeline)
     const btn = src("features/chat/listen-button.tsx");
     expect(btn).toMatch(/usePlayer\(\)/); expect(btn).toMatch(/speakGate\(avail, status\)\.show/);
-    expect(chat).toMatch(/const id = await basht\.send\(text\);\s*const end = await basht\.waitRun\(id\);/);
+    expect(chat).toMatch(/const id = await basht\.send\(text, \[\], threadsOn \? \{ tid: voiceKey\.current \} : \{\}\);\s*const end = await basht\.waitRun\(id\);/); // B4: its own conversation
     const panel = src("features/calls/calls-screen.tsx");
     expect(panel).toMatch(/ask: \(text\) => latest\.current\.live\.ask\(text\)/);
     expect(panel).toMatch(/play: \(text, onPlayer\) => voicePlayer\(\)\.play\("live", text, \{ onPhase: onPlayer \}\)/);
@@ -323,7 +323,7 @@ describe("one microphone owner (composer note vs live panel)", () => {
   });
   it("opening the voice panel cancels a composer recording", () => {
     const chat = src("features/chat/chat-screen.tsx");
-    expect(chat).toMatch(/const openVoice = \(autostart = false\) => \{ recorder\.cancel\(\); setVoiceAuto\(autostart\); setVoice\(true\); \};/);
+    expect(chat).toMatch(/const openVoice = \(autostart = false\) => \{ recorder\.cancel\(\); voiceKey\.current = convKeyRef\.current; setVoiceAuto\(autostart\); setVoice\(true\); \};/);
     expect(chat).not.toMatch(/setVoice\(true\)(?!; \};)/);
   });
 });
