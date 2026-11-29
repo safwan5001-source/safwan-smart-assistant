@@ -83,7 +83,9 @@ try {
   await page.goto(`${s.web}/chat?c=${t300}`); await box.waitFor();
   await page.locator("article").nth(40).waitFor({ timeout: 20_000 });
   const rowsNow = () => page.locator("article").count();
-  // load older (the button; an automatic loader may also run): until all 300 are on screen
+  // load older (the button; an automatic loader may also run): until all 300 are on screen. Older pages answer 800 ms late so
+  // the first row's position is read before they land (otherwise an automatic load could land before the «before» reading).
+  await page.route(/\/api\/basht\/(threads\/[0-9a-f]{32}\/)?history\?.*before=/, async (r) => { await tick(800); await r.continue(); });
   out.loadOlder = { drift: [] };
   for (let i = 0; i < 12 && (await rowsNow()) < 300; i++) {
     const btn = page.getByRole("button", { name: "عرض الرسائل السابقة" });
@@ -97,7 +99,7 @@ try {
       return r ? { id: r.id, y: r.getBoundingClientRect().top - top } : null;
     });
     const before = await probe(); const n0 = await rowsNow();
-    if (await btn.count()) await btn.click().catch(() => {});
+    if (!(await page.locator(".earlier-row [aria-busy=true]").count()) && await btn.count()) await btn.click().catch(() => {}); // unless it is already loading by itself
     for (let k = 0; k < 40 && (await rowsNow()) === n0; k++) await tick(100);
     await tick(400);
     const after = before ? await page.evaluate((id) => { const log = document.querySelector(".chat-log"); const el = document.getElementById(id); return el ? el.getBoundingClientRect().top - log.getBoundingClientRect().top : null; }, before.id) : null;

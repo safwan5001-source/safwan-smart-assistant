@@ -55,13 +55,15 @@ export const test = base.extend({
     const pool = { current: null, file: null };
     try { await provide(pool); } finally { if (pool.current) await pool.current.stop(); }
   }, { scope: "worker" }],
-  stack: [async ({ stackPool }, provide, testInfo) => {
+  /** Options of the stack for a file (test.use): `{ apiThreads: false }` is the flag OFF (the legacy conversation, B4 rollback). */
+  stackOptions: [{}, { option: true }],
+  stack: [async ({ stackPool, stackOptions }, provide, testInfo) => {
     const dsn = process.env.SAFWAN_TEST_DATABASE_URL;
     if (!dsn) throw new Error("set SAFWAN_TEST_DATABASE_URL to a disposable PostgreSQL superuser DSN");
     if (stackPool.file !== testInfo.file) {
       if (stackPool.current) await stackPool.current.stop();
       stackPool.current = null;
-      stackPool.current = await startThreadsStack({ dsn, rich: true });
+      stackPool.current = await startThreadsStack({ dsn, rich: true, ...stackOptions });
       stackPool.file = testInfo.file;
     }
     await provide(stackPool.current);

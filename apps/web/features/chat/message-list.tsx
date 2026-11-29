@@ -92,12 +92,16 @@ const MessageList = forwardRef<MessageListHandle, MessageListProps>(function Mes
     anchor.current = p?.anchor ?? null;
     restore.current = { key: listKey, sawLoading: false, at: Date.now() };
     userUp.current = false; setNewRows(0); setJump(false); setSaid("");
+    // never pending for long: past 3 s the reader's own scrolling counts again (a conversation that never shows its anchor)
+    const t = setTimeout(() => { if (restore.current?.key === listKey) restore.current = null; }, 3000);
+    return () => clearTimeout(t);
   }, [listKey]);
   useLayoutEffect(() => { settle(); }); // every commit (rows, a bubble, the live reply)
   useEffect(() => {
     const el = inner.current; if (!el || typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(() => settle());
     ro.observe(el);
+    if (log.current) ro.observe(log.current); // the log itself shrinks when the keyboard opens: the end stays in view
     return () => ro.disconnect();
   }, [settle]);
   // new rows while away: counted for «أحدث الرسائل»
@@ -126,12 +130,14 @@ const MessageList = forwardRef<MessageListHandle, MessageListProps>(function Mes
 
   const onScroll = () => {
     const el = log.current; if (!el) return;
+    // while a conversation is being put back where it was read, scroll events come from the switch itself (rows swapping, the
+    // browser clamping): they must not overwrite the remembered position
+    if (restore.current) return;
     const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
     stick.current = isAtBottom(el.scrollHeight, el.scrollTop, el.clientHeight);
     if (!stick.current) userUp.current = true;
     if (stick.current && newRows) setNewRows(0);
     setJump(jumpVisible(gap, el.clientHeight, stick.current ? 0 : newRows));
-    restore.current = null;
     capture();
   };
   useEffect(() => { const el = log.current; if (el && !stick.current) setJump(jumpVisible(el.scrollHeight - el.scrollTop - el.clientHeight, el.clientHeight, newRows)); }, [newRows]);

@@ -10,7 +10,9 @@ const browserName = process.env.CHAT_UI_BROWSER === "chromium" ? "chromium" : "w
 const phone = (name, d, height) => ({
   name,
   use: { ...devices[d], browserName, viewport: { width: devices[d].viewport.width, height }, screen: { width: devices[d].viewport.width, height },
-    deviceScaleFactor: 2, locale: "ar", timezoneId: "Asia/Riyadh", reducedMotion: "reduce" },
+    deviceScaleFactor: 2, locale: "ar", timezoneId: "Asia/Riyadh", reducedMotion: "reduce",
+    // a preinstalled Chromium (PW_CHROMIUM_PATH) where Playwright's own download is not available
+    ...(browserName === "chromium" && process.env.PW_CHROMIUM_PATH ? { launchOptions: { executablePath: process.env.PW_CHROMIUM_PATH, args: ["--no-sandbox"] } } : {}) },
 });
 
 const config = {

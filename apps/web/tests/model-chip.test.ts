@@ -72,7 +72,7 @@ describe("the chip and the sheet, rendered", () => {
     const h = renderToStaticMarkup(createElement(ModelChip, { chip: c, onOpen: () => {} }));
     expect(h).toContain('aria-haspopup="dialog"');
     expect(h).toContain(`aria-label="${c.aria}"`);
-    expect(h).toContain('<span class="chip-name" dir="ltr" lang="en">Claude Opus 4.5</span><span class="chip-meta">· عالٍ</span>');
+    expect(h).toContain('<span class="model-chip-text"><bdi dir="ltr" lang="en">Claude Opus 4.5</bdi> · عالٍ</span>');
   });
   it("the sheet says «this conversation only» for an independent conversation", () => {
     const h = renderToStaticMarkup(createElement(ModelPanel, { models: MODELS, state: state(), busy: false, error: "", onApply: () => {}, conversation: "خطة الأسبوع" }));

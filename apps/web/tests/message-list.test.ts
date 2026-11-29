@@ -28,6 +28,7 @@ describe("the anchor keeps the reading position", () => {
     expect(list).toMatch(/const d = anchorCorrection\(a, [^;]+\);\s*if \(d\) el\.scrollTop \+= d;/);
     expect(list).toMatch(/useLayoutEffect\(\(\) => \{ settle\(\); \}\);/);
     expect(list).toMatch(/new ResizeObserver\(\(\) => settle\(\)\)/);
+    expect(list).toMatch(/if \(log\.current\) ro\.observe\(log\.current\);/); // the keyboard shrinking the log keeps its end in view
   });
   it("«at the bottom» is within 80 px", () => {
     expect(STICK_PX).toBe(80);

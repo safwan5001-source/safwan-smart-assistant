@@ -78,7 +78,7 @@ export default function Composer({ conv, inputRef, onSend, onStop, running, stop
           onKeyDown={(e) => { if (enterPolicy({ key: e.key, shiftKey: e.shiftKey, altKey: e.altKey, isComposing: e.nativeEvent.isComposing, keyCode: e.keyCode }, fine) === "send") { e.preventDefault(); onSend(); } }} />
         {noteMode
           ? <button type="button" className={"icon-btn bordered mic-btn " + (recorder.recording ? "recording" : "")} data-kind="engine" disabled={noteBusy || recorder.phase === "starting" || (!recorder.recording && live)} aria-pressed={recorder.recording}
-              aria-label={recorder.recording ? "إنهاء التسجيل وإرسال الرسالة الصوتية" : "تسجيل رسالة صوتية لباشت (يُفرَّغ في محرك باشت)"} title="رسالة صوتية لباشت — تفريغ في محرك باشت"
+              aria-label={recorder.recording ? "إنهاء التسجيل وإرسال الرسالة الصوتية إلى باشت" : "تسجيل رسالة صوتية إلى باشت (يُفرَّغ في محرك باشت)"} title="رسالة صوتية لباشت — تفريغ في محرك باشت"
               onClick={() => (recorder.recording ? recorder.stop() : void recordNote())}><Icon name={recorder.recording ? "stop" : "mic"} size={20} /><span className="mic-kind" aria-hidden="true">باشت</span></button>
           : <button type="button" className={"icon-btn bordered mic-btn " + (dictation.listening ? "recording" : "")} data-kind="dictation" disabled={!dictation.supported} aria-pressed={dictation.listening}
               aria-label={dictation.listening ? "إيقاف إملاء المتصفح" : "بدء إملاء المتصفح (ليس تفريغ باشت)"} title={dictation.supported ? "إملاء المتصفح — يكتب كلامك في المربع لتراجعه" : "التعرف الصوتي غير مدعوم في هذا المتصفح"}

@@ -205,8 +205,12 @@ describe("the screen's rules (never sent by itself; cleared only once the text i
   });
   it("restoring a draft never sends it (the composer renders it; send is not called)", async () => {
     const { drafts } = await import("@/lib/drafts");
+    const { setOwnerScope } = await import("@/lib/owner-scope");
     const { default: Composer } = await import("@/features/chat/composer");
-    drafts().set("restore-test", "نص مستعاد");
+    // a draft on the device for this owner: it comes back on its own (restored), and still nothing is sent
+    localStorage.setItem(DRAFTS_KEY, JSON.stringify({ v: 1, scopes: { cccccccccccccccc: { "restore-test": { t: "نص مستعاد", at: Date.now() } } } }));
+    setOwnerScope("cccccccccccccccc");
+    expect(drafts().wasRestored("restore-test")).toBe(true);
     const onSend = vi.fn();
     const noop = () => {};
     const host = document.createElement("div");
@@ -219,6 +223,7 @@ describe("the screen's rules (never sent by itself; cleared only once the text i
     });
     await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
     expect(host.querySelector("textarea")?.value).toBe("نص مستعاد");
+    expect(host.textContent).toContain("مسودة محفوظة على هذا الجهاز");
     expect(onSend).not.toHaveBeenCalled();
     await act(async () => { root.unmount(); });
   });

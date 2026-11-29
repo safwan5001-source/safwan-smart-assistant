@@ -154,7 +154,7 @@ export function createDrafts(deps: DraftsDeps) {
   const api = {
     get: (conv: string): string => scoped(key()).get(conv) ?? "",
     /** True while the conversation shows a draft that came back from the device (until the owner edits it). */
-    wasRestored: (conv: string): boolean => !!restored.get(key())?.has(conv) && !!api.get(conv),
+    wasRestored: (conv: string): boolean => { const k = key(); scoped(k); return !!restored.get(k)?.has(conv) && !!api.get(conv); },
     set(conv: string, text: string) {
       const scope = key(), m = scoped(scope);
       const t = text.slice(0, DRAFT_LIMITS.chars);

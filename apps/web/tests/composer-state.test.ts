@@ -107,6 +107,13 @@ describe("the composer's markup", () => {
     expect(running).not.toContain('aria-label="إرسال"');
     expect(renderToStaticMarkup(createElement(Composer, props({ running: true, stopping: true })))).toMatch(/aria-label="يوقف…"[^>]*|disabled=""[^>]*aria-label="يوقف…"/);
   });
+  it("each mic's name contains its visible tag as a word (WCAG 2.5.3, axe label-content-name-mismatch)", () => {
+    const base = props();
+    const engine = renderToStaticMarkup(createElement(Composer, { ...base, mic: { ...base.mic, noteMode: true } }));
+    expect(engine).toMatch(/aria-label="[^"]*(^|\s)باشت(\s|")/);
+    const dict = renderToStaticMarkup(createElement(Composer, base));
+    expect(dict).toMatch(/aria-label="[^"]*إملاء[^"]*"/);
+  });
   it("one error line, ABOVE the draft (the keyboard never hides it)", () => {
     const html = renderToStaticMarkup(createElement(Composer, props({ error: "تعذّر الإرسال" })));
     expect(html.indexOf('role="alert"')).toBeGreaterThan(-1);
