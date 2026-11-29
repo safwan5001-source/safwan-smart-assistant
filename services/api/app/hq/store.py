@@ -20,6 +20,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from . import business as biz
 from .auth import OVERSIGHT_AGENTS, Principal
 
 HOLD_TTL_DEFAULT = 4 * 3600
@@ -505,7 +506,8 @@ def _set_task_effect_status(conn: psycopg.Connection, tenant: str, task_id: Any,
 
 
 def reserve_effect(conn: psycopg.Connection, p: Principal, *, tenant: str, task_id: UUID, step: str, payload_digest: str,
-                   approval_request_id: UUID | None = None, action: str | None = None, lease_seconds: int = 600) -> dict:
+                   approval_request_id: UUID | None = None, action: str | None = None, lease_seconds: int = 600,
+                   business: dict | None = None) -> dict:
     """Reserve BEFORE executing. `execute` is True for exactly one caller per idempotency key; every other caller (a retry after a
     crash, a duplicate delivery, a concurrent worker) gets the existing record and must not execute. The SEND permission is the
     broker's pending -> in_flight transition (mark_in_flight), which exactly one caller wins.
@@ -517,10 +519,19 @@ def reserve_effect(conn: psycopg.Connection, p: Principal, *, tenant: str, task_
     reservations are serialised: the second one runs its idempotency-key lookup only after the first has committed (READ
     COMMITTED: a fresh snapshot per statement) and gets the replay, never 409 effect_unresolved. The key is re-checked on every
     later path too (class pre-check, class-index conflict), belt and braces.
-    R5 N2: the BROKER must name the route-derived `action` (422 action_required); its class never falls back to the step."""
+    R5 N2: the BROKER must name the route-derived `action` (422 action_required); its class never falls back to the step.
+    P2 Track C (item 6): with `business`, the control plane computes the operation's business fingerprint and refuses (409
+    duplicate_business_operation) a reservation that repeats a live operation of the same tenant in ANY task / by ANY agent
+    (app/hq/business.py), unless a single-use owner override for exactly this request exists."""
     require_executor(p)
     if p.is_broker and not action:
         raise HQError(422, "action_required", tenant=tenant, task=task_id)
+    fp = None
+    if business is not None:
+        try:
+            fp = biz.compute(business)
+        except biz.FingerprintInvalid as e:
+            raise HQError(422, "business_fingerprint_invalid", tenant=tenant, task=task_id, reason=e.reason) from None
     require_tenant(conn, tenant, "write")
     cls = action_class_of(step, action)
     key = effect_key(p.agent_id, task_id, step, payload_digest)
@@ -544,6 +555,10 @@ def reserve_effect(conn: psycopg.Connection, p: Principal, *, tenant: str, task_
         blocking = _expire_lease_if_due(conn, p, blocking)
         raise HQError(409, "effect_unresolved", tenant=tenant, task=task_id, blocking_effect_id=blocking["effect_id"],
                       blocking_state=blocking["state"], action_class=cls)
+    override = None
+    if fp is not None:
+        biz.lock(conn, tenant, fp[0], fp[1])   # after the class lock, always in this order (the legacy path takes only this one)
+        override = biz.guard(conn, p, tenant=tenant, kind=fp[0], fp=fp[1], payload_digest=payload_digest, task_id=task_id)
     reasons = preflight_reasons(conn, p.agent_id, tenant, task_id)
     if reasons:
         raise HQError(423, "effect_paused", tenant=tenant, task=task_id, reasons=reasons)
@@ -568,10 +583,17 @@ def reserve_effect(conn: psycopg.Connection, p: Principal, *, tenant: str, task_
     if approval_request_id is not None:  # consumed in the SAME transaction: an approval can never back two effects
         verify_and_consume(conn, p, tenant=tenant, request_id=approval_request_id, task_id=task_id,
                            action=action or step, payload_digest=payload_digest)
+    fp_row = None
+    if fp is not None:
+        fp_row = _one(conn, "INSERT INTO hq.business_fingerprints (tenant_id, kind, fingerprint, action_class, source, effect_id, task_id,"
+                            " agent_id, payload_digest, override_id, created_by) VALUES (%s, %s, %s, %s, 'effect', %s, %s, %s, %s, %s, %s)"
+                            " RETURNING fingerprint_id, kind, fingerprint, override_id",
+                      (tenant, fp[0], fp[1], cls, row["effect_id"], task_id, p.agent_id, payload_digest, override, p.short_ref))
     _set_task_effect_status(conn, tenant, task_id, "pending")
     audit(conn, p, "effect.reserve", "pending", tenant=tenant, task=task_id, digest=payload_digest, effect=row["effect_id"],
-          risk="external-effect", detail={"step": step, "key": key, "class": cls})
-    return {"execute": True, "effect": row}
+          risk="external-effect", detail={"step": step, "key": key, "class": cls,
+                                          **({"fingerprint": fp[1], "kind": fp[0], "override": override} if fp else {})})
+    return {"execute": True, "effect": row, **({"business": fp_row} if fp_row else {})}
 
 
 def _expire_lease_if_due(conn: psycopg.Connection, p: Principal, eff: dict) -> dict:
@@ -723,6 +745,12 @@ def retry_effect(conn: psycopg.Connection, p: Principal, *, tenant: str, effect_
     reasons = preflight_reasons(conn, p.agent_id, tenant, UUID(eff["task_id"]))
     if reasons:
         raise HQError(423, "effect_paused", tenant=tenant, task=eff["task_id"], reasons=reasons)
+    fp = _one(conn, "SELECT kind, fingerprint FROM hq.business_fingerprints WHERE tenant_id = %s AND effect_id = %s",
+              (tenant, effect_id))
+    if fp is not None:   # P2-C: while this effect was not_found another task may have done the same operation
+        biz.lock(conn, tenant, fp["kind"], fp["fingerprint"])
+        biz.guard(conn, p, tenant=tenant, kind=fp["kind"], fp=fp["fingerprint"], payload_digest=eff["payload_digest"],
+                  task_id=eff["task_id"], exclude_effect=effect_id)
     row = _effect_update(conn, p, tenant, eff,
                          "state = 'pending', attempt = attempt + 1, effect_ref = NULL, last_error = NULL,"
                          " lease_until = now() + make_interval(secs => %s)", (float(lease_seconds),),
@@ -753,12 +781,18 @@ def set_budget(conn: psycopg.Connection, p: Principal, *, scope_kind: str, agent
     return row
 
 
+def _dec(d: Decimal) -> str:
+    """A decimal without trailing zeros (the ledger mixes numeric(12,6) samples and numeric(20,10) model events)."""
+    d = d.normalize()
+    return "0" if d == 0 else format(d, "f")
+
+
 def _budget_rows(conn: psycopg.Connection, agent_id: str, extra: Decimal = Decimal(0)) -> list[dict]:
     out = []
     for r in conn.execute("SELECT scope_kind, agent_id, period, cap_usd, spent_usd FROM hq.budget_status(%s)", (agent_id,)).fetchall():
         cap, spent = Decimal(r[3]), Decimal(r[4]) - extra
         pct = (spent / cap * 100) if cap > 0 else Decimal(100)
-        out.append({"scope_kind": r[0], "agent_id": r[1], "period": r[2], "cap_usd": str(cap), "spent_usd": str(spent),
+        out.append({"scope_kind": r[0], "agent_id": r[1], "period": r[2], "cap_usd": str(cap), "spent_usd": _dec(spent),
                     "percent": str(pct.quantize(Decimal("0.01"))),
                     "alerts": {str(t): pct >= t for t in ALERT_THRESHOLDS}})
     return out

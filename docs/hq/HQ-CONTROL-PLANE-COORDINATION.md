@@ -195,6 +195,10 @@ All routes are under `/internal/v1/hq`, `POST`, JSON body, `extra="forbid"` (unk
 | `/approvals/consume` | `{session_key, request_id, action, payload_digest, tenant_id?, task_id?}` | approval row (`used`) · 409 `approval_*` / `grant_inactive` |
 | `/usage` | `{session_key, agent_id, cost_usd, tokens_in?, tokens_out?, tokens_cached?, tokens_cache_write?, tenant_id?, task_id?}` | budget status + `advisory: false` (broker-recorded usage is what budgets enforce) |
 | `/broker/events` | `{session_key, event, outcome, effect_id?, params_digest?, risk?, tenant_id?}` (`session_key` as everywhere: optional only for unbound `main`) | `{seq}` — appended to the hash-chained audit trail as `broker.<event>`, actor `broker`; rate-limited per agent (`hq.limits.broker_events_per_agent_per_minute`, default 600) → 429 `broker_audit_rate_limited` |
+| `/business/fingerprints/check` (P2-C) | `{session_key?, tenant_id?, business}` | `{kind, fingerprint, duplicate, blocking_state?, …}` (dry run) |
+| `/business/fingerprints/reserve` (P2-C) | `{tenant_id (main unbound) \| session_key, proposal_ref, action, payload_digest, business}` | `{reserved, replay, fingerprint}` · 409 `duplicate_business_operation` |
+| `/business/fingerprints/resolve` (P2-C) | `{…, fingerprint_id, outcome: confirmed\|failed\|unknown, effect_ref?}` | fingerprint row · 409 `fingerprint_requires_owner_reconcile` |
+| `/egress/grants/check` (P2-C) | `{agent_id, domain, session_key?}` | `{allowed, via: category\|grant\|null, …}` |
 
 Grammars: `session_key` `^[A-Za-z0-9:_.-]{1,200}$` (in practice `hook:hq:<id>` or `agent:<agentId>:hook:hq:<id>`);
 `action` `^[a-z][a-z0-9_.:-]{1,79}$`; `step` `^[A-Za-z0-9_.:-]{1,80}$`; `event` `^[a-z][a-z0-9_.]{1,40}$`;
@@ -243,3 +247,74 @@ advisory). What remains: (a) a bound session key is not a secret against a proce
 during a live binding the forger can act as that agent on that one task (read it, request approvals, reserve/mark unknown,
 export audit events); (b) as `main` it keeps `main`'s own rights. The real fix stays DEC-05 (sandbox `main`'s exec away from the
 state dir and secrets) plus the broker-side ledger correlation.
+
+
+---
+
+## 8. P2 Track C additions (HQ track `0005`–`0007`) — for the engine team
+
+Everything below is behind `HQ_CONTROL_PLANE_ENABLED` like the rest; signing, session and refusal-audit rules are unchanged.
+
+### 8.1 Cross-task duplicate external operations (`0005`, `app/hq/business.py`)
+
+* `POST /effects/reserve` takes an optional `business` object. The CP computes the **business fingerprint** (never sent by a
+  client) per family: `invoice` / `estimate` / `credit_note` = counterparty (`{id}` preferred, else `{name}`) + date + currency +
+  total + hash of normalised lines; `payment` = target document + amount + date + currency; `journal` = date + currency +
+  (account, debit, credit) lines; `generic` = canonical `payload` minus ids / notes / timestamps. Notes are always ignored (the
+  broker writes the effect id into Daftra notes).
+* A reserve whose fingerprint matches, within the family window (`hq.limits.business_fp_window_seconds_<kind>`, default 30 days;
+  generic 24 h), an operation of the **same tenant** that is `pending` / `in_flight` / `confirmed` / `unknown` (legacy: `reserved`
+  / `confirmed` / `unknown`) in **any** task, by **any** agent, is **409 `duplicate_business_operation`** `{kind, fingerprint,
+  blocking_fingerprint_id, blocking_state, blocking_source, blocking_task_id, window_seconds}`. `failed` / `not_found` effects
+  and `released` legacy rows do not block; `retry` re-checks.
+* Exception: an **owner override** (`POST /business/overrides {tenant_id, kind, fingerprint, payload_digest, task_id?, reason,
+  ttl_seconds ≤ 24 h}`), consumed atomically by the one reserve with exactly that digest (and task, if bound): single use.
+* **Legacy path (main's broker console, no HQ task):** `POST /business/fingerprints/reserve` before executing, then
+  `/business/fingerprints/resolve` (`confirmed` + `effect_ref` · `failed` = definite failure → released · `unknown`). `unknown`
+  is resolved by the owner only. Broker only (`effect_outcome_broker_only` for a gateway).
+* **Broker MUST** send `business` for every Daftra create route (invoice, estimate, credit note, payment, journal) and call the
+  legacy pair on its legacy route. Owner decision: whether the CP should *require* `business` for broker classes `daftra.*`
+  (today optional, so old brokers keep working).
+* Serialisation: `pg_advisory_xact_lock(72620245, hashtext(tenant|kind|fingerprint))`, always taken after the (tenant, task,
+  class) lock. Tested with 12 tasks / 2 agents and 6 effects + 6 legacy proposals released together: exactly one wins.
+
+### 8.2 Usage meter → budget guard (`0006`, `app/hq/usage.py`)
+
+| Route | Principal | Body | Reply |
+|---|---|---|---|
+| `/budget/precheck` | gateway (TD-A / TD-B) for itself | `{agent_id, provider, model, est_input_tokens, est_output_tokens (= max_tokens), est_cache_read_tokens?, est_cache_write_tokens?}` | `{decision, reasons, reservation_id, expires_at, estimated_cost_usd, price_version, budgets[{cap, spent, reserved, remaining, percent, period_start}], alert_level}` |
+| `/usage/model-events` | gateway for itself | `{agent_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, request_id, ts, reservation_id?, session_key?}` (no cost field: 422) | `{duplicate, event_id, cost_usd, price_version, reservation, key_scope, decision, budgets, crossed}` · 409 `usage_event_conflict` |
+| `/budget/release` | gateway | `{reservation_id}` | the call never reached the provider |
+| `/usage/summary` | owner (all + `*` global) / agent (itself) | `{agent_id?}` | per agent and global, day and month, in the budget zone |
+| `/usage/prices`, `/usage/prices/list`, `/budget/settings` | owner (list: any) | versioned price row / `{timezone, reservation_ttl_seconds}` | |
+
+Rules: idempotent by `(provider, request_id)`; cost = tokens × the price in force (newest `effective_from`), conservative `*`
+default for unknown models; the seeded prices are **simulation** (`sim-2026-11`, flagged). Precheck denies when spent + reserved
+≥ cap or spent + reserved + estimate > cap (global and per agent, day and month), under one advisory lock (`72620246`) shared
+with the events; an unsettled reservation past its TTL (default 300 s) counts as spent at its estimate. Periods: calendar day /
+month in `Asia/Riyadh` (owner-switchable), UTC stored. `hq.budget_status` (preflight, `/budget/check`) now reads the same ledger.
+Plugin integration: precheck before every provider call, the event after (with the reservation id), release on a definite
+pre-send failure.
+
+### 8.3 Per-agent TD-A keys (`app/hq/auth.py`)
+
+`HQ_TDA_KEY_MODE` = `domain` (default) · `optional` · `required`; keys `HQ_GATEWAY_TDA_SECRET_<AGENT>` (+ `_PREVIOUS`), ≥ 32 bytes,
+all distinct; signature context `basht-hq-gw-agent-v1` (headers unchanged, `x-hq-gw: TD-A`). In `required` the domain key no
+longer verifies TD-A calls. Recommended sequence: `optional` + one key per agent in the plugin's per-agent context → after
+DEC-05 / Track S isolates main's exec from those keys → `required`.
+
+### 8.4 Egress grants (`0007`, `app/hq/egress.py`)
+
+Agents (overseers included; never `main`) `POST /egress/grants/request {agent_id, domain, include_subdomains?, reason,
+ttl_seconds ≤ 7 d, session_key?}`; pre-approved when one of the agent's categories covers the domain (seeded from the engine's
+R2.3 `official` / `research` lists and `DEFAULT_AGENT_EGRESS`), else `requested` until the owner `decide`s. The broker asks
+`POST /egress/grants/check {agent_id, domain, session_key?}` and still applies its own allowlist / DLP / redirect rules; a
+task-bound grant answers only inside that live binding. Requests are rate-limited (`egress_requests_per_agent_per_hour`, 20).
+
+### 8.5 Knowledge seed import (`0007`, `app/hq/knowledge_import.py`)
+
+Owner only: `POST /knowledge/import {label, records[≤200]: {seed_key, version, scope_kind, tenant_id?, domain, title, body, source,
+confidence, sensitivity}}`, all or nothing, with the leak check (no tenant identifier / display name / registered identifier /
+Saudi VAT-IBAN-ID-mobile shape in a global record; no other tenant's identifier in a tenant record; no canary anywhere) →
+422 `knowledge_leak_detected {findings[index, field, kind, tenant_id?]}`. Versions per `(tenant, seed_key)`; a new version
+retires the older. Leak markers: `POST /knowledge/leak-markers` (owner).

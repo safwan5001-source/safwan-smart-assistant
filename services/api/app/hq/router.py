@@ -27,7 +27,11 @@ from fastapi import APIRouter, Depends, HTTPException
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field
 
+from . import business as biz
+from . import egress as egress_mod
+from . import knowledge_import as kimport
 from . import store
+from . import usage as meter
 from .auth import BROKER_ROUTES, Principal, require_hq_principal  # noqa: F401 - BROKER_ROUTES names endpoints below
 from .db import ScopeRefused, hq_transaction
 from ..config import get_settings
@@ -324,6 +328,7 @@ class ReserveIn(TaskRef):
     approval_request_id: UUID | None = None
     action: str | None = Field(default=None, pattern=ACTION)
     lease_seconds: int = Field(default=600, ge=30, le=3600)
+    business: dict[str, Any] | None = Field(default=None, max_length=12)   # P2-C: fields for the business fingerprint
 
 
 @router.post("/effects/reserve")
@@ -332,7 +337,7 @@ def hq_effect_reserve(body: ReserveIn, p: Principal = Depends(require_hq_princip
         s = _scope(c, pp, body, need_task=True)
         return store.reserve_effect(c, pp, tenant=s.tenant, task_id=s.task_uuid, step=body.step, payload_digest=body.payload_digest,
                                     approval_request_id=body.approval_request_id, action=body.action,
-                                    lease_seconds=body.lease_seconds)
+                                    lease_seconds=body.lease_seconds, business=body.business)
     return _run(p, run)
 
 
@@ -730,3 +735,306 @@ class AuditHeadsIn(_M):
 def hq_audit_heads(body: AuditHeadsIn, p: Principal = Depends(_no_td_a)) -> dict:
     anchors = {k: v.model_dump() for k, v in body.anchors.items()}
     return _run(p, lambda c, pp: store.audit_heads(c, pp, anchors=anchors))
+
+
+# ── P2 Track C (item 6): business fingerprints across tasks / agents / the legacy broker path ─────────────────────────────
+class BusinessIn(_Bound):
+    tenant_id: str | None = Field(default=None, pattern=TENANT)
+    business: dict[str, Any] = Field(max_length=12)
+
+
+@router.post("/business/fingerprints/check")
+def hq_business_check(body: BusinessIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    def run(c: psycopg.Connection, pp: Principal) -> dict:
+        s = _scope(c, pp, body)
+        return biz.check(c, pp, tenant=s.tenant, business=body.business)
+    return _run(p, run)
+
+
+class LegacyReserveIn(BusinessIn):
+    proposal_ref: str = Field(pattern=REF)
+    action: str = Field(pattern=ACTION)
+    payload_digest: str = Field(pattern=HEX64)
+
+
+@router.post("/business/fingerprints/reserve")
+def hq_business_legacy_reserve(body: LegacyReserveIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    def run(c: psycopg.Connection, pp: Principal) -> dict:
+        s = _scope(c, pp, body)
+        return biz.legacy_reserve(c, pp, tenant=s.tenant, proposal_ref=body.proposal_ref, action=body.action,
+                                  payload_digest=body.payload_digest, business=body.business)
+    return _run(p, run)
+
+
+class LegacyResolveIn(_Bound):
+    tenant_id: str | None = Field(default=None, pattern=TENANT)
+    fingerprint_id: UUID
+    outcome: Literal["confirmed", "failed", "unknown"]
+    effect_ref: str | None = Field(default=None, pattern=REF)
+
+
+@router.post("/business/fingerprints/resolve")
+def hq_business_legacy_resolve(body: LegacyResolveIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    def run(c: psycopg.Connection, pp: Principal) -> dict:
+        s = _scope(c, pp, body)
+        return biz.legacy_resolve(c, pp, tenant=s.tenant, fingerprint_id=body.fingerprint_id, outcome=body.outcome,
+                                  effect_ref=body.effect_ref)
+    return _run(p, run)
+
+
+class OverrideIn(_M):
+    tenant_id: str = Field(pattern=TENANT)
+    kind: Literal["invoice", "estimate", "credit_note", "payment", "journal", "generic"]
+    fingerprint: str = Field(pattern=HEX64)
+    payload_digest: str = Field(pattern=HEX64)
+    task_id: UUID | None = None
+    reason: str = Field(min_length=1, max_length=300)
+    ttl_seconds: int = Field(default=3600, ge=60, le=86400)
+
+
+@router.post("/business/overrides")
+def hq_business_override(body: OverrideIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: biz.create_override(c, pp, tenant=body.tenant_id, kind=body.kind, fingerprint=body.fingerprint,
+                                                      payload_digest=body.payload_digest, task_id=body.task_id, reason=body.reason,
+                                                      ttl_seconds=body.ttl_seconds))
+
+
+class FingerprintListIn(_M):
+    tenant_id: str = Field(pattern=TENANT)
+    limit: int = Field(default=50, ge=1, le=500)
+
+
+@router.post("/business/fingerprints/list")
+def hq_business_list(body: FingerprintListIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return {"fingerprints": _run(p, lambda c, pp: biz.list_fingerprints(c, pp, tenant=body.tenant_id, limit=body.limit))}
+
+
+# ── P2 Track C (item 9): authoritative usage meter and pre-call budget guard ──────────────────────────────────────────
+PROVIDER = r"^[a-z][a-z0-9_.-]{1,31}$"
+MODEL = r"^[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,99}$"
+TOKENS = Field(default=0, ge=0, lt=100_000_000)
+
+
+class ModelEventIn(_Bound):
+    agent_id: str = Field(pattern=AGENT)
+    provider: str = Field(pattern=PROVIDER)
+    model: str = Field(pattern=MODEL)
+    input_tokens: int = TOKENS
+    output_tokens: int = TOKENS
+    cache_read_tokens: int = TOKENS
+    cache_write_tokens: int = TOKENS
+    request_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+    ts: datetime
+    reservation_id: UUID | None = None
+
+
+@router.post("/usage/model-events")
+def hq_usage_model_event(body: ModelEventIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: meter.record_model_event(
+        c, pp, agent_id=body.agent_id, provider=body.provider, model=body.model, input_tokens=body.input_tokens,
+        output_tokens=body.output_tokens, cache_read_tokens=body.cache_read_tokens, cache_write_tokens=body.cache_write_tokens,
+        request_id=body.request_id, ts=body.ts, reservation_id=body.reservation_id, session_key=body.session_key))
+
+
+class PrecheckIn(_M):
+    agent_id: str = Field(pattern=AGENT)
+    provider: str = Field(pattern=PROVIDER)
+    model: str = Field(pattern=MODEL)
+    est_input_tokens: int = TOKENS
+    est_output_tokens: int = TOKENS             # the call's max_tokens: the estimate is then an upper bound
+    est_cache_read_tokens: int = TOKENS
+    est_cache_write_tokens: int = TOKENS
+
+
+@router.post("/budget/precheck")
+def hq_budget_precheck(body: PrecheckIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: meter.precheck(c, pp, agent_id=body.agent_id, provider=body.provider, model=body.model,
+                                                 est_input_tokens=body.est_input_tokens, est_output_tokens=body.est_output_tokens,
+                                                 est_cache_read_tokens=body.est_cache_read_tokens,
+                                                 est_cache_write_tokens=body.est_cache_write_tokens))
+
+
+class ReleaseIn(_M):
+    reservation_id: UUID
+
+
+@router.post("/budget/release")
+def hq_budget_release(body: ReleaseIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: meter.release(c, pp, reservation_id=body.reservation_id))
+
+
+class BudgetSettingsIn(_M):
+    timezone: str | None = Field(default=None, pattern=r"^[A-Za-z][A-Za-z0-9_+/-]{0,63}$")
+    reservation_ttl_seconds: int | None = Field(default=None, ge=30, le=3600)
+
+
+@router.post("/budget/settings")
+def hq_budget_settings(body: BudgetSettingsIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: meter.set_settings(c, pp, tz=body.timezone, reservation_ttl_seconds=body.reservation_ttl_seconds))
+
+
+PRICE = Field(ge=0, lt=1_000_000, max_digits=14, decimal_places=6)
+
+
+class PriceIn(_M):
+    price_version: str = Field(pattern=r"^[a-z0-9][a-z0-9_.:-]{1,63}$")
+    provider: str = Field(pattern=r"^(\*|[a-z][a-z0-9_.-]{1,31})$")
+    model: str = Field(pattern=r"^(\*|[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,99})$")
+    input_per_mtok: Decimal = PRICE
+    output_per_mtok: Decimal = PRICE
+    cache_read_per_mtok: Decimal = PRICE
+    cache_write_per_mtok: Decimal = PRICE
+    simulation: bool
+    effective_from: datetime | None = None
+
+
+@router.post("/usage/prices")
+def hq_usage_price_add(body: PriceIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: meter.add_price(c, pp, price_version=body.price_version, provider=body.provider, model=body.model,
+                                                  input_per_mtok=body.input_per_mtok, output_per_mtok=body.output_per_mtok,
+                                                  cache_read_per_mtok=body.cache_read_per_mtok,
+                                                  cache_write_per_mtok=body.cache_write_per_mtok, simulation=body.simulation,
+                                                  effective_from=body.effective_from))
+
+
+@router.post("/usage/prices/list")
+def hq_usage_price_list(p: Principal = Depends(require_hq_principal)) -> dict:
+    return {"prices": _run(p, meter.list_prices)}
+
+
+class UsageSummaryIn(_M):
+    agent_id: str | None = Field(default=None, pattern=AGENT)
+
+
+@router.post("/usage/summary")
+def hq_usage_summary(body: UsageSummaryIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: meter.summary(c, pp, agent_id=body.agent_id))
+
+
+# ── P2 Track C (item 8): temporary egress domain grants for safe external search ──────────────────────────────────────
+DOMAIN_IN = Field(min_length=4, max_length=253)
+
+
+class EgressRequestIn(_Bound):
+    agent_id: str = Field(pattern=AGENT)
+    domain: str = DOMAIN_IN
+    include_subdomains: bool = False
+    reason: str = Field(min_length=1, max_length=300)
+    ttl_seconds: int = Field(default=egress_mod.TTL_DEFAULT, ge=60, le=egress_mod.TTL_MAX)
+    tenant_id: str | None = Field(default=None, pattern=TENANT)   # owner only (an agent's task comes from its live binding)
+    task_id: UUID | None = None
+
+
+@router.post("/egress/grants/request")
+def hq_egress_request(body: EgressRequestIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    def run(c: psycopg.Connection, pp: Principal) -> dict:
+        if pp.is_owner:
+            tenant, task = body.tenant_id, (str(body.task_id) if body.task_id else None)
+        elif body.session_key is not None:      # a task-scoped request: tenant / task from the agent's LIVE binding
+            s = _scope(c, pp, body, need_tenant=False)
+            tenant, task = s.tenant, s.task_id
+        else:
+            if body.tenant_id is not None or body.task_id is not None:
+                raise store.HQError(403, "session_binding_required", tenant=body.tenant_id)
+            tenant = task = None
+        return egress_mod.request_grant(c, pp, agent_id=body.agent_id, domain=body.domain,
+                                        include_subdomains=body.include_subdomains, reason=body.reason, tenant=tenant,
+                                        task_id=task, ttl_seconds=body.ttl_seconds)
+    return _run(p, run)
+
+
+class EgressDecideIn(_M):
+    grant_id: UUID
+    decision: Literal["approve", "deny"]
+    ttl_seconds: int | None = Field(default=None, ge=60, le=egress_mod.TTL_MAX)
+
+
+@router.post("/egress/grants/decide")
+def hq_egress_decide(body: EgressDecideIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: egress_mod.decide_grant(c, pp, grant_id=body.grant_id, decision=body.decision,
+                                                          ttl_seconds=body.ttl_seconds))
+
+
+class EgressRevokeIn(_M):
+    grant_id: UUID
+
+
+@router.post("/egress/grants/revoke")
+def hq_egress_revoke(body: EgressRevokeIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: egress_mod.revoke_grant(c, pp, grant_id=body.grant_id))
+
+
+class EgressListIn(_M):
+    agent_id: str | None = Field(default=None, pattern=AGENT)
+    active_only: bool = False
+
+
+@router.post("/egress/grants/list")
+def hq_egress_list(body: EgressListIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return {"grants": _run(p, lambda c, pp: egress_mod.list_grants(c, pp, agent_id=body.agent_id, active_only=body.active_only))}
+
+
+class EgressCheckIn(_Bound):
+    agent_id: str = Field(pattern=AGENT)
+    domain: str = DOMAIN_IN
+
+
+@router.post("/egress/grants/check")
+def hq_egress_check(body: EgressCheckIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    def run(c: psycopg.Connection, pp: Principal) -> dict:
+        tenant = task = None
+        if body.session_key is not None and not pp.is_owner:
+            s = _scope(c, pp, body, need_tenant=False)
+            tenant, task = s.tenant, s.task_id
+        return egress_mod.check(c, pp, agent_id=body.agent_id, domain=body.domain, tenant=tenant, task_id=task)
+    return _run(p, run)
+
+
+class EgressCategoryIn(_M):
+    category: str = Field(pattern=r"^[a-z][a-z0-9_-]{1,31}$")
+    description: str = Field(min_length=1, max_length=200)
+    domains: list[str] = Field(max_length=200)
+    agents: list[str] = Field(max_length=20)
+
+
+@router.post("/egress/categories")
+def hq_egress_category(body: EgressCategoryIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    if not all(re.fullmatch(AGENT, a) for a in body.agents):
+        raise HTTPException(status_code=422, detail={"code": "bad_agent"})
+    return _run(p, lambda c, pp: egress_mod.set_category(c, pp, category=body.category, description=body.description,
+                                                          domains=body.domains, agents=body.agents))
+
+
+# ── P2 Track C (item 7 support): owner-only knowledge seed import with a leak check ───────────────────────────────────
+class SeedRecordIn(_M):
+    seed_key: str = Field(pattern=r"^[a-z0-9][a-z0-9_.:-]{1,99}$")
+    version: int = Field(ge=1, le=1_000_000)
+    scope_kind: Literal["global", "tenant"]
+    tenant_id: str | None = Field(default=None, pattern=TENANT)
+    domain: str = Field(pattern=r"^[a-z][a-z0-9_.-]{1,40}$")
+    title: str = Field(min_length=1, max_length=300)
+    body: str = Field(min_length=1, max_length=20000)
+    source: str = Field(min_length=1, max_length=300)
+    confidence: Literal["low", "medium", "high"]
+    sensitivity: Literal["public", "internal", "confidential", "restricted"]
+
+
+class KnowledgeImportIn(_M):
+    label: str = Field(min_length=1, max_length=120)
+    records: list[SeedRecordIn] = Field(min_length=1, max_length=kimport.MAX_RECORDS)
+
+
+@router.post("/knowledge/import")
+def hq_knowledge_import(body: KnowledgeImportIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: kimport.import_records(c, pp, label=body.label, records=[r.model_dump() for r in body.records]))
+
+
+class LeakMarkerIn(_M):
+    tenant_id: str | None = Field(default=None, pattern=TENANT)
+    kind: Literal["canary", "identifier"]
+    value: str = Field(min_length=4, max_length=200)
+
+
+@router.post("/knowledge/leak-markers")
+def hq_knowledge_leak_marker(body: LeakMarkerIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: kimport.add_marker(c, pp, tenant=body.tenant_id, kind=body.kind, value=body.value))

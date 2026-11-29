@@ -113,7 +113,9 @@ def test_every_route_outside_the_allowlist_refuses_the_broker_before_body_valida
     assert BROKER_ROUTES <= names, BROKER_ROUTES - names                        # the allowlist names real endpoints
     assert BROKER_ROUTES == {"hq_session_binding", "hq_preflight", "hq_effect_reserve", "hq_effect_in_flight",
                              "hq_effect_confirm", "hq_effect_unknown", "hq_effect_fail", "hq_effect_retry", "hq_effect_get",
-                             "hq_approval_consume", "hq_usage", "hq_broker_event"}
+                             "hq_approval_consume", "hq_usage", "hq_broker_event",
+                             # P2 Track C: cross-task duplicate check / legacy proposal path, egress grant check
+                             "hq_business_check", "hq_business_legacy_reserve", "hq_business_legacy_resolve", "hq_egress_check"}
     refused = 0
     for route in hq_router.routes:
         method = sorted(route.methods)[0]

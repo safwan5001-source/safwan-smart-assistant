@@ -185,6 +185,28 @@ HQ_ROUTES = {
     ("POST", "/internal/v1/hq/broker/events"),
     ("POST", "/internal/v1/hq/oversight/scope"),
     ("POST", "/internal/v1/hq/audit/heads"),
+    # P2 Track C (local prototype, HQ track 0005..0007): business fingerprints, usage meter / budget guard, egress grants,
+    # knowledge seed import. Same require_hq_principal; broker-callable ones are in app.hq.auth.BROKER_ROUTES.
+    ("POST", "/internal/v1/hq/business/fingerprints/check"),
+    ("POST", "/internal/v1/hq/business/fingerprints/reserve"),
+    ("POST", "/internal/v1/hq/business/fingerprints/resolve"),
+    ("POST", "/internal/v1/hq/business/overrides"),
+    ("POST", "/internal/v1/hq/business/fingerprints/list"),
+    ("POST", "/internal/v1/hq/usage/model-events"),
+    ("POST", "/internal/v1/hq/budget/precheck"),
+    ("POST", "/internal/v1/hq/budget/release"),
+    ("POST", "/internal/v1/hq/budget/settings"),
+    ("POST", "/internal/v1/hq/usage/prices"),
+    ("POST", "/internal/v1/hq/usage/prices/list"),
+    ("POST", "/internal/v1/hq/usage/summary"),
+    ("POST", "/internal/v1/hq/egress/grants/request"),
+    ("POST", "/internal/v1/hq/egress/grants/decide"),
+    ("POST", "/internal/v1/hq/egress/grants/revoke"),
+    ("POST", "/internal/v1/hq/egress/grants/list"),
+    ("POST", "/internal/v1/hq/egress/grants/check"),
+    ("POST", "/internal/v1/hq/egress/categories"),
+    ("POST", "/internal/v1/hq/knowledge/import"),
+    ("POST", "/internal/v1/hq/knowledge/leak-markers"),
 }
 HQ_MOUNTED = _hq.enabled()  # evaluated like app/main.py, at import time
 # The signature dependency, and its two larger-body variants (same check; 10 MiB raw audio, 19 MiB photo JSON) — each only on

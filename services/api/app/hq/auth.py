@@ -21,6 +21,18 @@ Broker: the same five headers with x-hq-gw: BROKER and the context string "basht
 (docs/hq/HQ-CONTROL-PLANE-COORDINATION.md §7).
 Same freshness window (+-60 s) and the same single-use nonce store as the BFF signature (domain-separated nonce). All failures are
 the same 401 (no oracle); policy refusals after a valid signature are 403.
+
+P2 Track C (item 4): optional per-agent TD-A sub-keys. HQ_TDA_KEY_MODE selects which TD-A keys verify a gateway call:
+  domain    (default, unset) only the single TD-A key HQ_GATEWAY_TDA_SECRET (R1..R1.3 behaviour, unchanged);
+  optional  an agent with its own key HQ_GATEWAY_TDA_SECRET_<AGENT> (e.g. _MIZAN; rotation _<AGENT>_PREVIOUS) may sign with it OR
+            with the domain key; agents without one use the domain key;
+  required  every TD-A agent (main included) must sign with its OWN key; the domain key no longer verifies any TD-A call, and an
+            agent without a configured key is 503 hq_gateway_unconfigured (fail closed).
+An agent key signs the same canonical string under the context "basht-hq-gw-agent-v1" (domain-separated from the domain key's
+"basht-hq-gw-v1"), and verifies ONLY for the agent it is named after, so a holder of mizan's key cannot assert main. Every key must
+be >= 32 bytes and distinct from every other principal's and agent's key (503 otherwise). The verified Principal records
+key_scope = "agent" | "domain". Purpose: once main's exec is isolated from the plugin's secrets (DEC-05 / Track S), the identity a
+TD-A gateway asserts is bound to a key only that agent's plugin context holds. Until then the residual of §7.6 is unchanged.
 """
 from __future__ import annotations
 
@@ -46,6 +58,10 @@ from ..service_auth import (BODY_READ_DEADLINE_SECONDS, MAX_BODY_BYTES, MIN_SECR
 log = logging.getLogger("safwan.hq.auth")
 
 GW_CONTEXT = "basht-hq-gw-v1"
+GW_AGENT_CONTEXT = "basht-hq-gw-agent-v1"
+TDA_KEY_MODE = "HQ_TDA_KEY_MODE"
+TDA_KEY_MODES = ("domain", "optional", "required")
+TDA_AGENT_KEY_PREFIX = "HQ_GATEWAY_TDA_SECRET_"
 BROKER_CONTEXT = "basht-hq-broker-v1"
 BROKER = "BROKER"
 BROKER_SECRET = "HQ_BROKER_SECRET"
@@ -55,6 +71,8 @@ BROKER_ROUTES = frozenset({
     "hq_session_binding", "hq_preflight",
     "hq_effect_reserve", "hq_effect_in_flight", "hq_effect_confirm", "hq_effect_unknown", "hq_effect_fail", "hq_effect_retry",
     "hq_effect_get", "hq_approval_consume", "hq_usage", "hq_broker_event",
+    # P2 Track C: business fingerprints (cross-task duplicates; the legacy proposal path) and egress grant checks
+    "hq_business_check", "hq_business_legacy_reserve", "hq_business_legacy_resolve", "hq_egress_check",
 })
 H_GW, H_AGENT, H_TS, H_NONCE, H_SIG = "x-hq-gw", "x-hq-agent", "x-hq-ts", "x-hq-nonce", "x-hq-sig"
 GW_HEADERS = (H_GW, H_AGENT, H_TS, H_NONCE, H_SIG)
@@ -73,6 +91,7 @@ class Principal:
     gateway: str | None = None     # "TD-A" | "TD-B" for agents; "TD-A" (the acted-for agent's domain) for the broker
     agent_id: str | None = None    # agents: the asserted agent; broker: the TD-A agent it executes for
     account_id: UUID | None = None
+    key_scope: str | None = None   # TD-A / TD-B gateway agents: "domain" (the gateway key) or "agent" (its own TD-A sub-key)
 
     @property
     def is_owner(self) -> bool:
@@ -116,6 +135,15 @@ def gw_sign(secret: bytes, gw: str, method: str, target: str, ts: int, nonce: st
     return hmac.new(secret, gw_canonical(gw, method, target, ts, nonce, body_sha256(body), agent), hashlib.sha256).hexdigest()
 
 
+def gw_agent_canonical(method: str, target: str, ts: int, nonce: str, body_hash: str, agent: str) -> bytes:
+    return "\n".join([GW_AGENT_CONTEXT, "TD-A", method.upper(), target, str(ts), nonce, body_hash, agent]).encode("utf-8")
+
+
+def gw_agent_sign(secret: bytes, method: str, target: str, ts: int, nonce: str, body: bytes, agent: str) -> str:
+    """A TD-A agent's own sub-key signature (HQ_GATEWAY_TDA_SECRET_<AGENT>); headers are the gateway's (x-hq-gw: TD-A)."""
+    return hmac.new(secret, gw_agent_canonical(method, target, ts, nonce, body_sha256(body), agent), hashlib.sha256).hexdigest()
+
+
 def broker_canonical(method: str, target: str, ts: int, nonce: str, body_hash: str, agent: str) -> bytes:
     return "\n".join([BROKER_CONTEXT, BROKER, method.upper(), target, str(ts), nonce, body_hash, agent]).encode("utf-8")
 
@@ -146,16 +174,51 @@ def _unavailable(reason: str) -> HTTPException:
 _ALL_KEY_NAMES = (*GATEWAY_SECRETS.values(), BROKER_SECRET)
 
 
+def agent_key_name(agent_id: str) -> str:
+    return TDA_AGENT_KEY_PREFIX + agent_id.upper().replace("-", "_")
+
+
+def _agent_key_names() -> list[str]:
+    """Every configured per-agent TD-A key name (current ones; `<name>_PREVIOUS` is read with each)."""
+    domain_prev = GATEWAY_SECRETS["TD-A"] + "_PREVIOUS"
+    return sorted(n for n in os.environ if n.startswith(TDA_AGENT_KEY_PREFIX) and n != domain_prev and not n.endswith("_PREVIOUS"))
+
+
 def _principal_keys(name: str) -> list[bytes] | None:
-    """Current + optional previous key (rotation) of `name`; None if missing/short, ValueError if equal to another principal's."""
+    """Current + optional previous key (rotation) of `name`; None if missing/short, ValueError if equal to another principal's
+    or another agent's key (per-agent TD-A sub-keys included)."""
     keys = [v.encode() for v in (os.environ.get(name), os.environ.get(name + "_PREVIOUS")) if v]
     if not keys or any(len(k) < MIN_SECRET_BYTES for k in keys):
         return None
-    others = {v.encode() for n in _ALL_KEY_NAMES if n != name for v in (os.environ.get(n), os.environ.get(n + "_PREVIOUS")) if v}
+    if len(set(keys)) != len(keys):
+        raise ValueError(name)
+    names = [n for n in (*_ALL_KEY_NAMES, *_agent_key_names()) if n != name]
+    others = {v.encode() for n in names for v in (os.environ.get(n), os.environ.get(n + "_PREVIOUS")) if v}
     others |= {v.encode() for v in (os.environ.get("SERVICE_AUTH_SECRET"), os.environ.get("SERVICE_AUTH_SECRET_PREVIOUS"),
                                     os.environ.get("BROWSER_SERVICE_TOKEN")) if v}
     if any(k in others for k in keys):
         raise ValueError(name)
+    return keys
+
+
+def tda_key_mode() -> str:
+    raw = os.environ.get(TDA_KEY_MODE, "").strip().lower() or "domain"
+    if raw not in TDA_KEY_MODES:
+        raise _unavailable(f"{TDA_KEY_MODE} is not one of {TDA_KEY_MODES}")
+    return raw
+
+
+def agent_keys(agent_id: str) -> list[bytes]:
+    """The TD-A agent's own key(s); [] if none is configured; 503 if short or shared with any other key."""
+    name = agent_key_name(agent_id)
+    if not os.environ.get(name) and not os.environ.get(name + "_PREVIOUS"):
+        return []
+    try:
+        keys = _principal_keys(name)
+    except ValueError:
+        raise _unavailable(f"{name} equals another key") from None
+    if keys is None:
+        raise _unavailable(f"{name} too short")
     return keys
 
 
@@ -199,7 +262,23 @@ async def _verify_gateway(request: Request, store: NonceStore | None) -> Princip
             or not _NONCE_RE.fullmatch(nonce) or not _SIG_RE.fullmatch(sig):
         raise _deny("malformed headers")
     is_broker = gw == BROKER
-    keys = broker_keys() if is_broker else gateway_keys(gw)
+    mode = tda_key_mode() if gw == "TD-A" else "domain"
+    # (key list, canonical builder, key scope) pairs that may verify this call
+    if is_broker:
+        verifiers = [(broker_keys(), "broker", None)]
+    elif mode == "required":
+        if not assertion_allowed("TD-A", agent):
+            raise _deny("no TD-A key can sign for this agent")
+        own = agent_keys(agent)
+        if not own:
+            raise _unavailable(f"{TDA_KEY_MODE}=required but the agent has no key of its own")
+        verifiers = [(own, "agent", "agent")]
+    else:
+        verifiers = [(gateway_keys(gw), "domain", "domain")]
+        if mode == "optional":
+            own = agent_keys(agent)
+            if own:
+                verifiers.append((own, "agent", "agent"))
     if collides_with_service_secret():
         raise _unavailable("SERVICE_AUTH_SECRET equals BROWSER_SERVICE_TOKEN")
     if store is None:
@@ -213,11 +292,16 @@ async def _verify_gateway(request: Request, store: NonceStore | None) -> Princip
     except TimeoutError:
         raise HTTPException(status_code=408, detail={"code": "request_timeout"}) from None
     target = request.url.path + (("?" + request.url.query) if request.url.query else "")
-    message = (broker_canonical(request.method, target, ts, nonce, body_sha256(body), agent) if is_broker
-               else gw_canonical(gw, request.method, target, ts, nonce, body_sha256(body), agent))
-    matched = False
-    for key in keys:
-        matched |= hmac.compare_digest(hmac.new(key, message, hashlib.sha256).hexdigest(), sig)
+    bh = body_sha256(body)
+    messages = {"broker": lambda: broker_canonical(request.method, target, ts, nonce, bh, agent),
+                "domain": lambda: gw_canonical(gw, request.method, target, ts, nonce, bh, agent),
+                "agent": lambda: gw_agent_canonical(request.method, target, ts, nonce, bh, agent)}
+    matched, key_scope = False, None
+    for keys, kind, scope in verifiers:
+        message = messages[kind]()
+        for key in keys:
+            if hmac.compare_digest(hmac.new(key, message, hashlib.sha256).hexdigest(), sig):
+                matched, key_scope = True, scope
     if not matched:
         raise _deny("bad signature")
     if abs(time.time() - ts) > SKEW_SECONDS:
@@ -242,7 +326,7 @@ async def _verify_gateway(request: Request, store: NonceStore | None) -> Princip
         # authenticated, but the gateway asserted an agent outside its trust domain: a policy refusal, not an auth failure
         log.warning("hq gateway %s asserted an agent outside its domain", gw)
         raise HTTPException(status_code=403, detail={"code": "agent_not_in_gateway_domain"})
-    return Principal(kind="agent", gateway=gw, agent_id=agent)
+    return Principal(kind="agent", gateway=gw, agent_id=agent, key_scope=key_scope)
 
 
 async def require_hq_principal(

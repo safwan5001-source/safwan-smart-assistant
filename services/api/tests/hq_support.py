@@ -22,7 +22,7 @@ from fastapi.testclient import TestClient
 from psycopg.conninfo import make_conninfo
 
 from app.db.migrate import migrate
-from app.hq.auth import Principal, broker_sign, gw_sign
+from app.hq.auth import Principal, broker_sign, gw_agent_sign, gw_sign
 from app.hq.db import hq_transaction
 from app.hq.migrate import migrate_hq
 from app.service_auth import sign
@@ -100,7 +100,10 @@ def hq_env(monkeypatch, hq_db) -> HQDatabase:
     monkeypatch.setenv("HQ_GATEWAY_TDB_SECRET", TDB_SECRET)
     monkeypatch.setenv("HQ_BROKER_SECRET", BROKER_SECRET)
     for var in ("SERVICE_NONCE_STORE", "SERVICE_AUTH_SECRET_PREVIOUS", "BROWSER_SERVICE_TOKEN",
-                "HQ_GATEWAY_TDA_SECRET_PREVIOUS", "HQ_GATEWAY_TDB_SECRET_PREVIOUS", "HQ_BROKER_SECRET_PREVIOUS"):
+                "HQ_GATEWAY_TDA_SECRET_PREVIOUS", "HQ_GATEWAY_TDB_SECRET_PREVIOUS", "HQ_BROKER_SECRET_PREVIOUS", "HQ_TDA_KEY_MODE"):
+        monkeypatch.delenv(var, raising=False)
+    import os
+    for var in [v for v in os.environ if v.startswith("HQ_GATEWAY_TDA_SECRET_")]:   # P2-C per-agent sub-keys: none by default
         monkeypatch.delenv(var, raising=False)
     return hq_db
 
@@ -162,12 +165,17 @@ class HQClient:
         return self.c.request(method, path, content=raw, headers=headers)
 
     def agent(self, agent: str, path: str, body=None, method: str = "POST", gw: str | None = None, secret: str | None = None,
-              nonce: str | None = None, ts: int | None = None, auto_session: bool = True):
+              nonce: str | None = None, ts: int | None = None, auto_session: bool = True, agent_secret: str | None = None):
+        """`agent_secret`: sign with a TD-A agent's OWN sub-key (HQ_GATEWAY_TDA_SECRET_<AGENT>, P2-C item 4) instead of the
+        gateway key; the headers stay the gateway's."""
         if auto_session:
             body = self._auto_session(agent, path, body)
         gw = gw or GATEWAY_OF.get(agent, "TD-A")
         raw, ts, nonce = self._body(body), ts or int(time.time()), nonce or secrets.token_urlsafe(24)
-        sig = gw_sign((secret or SECRET_OF[gw]).encode(), gw, method, path, ts, nonce, raw, agent)
+        if agent_secret is not None:
+            sig = gw_agent_sign(agent_secret.encode(), method, path, ts, nonce, raw, agent)
+        else:
+            sig = gw_sign((secret or SECRET_OF[gw]).encode(), gw, method, path, ts, nonce, raw, agent)
         return self.c.request(method, path, content=raw, headers={"x-hq-gw": gw, "x-hq-agent": agent, "x-hq-ts": str(ts),
                                                                    "x-hq-nonce": nonce, "x-hq-sig": sig,
                                                                    "content-type": "application/json"})
@@ -196,7 +204,9 @@ P = "/internal/v1/hq"
 BOUND_PATHS = frozenset({"/tasks", "/tasks/get", "/tasks/list", "/tasks/transition", "/grants/check", "/approvals/request",
                          "/approvals/consume", "/effects/reserve", "/effects/get", "/effects/in_flight", "/effects/confirm",
                          "/effects/unknown", "/effects/fail", "/effects/retry", "/usage", "/preflight", "/knowledge/propose",
-                         "/knowledge/search", "/broker/events"})
+                         "/knowledge/search", "/broker/events",
+                         # P2 Track C
+                         "/business/fingerprints/check", "/business/fingerprints/reserve", "/business/fingerprints/resolve"})
 
 
 def ok(resp, status: int = 200) -> dict:
