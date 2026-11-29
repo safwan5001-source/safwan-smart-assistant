@@ -144,3 +144,15 @@ describe("review fixes wired in the screen (behaviour: e2e/chat-ui/review.spec.m
     expect(chat).toMatch(/banner === "loadFailed" \? \(/);
   });
 });
+
+describe("review survivors: the capture's early stop and the jump's words (mutants P6, R11)", () => {
+  const ml = src("features/chat/message-list.tsx");
+  it("perf: the anchor capture measures rows only until the first one on screen (never all of a long log)", () => {
+    expect(ml).toMatch(/for \(const a of el\.querySelectorAll<HTMLElement>\("article\[id\]"\)\) \{ const r = a\.getBoundingClientRect\(\); list\.push\(\{ id: a\.id, top: r\.top, bottom: r\.bottom \}\); if \(r\.bottom > t \+ 1\) break; \}/);
+  });
+  it("I-5: the jump's spoken count gives way to the NEXT announcement at once, and clears by itself after 4 s", () => {
+    expect(ml).toMatch(/useEffect\(\(\) => \{ setSaid\(""\); \}, \[announce\]\);/);
+    expect(ml).toMatch(/const t = setTimeout\(\(\) => setSaid\(""\), 4000\)/);
+    expect(ml).toMatch(/role="status">\{said \|\| announce\}/);
+  });
+});
