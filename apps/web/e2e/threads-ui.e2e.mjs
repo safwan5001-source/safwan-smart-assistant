@@ -6,7 +6,7 @@
 //
 //   SAFWAN_TEST_DATABASE_URL=<disposable DSN> node e2e/threads-ui.e2e.mjs      (E2E_SHOTS=dir for screenshots)
 // Browser: Playwright's Chromium (PW_CHROMIUM_PATH, or the preinstalled one). WebKit is not installed in this environment.
-import { existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { chromium, devices } from "playwright";
 import { root, startThreadsStack } from "./threads-stack.mjs";
@@ -102,7 +102,7 @@ try {
   check("pin: a quiet pin icon, at the top", await rowOf(page, "تقارير الأسبوع").locator(".thread-pin").count() === 1 && (await sheet(page).locator(".thread-item").first().innerText()).includes("تقارير الأسبوع"));
   const c = api(ctx);
   for (const name of ["أ", "ب", "ج", "د"]) { const t = await c.post("threads", { title: `مثبتة ${name}` }); await c.post(`threads/${t.thread.tid}`, { pinned: true }); }
-  const extra = await c.post("threads", { title: "السادسة" });
+  await c.post("threads", { title: "السادسة" });
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await rowOf(page, "السادسة").waitFor();
   await (await menuOf(page, "السادسة")).getByRole("menuitem", { name: "تثبيت" }).click();
@@ -249,4 +249,3 @@ try {
 console.log(`\n${passes} passed, ${fails} failed · screenshots: ${SHOTS}`);
 if (fails) { console.log("THREADS UI E2E FAILED"); process.exit(1); }
 console.log("THREADS UI E2E PASSED");
-void readFileSync;

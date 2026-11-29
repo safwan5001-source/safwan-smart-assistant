@@ -262,7 +262,9 @@ export default function ChatScreen() {
     const next = nextScroll(focusScroll.current, focusKey(basht.focusId ?? null, basht.focusReq), (k) => !!document.getElementById("m-" + focusTarget(k)), stick.current);
     if (next?.to === "focus") { stick.current = false; document.getElementById("m-" + focusTarget(next.id))?.scrollIntoView({ block: "center" }); }
     else if (next?.to === "bottom") toBottom();
-  }, [items.length, archived?.messages.length, basht.messages, basht.live?.text, streaming?.text, view, basht.focusId, basht.focusReq, threadHook.pending.length]);
+  }, [items.length, archived?.messages.length, basht.messages, basht.live?.text, streaming?.text, view, basht.focusId, basht.focusReq]);
+  // B4: an «غير مؤكدة» bubble that appears (or goes) follows the same rule: seen when the owner is at the bottom
+  useEffect(() => { if (threadsOn && stick.current) toBottom(); }, [threadsOn, threadHook.pending.length]);
   // B1: a picked search hit opens once its conversation is on screen
   useEffect(() => {
     if (!jump || basht.messages === null || engineKey !== jump.key) return;

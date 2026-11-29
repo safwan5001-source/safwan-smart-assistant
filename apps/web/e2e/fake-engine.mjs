@@ -34,7 +34,7 @@ export async function startFakeEngine({ certDir, token, threads = true, replyMs 
   };
   const thread = (tid) => { if (!state.threads.has(tid)) state.threads.set(tid, { rows: [], archived: false, started: false, lastActivityAt: null }); return state.threads.get(tid); };
   const rowId = () => `row${String(++state.seq).padStart(6, "0")}`;
-  const busyIn = () => { for (const [k, r] of state.runs) if (r.status === "running") return r.tid; return null; };
+  const busyIn = () => { for (const r of state.runs.values()) if (r.status === "running") return r.tid; return null; };
   const sendCalls = () => state.calls.filter((c) => c.method === "POST" && /\/threads\/[^/]+\/send$/.test(c.path)).length;
 
   const accept = (tid, k, message) => {
