@@ -1237,3 +1237,60 @@ def test_m3_a_title_of_only_format_and_space_characters_is_refused(client, engin
 def test_m3_visible_titles_with_marks_are_stored_as_typed(client, engine, pg_owner):
     for title in ("\u200fمرحبا", "a\u200b", "\u202eabc", "\U0001f600"):
         assert new_thread(client, title=title)["title"] == title
+
+
+# ── B4-sec I-1 follow-up: the first turn's session, from the run view (engine follow-up a) ───────────────────────────────────────
+RUN_RE = r"/threads/(?P<tid>[^/]+)/runs/(?P<k>[^/]+)"
+
+
+def _run_view(session, **over):
+    return lambda c: (200, {"ok": True, "runId": c["m"]["k"], "thread": c["m"]["tid"], "status": "done", "text": "تم", "boot": BOOT,
+                            "sessionSha256": session, **over})
+
+
+def test_i1_a_one_turn_thread_resends_with_the_session_its_run_view_named(client, engine, pg_owner):
+    """The first send of a new conversation answers 202 with sessionSha256 null (the session appears after the ack); its run view
+    names it once the run ended. Stored on that send, it lets a lost second send be resent with the SAME id, once."""
+    t = new_thread(client)
+    engine.on("POST", SEND_RE, _accept_with(None))
+    assert send(client, t["tid"], K(1)).json()["send"]["state"] == "accepted"
+    assert row(pg_owner, K(1))["engine_session_sha256"] is None
+    engine.on("GET", RUN_RE, _run_view(S1))
+    assert call(client, "/run", {"tid": t["tid"], "run_id": K(1)}).json()["state"] == "done"
+    assert row(pg_owner, K(1))["engine_session_sha256"] == bytes.fromhex(S1)
+    engine.on("POST", SEND_RE, no_answer)
+    send(client, t["tid"], K(2))
+    _real_resend_rule(engine, {t["tid"]: S1})
+    r = resend(client, t["tid"], K(2)).json()
+    assert r["resent"] is True and r["send"]["state"] == "accepted" and _named(engine, K(2)) == [S1]
+
+
+@pytest.mark.parametrize("over", [{"sessionSha256": "AB" * 32}, {"sessionSha256": "ab" * 31}, {"sessionSha256": 7}, {"sessionSha256": None},
+                                  {"runId": K(9)}, {"thread": "f" * 32}, {"ok": False}, {"sessionSha256": "ab" * 32 + "\n"}])
+def test_i1_the_run_view_session_is_taken_only_well_formed_and_for_this_run(client, engine, pg_owner, over):
+    t = new_thread(client)
+    engine.on("POST", SEND_RE, _accept_with(None))
+    send(client, t["tid"], K(1))
+    engine.on("GET", RUN_RE, lambda c: (200, {"ok": True, "runId": c["m"]["k"], "thread": c["m"]["tid"], "status": "done", "text": "x", "boot": BOOT,
+                                              "sessionSha256": S1, **over}))
+    call(client, "/run", {"tid": t["tid"], "run_id": K(1)})
+    assert row(pg_owner, K(1))["engine_session_sha256"] is None, over
+
+
+def test_i1_the_run_view_never_overwrites_a_known_session_and_an_older_engine_changes_nothing(client, engine, pg_owner):
+    t = new_thread(client)
+    engine.on("POST", SEND_RE, _accept_with(S1))
+    send(client, t["tid"], K(1))
+    engine.on("GET", RUN_RE, _run_view(S2))
+    call(client, "/run", {"tid": t["tid"], "run_id": K(1)})
+    assert row(pg_owner, K(1))["engine_session_sha256"] == bytes.fromhex(S1)
+    engine.on("POST", SEND_RE, _accept_with(None))
+    send(client, t["tid"], K(2))
+    engine.on("GET", RUN_RE, lambda c: (200, {"ok": True, "runId": c["m"]["k"], "thread": c["m"]["tid"], "status": "done", "text": "x", "boot": BOOT}))
+    assert call(client, "/run", {"tid": t["tid"], "run_id": K(2)}).json()["state"] == "done"
+    assert row(pg_owner, K(2))["engine_session_sha256"] is None
+    # another thread's run view of the same run id cannot reach this send at all (run ownership: 404)
+    u = new_thread(client)
+    engine.on("GET", RUN_RE, _run_view(S2))
+    assert call(client, "/run", {"tid": u["tid"], "run_id": K(2)}).status_code == 404
+    assert row(pg_owner, K(2))["engine_session_sha256"] is None

@@ -1262,6 +1262,16 @@ def run_view(j: dict, run_id: str) -> dict[str, Any]:
 _TERMINAL = {"done": "done", "error": "failed", "stopped": "stopped"}
 
 
+def _run_session(a: Answer, run_id: str, tid: str) -> bytes | None:
+    """The run view's `sessionSha256` (engine follow-up a, additive): 64 lowercase hex, in a 200 answer for exactly this run and
+    conversation; anything else (absent, null, malformed, another run's or thread's answer, an older engine): None."""
+    j = a.body if a.status == 200 and isinstance(a.body, dict) else {}
+    sha = j.get("sessionSha256")
+    if j.get("ok") is True and j.get("runId") == run_id and j.get("thread") == tid and isinstance(sha, str) and SHA_RE.fullmatch(sha):
+        return bytes.fromhex(sha)
+    return None
+
+
 @router.post("/run")
 def run(body: RunRef, settings: Settings = Depends(get_settings), call: ServiceCall = Depends(gate)):
     """Live text and status of one run of an owned conversation. Terminal statuses settle the send (done / failed / stopped); a run
@@ -1285,6 +1295,15 @@ def run(body: RunRef, settings: Settings = Depends(get_settings), call: ServiceC
             new_state = _TERMINAL[view["status"]]
         elif view["interrupted"] or (view["status"] == "unknown" and isinstance(boot, str) and BOOT_RE.fullmatch(boot) and boot != s.engine_boot):
             new_state = "interrupted" if s.state == "accepted" else None
+        session = _run_session(a, body.run_id, tid) if s.engine_session_sha256 is None and s.run_id == body.run_id else None
+        if session is not None:
+            # B4-sec I-1: the engine session this send's run belongs to, when its 202 carried none (a new conversation's session
+            # appears after the ack). Only for a row that has none (never overwritten), and only this send's own run. It names
+            # the session holding this turn, so a later lost send of this conversation can be resent with it (_session_before).
+            with _scoped(conn, account):
+                conn.execute("UPDATE basht_sends SET engine_session_sha256 = %s WHERE client_msg_id = %s AND run_id = %s "
+                             "AND engine_session_sha256 IS NULL", (session, s.client_msg_id, body.run_id))
+                s = _get_send(conn, s.client_msg_id) or s
         if new_state and new_state != s.state and s.state in ("accepted", "interrupted"):
             with _scoped(conn, account):
                 conn.execute("UPDATE basht_sends SET state = %s, updated_at = now() WHERE client_msg_id = %s AND state IN ('accepted', 'interrupted')",

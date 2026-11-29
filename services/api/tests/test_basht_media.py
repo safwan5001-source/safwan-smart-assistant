@@ -206,9 +206,68 @@ def test_search_shapes_results_and_never_audits_the_query(client, engine):
     r = call(client, "POST", "/internal/v1/basht/search", {"q": "التقرير"})
     assert r.status_code == 200
     assert r.json() == {"results": [{"key": KEY, "label": "التطبيق", "message_id": "msg-app-01", "role": "assistant", "at": 1795771033423, "snippet": "التقرير جاهز"}]}
-    assert calls[0]["url"].startswith(f"{URL}/app/v1/search?q=%D8")
+    search = [c for c in calls if "/search" in c["url"]]
+    assert search[0]["url"].startswith(f"{URL}/app/v1/search?q=%D8")  # this engine's /status cannot be read: GET, as before
     assert "التقرير" not in json.dumps(audit_log.recent(1)[0])
     assert call(client, "POST", "/internal/v1/basht/search", {"q": "x" * 201}).status_code == 422
+
+
+# ── B4-sec M-6: the query in the body when the engine offers POST /search (search.post.v1) ─────────────────────────────────────
+RESULTS = {"ok": True, "results": [{"key": KEY, "label": "التطبيق", "messageId": "msg-app-01", "role": "user", "at": 1, "snippet": "سري"}]}
+
+
+def _searches(calls):
+    return [c for c in calls if c["url"].startswith(f"{URL}/app/v1/search")]
+
+
+def test_m6_search_posts_the_query_in_the_body_when_the_engine_offers_it(client, engine):
+    calls, replies = engine
+    replies["/status"] = {"ok": True, "features": ["voice.speak.v2", "search.post.v1"]}
+    replies["/search"] = RESULTS
+    for q in ("التقرير السري", "a&b=c?d#e"):
+        r = call(client, "POST", "/internal/v1/basht/search", {"q": q})
+        assert r.status_code == 200 and r.json()["results"][0]["message_id"] == "msg-app-01"
+    s = _searches(calls)
+    assert [(c["method"], c["url"], c["body"]) for c in s] == [("POST", f"{URL}/app/v1/search", {"q": "التقرير السري"}),
+                                                               ("POST", f"{URL}/app/v1/search", {"q": "a&b=c?d#e"})]
+    assert all("?" not in c["url"] for c in calls if "/search" in c["url"])  # never in a URL
+
+
+@pytest.mark.parametrize("status", [{"ok": True, "features": ["voice.speak.v2", "runs.runId.v1"]}, {"ok": True}, _http_error(503, "x")])
+def test_m6_an_older_or_unreadable_engine_keeps_the_get(client, engine, status):
+    calls, replies = engine
+    replies["/status"] = status
+    replies["/search"] = RESULTS
+    assert call(client, "POST", "/internal/v1/basht/search", {"q": "التقرير"}).status_code == 200
+    s = _searches(calls)
+    assert len(s) == 1 and s[0]["method"] == "GET" and s[0]["url"].startswith(f"{URL}/app/v1/search?q=%D8") and s[0]["body"] is None
+
+
+def test_m6_a_post_answered_404_falls_back_to_get_once_and_other_refusals_do_not(client, engine, monkeypatch):
+    calls, replies = engine
+    replies["/status"] = {"ok": True, "features": ["search.post.v1"]}
+    seen = []
+
+    def fake(req, timeout):
+        path = req.full_url.removeprefix(URL + "/app/v1")
+        seen.append((req.get_method(), path))
+        if path == "/status":
+            return engine_res({"ok": True, "features": ["search.post.v1"]})
+        if req.get_method() == "POST":
+            raise _http_error(fake.post_status, "not_found" if fake.post_status == 404 else "rate_limited")
+        return engine_res(RESULTS)
+    fake.post_status = 404
+    monkeypatch.setattr(bc, "urlopen", fake)
+    assert call(client, "POST", "/internal/v1/basht/search", {"q": "x"}).status_code == 200  # rolled back inside the status cache
+    assert [m for m, p in seen if p.startswith("/search")] == ["POST", "GET"]
+    seen.clear()
+    fake.post_status = 429
+    assert call(client, "POST", "/internal/v1/basht/search", {"q": "x"}).status_code == 429
+    assert [m for m, p in seen if p.startswith("/search")] == ["POST"]  # a real refusal is never retried as a GET
+
+
+def engine_res(j):
+    return _Res(json.dumps(j).encode())
 
 
 def test_history_user_rows_carry_a_valid_run_id_and_nothing_else_of_the_kind(client, engine):

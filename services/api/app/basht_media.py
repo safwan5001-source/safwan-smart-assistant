@@ -225,13 +225,36 @@ class SearchBody(BaseModel):
     q: str = Field(min_length=1, max_length=200)
 
 
+SEARCH_POST_FEATURE = "search.post.v1"
+
+
+def _search_post_supported() -> bool:
+    """The engine advertises POST /search {q} (its cached /status). Unreadable, or an older engine: False (GET, as before)."""
+    raw, failed, _fresh, _age = bc._engine_status_raw()  # noqa: SLF001
+    feats = raw.get("features") if not failed and isinstance(raw, dict) and isinstance(raw.get("features"), list) else []
+    return SEARCH_POST_FEATURE in feats
+
+
+def _search(q: str) -> bytes:
+    """B4-sec M-6: the query goes in the JSON body when the engine offers it (search.post.v1): never in an API→engine URL, so never
+    in an access log. An older engine keeps the GET with ?q=, exactly as before; so does an engine that answers the POST 404 (it
+    was rolled back inside the 30 s status cache)."""
+    if _search_post_supported():
+        try:
+            return _engine("POST", "/search", {"q": q}, timeout=SEARCH_TIMEOUT)[0]
+        except bc.EngineError as e:
+            if e.status != 404:
+                raise
+    return _engine("GET", f"/search?q={quote(q, safe='')}", timeout=SEARCH_TIMEOUT)[0]
+
+
 @router.post("/search")
 def search(body: SearchBody, _: ServiceCall = Depends(owner_service_call)):
     q = "".join(ch if ch >= " " and ch != "\x7f" else " " for ch in body.q).strip()
     if not q:
         raise HTTPException(status_code=400, detail={"code": "bad_request"})
     try:
-        raw, _, _ = _engine("GET", f"/search?q={quote(q, safe='')}", timeout=SEARCH_TIMEOUT)
+        raw = _search(q)
     except bc.EngineError as e:
         audit_log.record("basht.search", status=e.code, chars=len(q))
         _fail(e)
