@@ -47,6 +47,8 @@ import { engineRowView } from "@/lib/engine-row";
 import { buildTimeline, type TimelineItem } from "@/lib/timeline-items";
 import { ComposerImages, useComposerImages } from "./composer-images";
 import Composer from "./composer";
+import { useDraftLifecycle } from "./use-draft";
+import { drafts } from "@/lib/drafts";
 import { BashtSearchResults, EarlierButton, ResetDivider, RetryBar, RunSteps, WindowBanner } from "./chat-extras";
 import { modelReadsImages } from "@/lib/image-prep";
 import { AssistantRequestError, assistantService } from "@/lib/assistant";
@@ -108,13 +110,13 @@ export default function ChatScreen() {
   const [offer, setOffer] = useState<ReminderOffer | null>(null);
   const [search, setSearch] = useState("");
   const [showArchived, setShowArchived] = useState(false);
-  const [draft, setDraft] = useState("");
   const [code, setCode] = useState("");
   // one sign-in for the whole app (A1) when the server has it on; otherwise the legacy per-door code form
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   useEffect(() => { let alive = true; void authClient.status().then((s) => { if (alive) setAuth(s); }); return () => { alive = false; }; }, []);
   // login gate: a lapsed owner session goes back to the login page (and returns to this conversation), never to a form in the chat
   const ownerGate = useOwnerGate();
+  useDraftLifecycle(useCallback((m: string) => toast(m, "error"), [toast])); // B5: drafts on this device (written on hide/leave; another tab)
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   // B4 (review I2): «يُرسل…» belongs to the conversation the send was made from; another conversation stays usable meanwhile
   const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set());
@@ -222,7 +224,8 @@ export default function ChatScreen() {
   const draftParam = params.get("draft");
   useEffect(() => {
     if (draftParam === null) return;
-    setView({ kind: "main" }); setDraft(draftParam.slice(0, 2000)); router.replace("/chat", { scroll: false });
+    // B5: added after the draft that is there, never replacing it (A8)
+    setView({ kind: "main" }); drafts().append(convKeyRef.current, draftParam.slice(0, 2000)); router.replace("/chat", { scroll: false });
     requestAnimationFrame(() => input.current?.focus());
   }, [draftParam]); // eslint-disable-line react-hooks/exhaustive-deps
   // «?voice=1» (the old /calls address, the voice entry points): the voice panel opens inside the conversation.
@@ -312,7 +315,8 @@ export default function ChatScreen() {
   const voiceKey = useRef<string>("main");
   const openVoice = (autostart = false) => { recorder.cancel(); voiceKey.current = convKeyRef.current; setVoiceAuto(autostart); setVoice(true); };
   const closeVoice = () => { setVoice(false); setVoiceAuto(false); };
-  const resetComposer = () => { dictation.abort(); recorder.cancel(); notes.current?.cancel(); setDraft(""); setAttachments([]); setNotice(""); };
+  // B5: the draft stays with its conversation (lib/drafts); a switch writes it to the device at once
+  const resetComposer = () => { dictation.abort(); recorder.cancel(); notes.current?.cancel(); drafts().flush(); setAttachments([]); setNotice(""); };
   /** B4: open one of the owner's conversations in the writable view. */
   const goThread = (t: string) => {
     resetComposer(); setListNotice("");
@@ -325,6 +329,8 @@ export default function ChatScreen() {
     if ((params.get("t") ?? null) !== t) router.replace(t ? `/chat?t=${t}` : "/chat", { scroll: false });
   };
 
+  /** A suggestion or quick command fills the composer only (never sends): into an empty draft as is, after an existing one. */
+  const fillDraft = (t: string) => { const d = drafts(); if (d.get(convKeyRef.current).trim()) d.append(convKeyRef.current, t); else d.set(convKeyRef.current, t); };
   /** Records a local event in the conversation's own on-device thread (created on first use). */
   const local = async (text: string, extra: { role?: Message["role"]; attachments?: Attachment[]; browser?: BrowserRef } = {}) => {
     const r = await runCommand("chat.send", { threadId: null, main: true, text, ...extra, ...(threadsOn && tid !== LEGACY_TID ? { tid } : {}) });
@@ -332,7 +338,8 @@ export default function ChatScreen() {
   };
 
   const send = async () => {
-    const text = draft.trim();
+    const raw = drafts().get(convKey); // B5: the conversation's own draft (lib/drafts)
+    const text = raw.trim();
     const photos = bashtOn ? pics.images : [];
     // same barrier as the send button (Enter submits here too): never send while photos are still being prepared
     if (bashtOn && pics.preparing) { setNotice("انتظر حتى تُجهَّز الصور، ثم أرسل."); return; }
@@ -340,6 +347,9 @@ export default function ChatScreen() {
     // review I2: this send belongs to the conversation it was made from, whatever is open when its answer comes back
     const sendKey = convKey;
     const stillHere = () => convKeyRef.current === sendKey;
+    /** The text became a send record (or a quick command ran): it leaves THIS conversation's draft at once, whatever is open now —
+     *  it lives in the sent bubble (or the «غير مؤكدة» one) from here, so it can never go a second time with a new id. */
+    const clearSent = () => drafts().consume(sendKey, raw);
     setBusyFor(sendKey, true); dictation.abort(); stick.current = true;
     try {
       const quick: QuickReply = text ? await runQuickCommand(text) : { handled: false };
@@ -360,7 +370,7 @@ export default function ChatScreen() {
       const id = keepLocally ? await local(text, { attachments }) : attachments.length ? await local("", { attachments }) : mainThread?.id ?? null;
       if (keepLocally && !id) {
         // a quick command has ALREADY run: clear it so a retry can never repeat its effect (no duplicate task/reminder)
-        if (quick.handled) { setDraft(""); setAttachments([]); setNotice("نُفّذ الأمر، لكن تعذر حفظه في المحادثة على هذا الجهاز."); }
+        if (quick.handled) { clearSent(); setAttachments([]); setNotice("نُفّذ الأمر، لكن تعذر حفظه في المحادثة على هذا الجهاز."); }
         else setNotice("تعذر حفظ الرسالة على هذا الجهاز.");
         return;
       }
@@ -378,14 +388,14 @@ export default function ChatScreen() {
         else await local("لا توجد جلسة متصفح تفاعلية نشطة. ابدأ واحدة بالأمر: /متصفح تفاعلي", { role: "system" });
       }
       // a handled quick command (incl. the browser card) is final: it is never forwarded to a model (review F4)
-      if (quick.handled) { if (quick.reply) await local(quick.reply, { role: "system" }); setDraft(""); }
+      if (quick.handled) { if (quick.reply) await local(quick.reply, { role: "system" }); clearSent(); }
       else if (ready && (text || photos.length)) {
         if (bashtOn) {
           // B2: a model that does not read images would never see them — say so before sending
           if (photos.length && modelReadsImages(model.state?.model.id, model.models) === false
             && !(await confirm({ title: "النموذج الحالي لا يقرأ الصور", message: "لن يرى باشت الصور مع هذا النموذج. يمكنك اختيار نموذج يقرأ الصور من زر النموذج، أو الإرسال على أي حال.", confirmLabel: "إرسال على أي حال" }))) return;
           pics.lock(photos.map((p) => p.id)); // until accepted, the sent photos cannot be removed or revoked (ownership in transit)
-          try { await basht.send(text, photos, threadsOn ? { tid: sendKey } : {}); if (stillHere()) setDraft(""); pics.clear(photos.map((p) => p.id)); } // the draft is cleared only once BASHT accepted the turn
+          try { await basht.send(text, photos, threadsOn ? { tid: sendKey } : {}); clearSent(); pics.clear(photos.map((p) => p.id)); } // the draft is cleared only once BASHT accepted the turn (B4: or recorded it as unknown/interrupted)
           catch (e) { pics.unlock(photos.map((p) => p.id)); if (stillHere() && !(e instanceof ThreadError && e.code === "busy")) setAgentPhase("reply_failed");
             // B4: the busy line names the other conversation itself (BusyElsewhere); an engine archive shows its banner
             if (e instanceof ThreadError && e.code === "archived") void threadList.reload("active");
@@ -393,7 +403,7 @@ export default function ChatScreen() {
           }
         } else if (id) {
           // Direct Claude (CHAT-AI-1) backing the same conversation: the server owns its context, keyed by this thread's id.
-          setDraft("");
+          clearSent();
           const ctl = new AbortController();
           abortRef.current = ctl;
           const keep = async (reply: string) => { if (reply.trim()) await runCommand("chat.send", { threadId: id, text: reply, role: "assistant" }, { origin: "assistant", mode: "execute" }); };
@@ -422,7 +432,7 @@ export default function ChatScreen() {
             await runCommand("chat.send", { threadId: id, text: e instanceof AssistantRequestError ? e.message : e instanceof Error ? e.message : "تعذر الحصول على رد.", role: "system" });
           } finally { setStreaming(null); abortRef.current = null; }
         }
-      } else setDraft("");
+      } else clearSent();
     } finally { setBusyFor(sendKey, false); }
   };
 
@@ -441,7 +451,8 @@ export default function ChatScreen() {
     },
     canSend: () => sendable.current,
     send: async (text) => { try { await noteDeps.current.basht.send(text); } catch (e) { setAgentPhase("reply_failed"); throw e; } },
-    setDraft, setNotice, setBusy: setNoteBusy,
+    setDraft: (t) => drafts().append(convKeyRef.current, t), // B5: a transcript that could not go is added to the draft, never replacing it
+    setNotice, setBusy: setNoteBusy,
     onError: (e) => noteDeps.current.lapsed(e),
     onLimit: () => noteDeps.current.toast("بلغ التسجيل حده (3 دقائق)، فأُرسل حتى هنا."),
   });
@@ -748,7 +759,7 @@ export default function ChatScreen() {
                 {!items.length && !live && !claudeLive && (bashtOn ? basht.messages !== null || basht.gate !== "open" : true) && (
                   <Empty icon="spark" brand title="أهلًا، أنا باشت. بماذا أبدأ؟"
                     action={<div className="suggest" aria-label="اقتراحات للبدء">{STARTERS.map((s) => (
-                      <button key={s.label} type="button" onClick={() => { setDraft(s.text); input.current?.focus(); }}><Icon name="spark" size={15} />{s.label}</button>))}</div>}>
+                      <button key={s.label} type="button" onClick={() => { fillDraft(s.text); input.current?.focus(); }}><Icon name="spark" size={15} />{s.label}</button>))}</div>}>
                     اكتب ما تريد إنجازه؛ ينفّذه باشت بصلاحياتك وذاكرته المشتركة، وتبقى الموافقات الحساسة في مساراتها.
                     <span style={{ display: "block", marginBlockStart: 8 }}>أوامر سريعة على جهازك: <span className="kbd">/مهمة</span> · <span className="kbd">/متصفح</span> (قراءة فقط) · <span className="kbd">/متصفح تفاعلي</span> (بموافقتك لكل خطوة)</span>
                   </Empty>
@@ -757,7 +768,7 @@ export default function ChatScreen() {
                 {threadsOn && threadHook.pending.map((p) => (
                   <PendingSendBubble key={"s-" + p.clientMsgId} p={p} now={Date.now()} busy={busy || !!live} acting={threadHook.acting.has(p.clientMsgId)}
                     onView={() => threadHook.refresh()} onSendNow={() => void threadHook.sendNow(p.clientMsgId)} onIgnore={() => void threadHook.ignore(p.clientMsgId)}
-                    onCopy={() => { setDraft(p.text); requestAnimationFrame(() => input.current?.focus()); }} />
+                    onCopy={() => { drafts().append(convKey, p.text); toast("أُضيف النص إلى المسودة"); requestAnimationFrame(() => input.current?.focus()); }} />
                 ))}
                 {live && (
                   <>
@@ -787,7 +798,7 @@ export default function ChatScreen() {
           {view.kind === "main" ? (
             <>
               <input ref={picker} type="file" multiple hidden aria-label="إضافة مرفقات من الجهاز" onChange={(e) => void addFiles(e.target.files)} />
-              <Composer draft={draft} setDraft={setDraft} inputRef={input} onSend={() => void send()}
+              <Composer conv={convKey} inputRef={input} onSend={() => void send()}
                 onStop={() => { setStopping(true); if (live) void basht.stop(); else abortRef.current?.abort(); }}
                 running={!!(live || claudeLive)} stopping={stopping} blocked={busy || autoArchived || ownerArchived}
                 hasAttachments={attachments.length > 0 || pics.images.length > 0} preparing={pics.preparing}
@@ -832,7 +843,7 @@ export default function ChatScreen() {
 
       <Modal open={voice} onClose={closeVoice} label="محادثة صوتية مع باشت" variant="voice">
         <VoicePanel live={liveVoice} autostart={voiceAuto} onClose={closeVoice}
-          onUse={(t) => { closeVoice(); setView({ kind: "main" }); setDraft(t); requestAnimationFrame(() => input.current?.focus()); }} />
+          onUse={(t) => { closeVoice(); setView({ kind: "main" }); drafts().append(convKeyRef.current, t); requestAnimationFrame(() => input.current?.focus()); }} />
       </Modal>
 
       <Modal open={!!preview} onClose={() => setPreview(null)} label={preview ? "معاينة " + preview.name : "معاينة"}>

@@ -155,7 +155,7 @@ describe("one conversation, one mic", () => {
   it("a voice note goes through the same send path, is marked, and is never claimed as sent when it was not", () => {
     expect(chat).toMatch(/send: async \(text\) => \{ try \{ await noteDeps\.current\.basht\.send\(text\); \}/); // the same send path
     expect(chat).toMatch(/canSend: \(\) => sendable\.current/);
-    expect(chat).toMatch(/notes\.current\?\.cancel\(\); setDraft\(""\)/); // a composer reset cancels the note in flight
+    expect(chat).toMatch(/const resetComposer = \(\) => \{ [^\n]*notes\.current\?\.cancel\(\);/); // a composer reset cancels the note in flight (B5: the draft stays with its conversation)
     const lib = src("lib/basht-voice.ts");
     expect(lib).toMatch(/await d\.send\(voiceNoteText\(text\)\)/);
     expect(lib).toMatch(/if \(!d\.canSend\(\)\) \{ d\.setDraft\(text\);/);

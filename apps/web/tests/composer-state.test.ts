@@ -18,6 +18,7 @@ vi.mock("@/lib/basht-client", async (orig) => {
 import { composerPrimary, enterKeyHintFor, enterPolicy, PRIMARY_LABEL } from "@/lib/composer-state";
 import { draftHeight, maxDraftHeight, MAX_LINES } from "@/lib/autosize";
 import Composer, { type ComposerProps } from "@/features/chat/composer";
+import { drafts } from "@/lib/drafts";
 import { pollPause, useBashtThread, wakePoll } from "@/features/chat/use-basht";
 import { createThreadSlots, type ThreadsClient } from "@/lib/basht-threads";
 
@@ -78,13 +79,18 @@ describe("the draft grows to 6 lines or 35% of the visible screen", () => {
 });
 
 const noop = () => {};
-const props = (over: Partial<ComposerProps> = {}): ComposerProps => ({
-  draft: "", setDraft: noop, inputRef: createRef<HTMLTextAreaElement>(), onSend: noop, onStop: noop, running: false, stopping: false, blocked: false,
+let convN = 0;
+/** `draft`: the text the conversation's draft holds (lib/drafts, memory: no owner scope in a test). */
+const props = ({ draft = "", ...over }: Partial<ComposerProps> & { draft?: string } = {}): ComposerProps => {
+  const conv = `test-${++convN}`;
+  if (draft) drafts().set(conv, draft);
+  return { conv, inputRef: createRef<HTMLTextAreaElement>(), onSend: noop, onStop: noop, running: false, stopping: false, blocked: false,
   hasAttachments: false, preparing: false, voice: true, onVoice: noop, attach: null, error: "",
   mic: { noteMode: false, recorder: { phase: "idle", recording: false, starting: false, elapsed: 0, supported: true, error: "", stop: noop, cancel: noop, record: async () => ({ audio: null, ended: "cancel" }) } as never,
     dictation: { listening: false, supported: true, error: "", start: noop, stop: noop, abort: noop } as never, noteBusy: false, live: false, recordNote: noop },
   ...over,
-});
+  };
+};
 describe("the composer's markup", () => {
   it("the draft keeps its writing direction per text, Return is a new line on touch, the button is the voice entry when empty", () => {
     const html = renderToStaticMarkup(createElement(Composer, props()));

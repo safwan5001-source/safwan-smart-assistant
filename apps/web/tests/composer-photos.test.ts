@@ -121,7 +121,8 @@ describe("composer photos (review: state reconciled with the latest, previews re
     expect(s.getSnapshot().images.map((i) => i.name)).toEqual(["meanwhile.jpg"]);
     expect(revoked).toEqual([]);
     const chat = readFileSync(new URL("../features/chat/chat-screen.tsx", import.meta.url), "utf8");
-    expect(chat).toMatch(/await basht\.send\(text, photos, threadsOn \? \{ tid: sendKey \} : \{\}\); if \(stillHere\(\)\) setDraft\(""\); pics\.clear\(photos\.map\(\(p\) => p\.id\)\);/);
+    // B5 (P2-B5-3): the draft leaves its OWN conversation (lib/drafts) once the send is recorded, whatever is open
+    expect(chat).toMatch(/await basht\.send\(text, photos, threadsOn \? \{ tid: sendKey \} : \{\}\); clearSent\(\); pics\.clear\(photos\.map\(\(p\) => p\.id\)\);/);
   });
 
   // Review (Codex, round 4): photos whose send awaits acceptance

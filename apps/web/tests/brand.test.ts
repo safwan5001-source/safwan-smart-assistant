@@ -22,6 +22,7 @@ describe("BASHT brand contract", () => {
       theme: "safwan-theme", compact: "safwan-compact", permission: "safwan-permission",
       reminders: "safwan-reminders-v1", notices: "safwan-notices-v1", notifyPrefs: "safwan-notify-prefs-v1",
       fired: "safwan-fired-v1", pushDevice: "safwan-push-device-v1", tombstones: "safwan-reminder-tombstones-v1",
+      drafts: "safwan-drafts-v1", // B5: new, with the historical prefix on purpose (BASHT-UI.md §7, like safwan-voice-fx)
     });
     expect(readFileSync(join(WEB, "lib/files-db.ts"), "utf8")).toContain('"safwan-files-v1"');
   });

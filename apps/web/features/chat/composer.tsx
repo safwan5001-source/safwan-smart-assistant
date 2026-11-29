@@ -15,10 +15,12 @@ import { autosize } from "@/lib/autosize";
 import { composerPrimary, enterKeyHintFor, enterPolicy, FINE_POINTER_QUERY } from "@/lib/composer-state";
 import { clock, type useVoiceRecorder } from "@/lib/basht-voice";
 import type { useDictation } from "@/lib/speech";
+import { drafts } from "@/lib/drafts";
+import { useDraft } from "./use-draft";
 
 export type ComposerProps = {
-  draft: string;
-  setDraft: (text: string) => void;
+  /** The conversation the draft belongs to (lib/drafts: per owner and conversation, on this device). */
+  conv: string;
   inputRef: RefObject<HTMLTextAreaElement | null>;
   onSend: () => void;
   onStop: () => void;
@@ -42,8 +44,9 @@ export type ComposerProps = {
   children?: ReactNode;
 };
 
-export default function Composer({ draft, setDraft, inputRef, onSend, onStop, running, stopping, blocked, hasAttachments, preparing, voice, onVoice, attach, mic, error, children }: ComposerProps) {
+export default function Composer({ conv, inputRef, onSend, onStop, running, stopping, blocked, hasAttachments, preparing, voice, onVoice, attach, mic, error, children }: ComposerProps) {
   const fine = useMediaQuery(FINE_POINTER_QUERY);
+  const { text: draft, set: setDraft, restored } = useDraft(conv);
   const { noteMode, recorder, dictation, noteBusy, live, recordNote } = mic;
   const primary = composerPrimary({ running, stopping, hasContent: !!draft.trim() || hasAttachments, preparing, blocked, voice });
   // the draft grows with its text; CSS field-sizing does it where supported, lib/autosize measures elsewhere (one frame per change)
@@ -66,10 +69,12 @@ export default function Composer({ draft, setDraft, inputRef, onSend, onStop, ru
       )}
       {dictation.listening && <small role="status" className="composer-line" style={{ color: "var(--ai-ink)" }}>إملاء المتصفح يستمع الآن (ليس تفريغ باشت)… تحدّث بالعربية ثم راجع النص قبل الإرسال.</small>}
       {error && <small role="alert" className="composer-line composer-error">{error}</small>}
+      {restored && <small className="composer-line draft-tag"><Icon name="check" size={14} />مسودة محفوظة على هذا الجهاز</small>}
       <div className="composer-row">
         {attach}
         <textarea ref={inputRef} className="textarea" rows={1} dir="auto" aria-label="اكتب رسالة" placeholder="اكتب لباشت…" value={draft} maxLength={8000}
           onChange={(e) => setDraft(e.target.value)} enterKeyHint={enterKeyHintFor(fine)}
+          onFocus={() => drafts().typing(conv)} onBlur={() => { drafts().typing(null); drafts().flush(); }}
           onKeyDown={(e) => { if (enterPolicy({ key: e.key, shiftKey: e.shiftKey, altKey: e.altKey, isComposing: e.nativeEvent.isComposing, keyCode: e.keyCode }, fine) === "send") { e.preventDefault(); onSend(); } }} />
         {noteMode
           ? <button type="button" className={"icon-btn bordered mic-btn " + (recorder.recording ? "recording" : "")} data-kind="engine" disabled={noteBusy || recorder.phase === "starting" || (!recorder.recording && live)} aria-pressed={recorder.recording}

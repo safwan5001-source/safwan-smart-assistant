@@ -91,7 +91,14 @@ export { historyRows };
 
 /** Opens /chat (optionally a conversation) and waits until the conversation screen is ready. */
 export async function openChat(page, web, tid) {
+  // the owner's scope (GET /api/auth/status) decides where drafts are kept: wait for it, as a person would before typing
+  const status = page.waitForResponse((r) => r.url().includes("/api/auth/status"), { timeout: 30_000 }).catch(() => null);
   await page.goto(`${web}/chat${tid ? `?c=${tid}` : ""}`);
+  await status;
   await page.getByRole("textbox", { name: "اكتب رسالة" }).waitFor({ timeout: 30_000 });
-  if (tid) await page.waitForURL((u) => !u.search.includes("c="), { timeout: 15_000 }).catch(() => {});
+  if (tid) {
+    // ?c= is checked with the API first; until then the legacy conversation is open: wait for THIS conversation's title
+    const t = (await (await page.request.get(`${web}/api/basht/threads/${tid}`)).json()).thread?.title;
+    if (t) await page.locator(".chat-head .who-name", { hasText: t }).waitFor({ timeout: 20_000 });
+  }
 }

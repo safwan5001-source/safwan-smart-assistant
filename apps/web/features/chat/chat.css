@@ -184,3 +184,6 @@
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) { .chat-head, .chat-banner { background: var(--surface); } }
 @media (prefers-reduced-transparency: reduce) { .chat-head, .chat-banner { background: var(--surface); -webkit-backdrop-filter: none; backdrop-filter: none; } }
 @media (forced-colors: active) { .chat-head, .chat-banner, .composer-row { border: 1px solid CanvasText; } }
+
+/* ── B5 drafts: «مسودة محفوظة على هذا الجهاز» when a draft came back from the device ── */
+.draft-tag { display: inline-flex; align-items: center; gap: 4px; justify-self: start; inline-size: max-content; padding: 2px 10px; border-radius: 99px; background: var(--accent-soft); color: var(--accent); font-size: 12px; font-weight: 600; }

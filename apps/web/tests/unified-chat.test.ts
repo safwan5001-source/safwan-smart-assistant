@@ -38,7 +38,7 @@ describe("U1: one conversation — the app is BASHT", () => {
     expect(reloaded.filter((t) => !t.main)).toHaveLength(500);
     expect(reloaded.some((t) => t.id === "t499")).toBe(true);
     const chat = src("features/chat/chat-screen.tsx");
-    expect(chat).toMatch(/if \(quick\.handled\) \{ setDraft\(""\);/);
+    expect(chat).toMatch(/if \(quick\.handled\) \{ clearSent\(\);/); // B5: the conversation's draft (lib/drafts)
   });
 
   it("direct Claude backing the conversation never dead-ends at the server's per-conversation cap", async () => {
@@ -78,7 +78,8 @@ describe("U1: one conversation — the app is BASHT", () => {
     const chat = src("features/chat/chat-screen.tsx");
     // refused up front, nothing recorded, draft kept
     expect(chat).toMatch(/if \(!quick\.handled && \(text \|\| photos\.length\) && !ready\) \{[\s\S]*?return;\s*\}/);
-    expect(chat).toMatch(/try \{ await basht\.send\(text, photos, threadsOn \? \{ tid: sendKey \} : \{\}\); if \(stillHere\(\)\) setDraft\(""\); pics\.clear\(photos\.map\(\(p\) => p\.id\)\); \}/);
+    expect(chat).toMatch(/try \{ await basht\.send\(text, photos, threadsOn \? \{ tid: sendKey \} : \{\}\); clearSent\(\); pics\.clear\(photos\.map\(\(p\) => p\.id\)\); \}/);
+    expect(chat).toMatch(/const clearSent = \(\) => drafts\(\)\.consume\(sendKey, raw\);/);
     // no silent fallback to notes: Claude backs the chat only when NO engine is configured
     expect(chat).toMatch(/const claudeOn = !bashtOn && aiReady\(status\);/);
     // still ONE conversation: «محادثة جديدة» (B1) resets BASHT's context in the same engine session (nothing deleted), it never opens
