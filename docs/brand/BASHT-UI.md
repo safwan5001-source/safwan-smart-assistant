@@ -138,3 +138,5 @@
 **الوصولية والحركة:** السجل `role="log"` بـ `aria-live="off"`، ومنطقة حالة مخفية واحدة تعلن بدء الرد ونهايته. الأوراق `<dialog>` أصلي، والتركيز يعود إلى زرها. مع `prefers-reduced-motion` لا انزلاق ولا وميض. مع `prefers-reduced-transparency` أو بلا `backdrop-filter` تصبح الأسطح الزجاجية مصمتة.
 
 **الاختبار:** `apps/web/e2e/chat-ui` (Playwright على WebKit، ‏iPhone SE و13/14 و15 Pro Max، فاتح وداكن، axe بلا مخالفة جسيمة أو حرجة)، ولقطات خط الأساس في `e2e/chat-ui/__screenshots__/webkit` (بيانات تجريبية فقط). ما لا يثبته إلا جهاز حقيقي: لوحة مفاتيح iOS، وVoiceOver، والكاميرا المباشرة.
+
+**لقطات خط الأساس في CI:** خطوة `visual.spec` في عمل `chat-ui-e2e` غير مانعة (`continue-on-error`) إلى أن تُولَّد اللقطات على جهاز CI نفسه، لأن الخطوط وطريقة الرسم تختلف بين الأجهزة؛ وبقية اختبارات المحادثة مانعة (`CHAT_UI_SKIP_VISUAL=1`). للتوليد: Actions ← Foundation CI ← Run workflow مع `update_chat_ui_baselines`، ثم نزّل الأثر `chat-ui-baselines`، وراجع الصور، واحفظها في `apps/web/e2e/chat-ui/__screenshots__/webkit`، ثم احذف `continue-on-error` من الخطوة.

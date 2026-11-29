@@ -4,6 +4,7 @@
 //   SAFWAN_TEST_DATABASE_URL=<disposable DSN> pnpm --filter @safwan/web exec playwright test -c e2e/chat-ui/playwright.config.mjs
 //   CHAT_UI_BROWSER=chromium   runs the same tests in Chromium with the same iPhone emulation (WebKit is the default: Safari's engine)
 //   --update-snapshots         rewrites the screenshot baselines (mock data only; review the images in the pull request)
+//   CHAT_UI_SKIP_VISUAL=1      leaves visual.spec out (CI runs it as its own, non-blocking step until its baselines come from CI)
 import { devices } from "@playwright/test";
 
 const browserName = process.env.CHAT_UI_BROWSER === "chromium" ? "chromium" : "webkit";
@@ -18,6 +19,7 @@ const phone = (name, d, height) => ({
 const config = {
   testDir: ".",
   testMatch: /.*\.spec\.mjs$/,
+  ...(process.env.CHAT_UI_SKIP_VISUAL ? { testIgnore: /visual\.spec\.mjs$/ } : {}),
   timeout: 120_000,
   expect: { timeout: 15_000, toHaveScreenshot: { maxDiffPixelRatio: 0.002, animations: "disabled", caret: "hide", scale: "css" } },
   fullyParallel: false,
