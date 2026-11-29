@@ -2,7 +2,7 @@
 interactive sessions: navigate / click / type inside an owner-configured *lab scope*, with a per-step user approval for anything that
 could change data).
 
-Authentication: the BFF's HMAC service signature (`require_service_call`), exactly like /internal/v1/ping. The worker's bearer token
+Authentication: the BFF's HMAC service signature (`require_service_call`; B4-sec m-1: through `owner_service_call`, so a call acting for a non-owner account is refused), exactly like /internal/v1/ping. The worker's bearer token
 (BROWSER_SERVICE_TOKEN) is a *separate* secret that lives only here and in the worker: the web tier never sees it and the browser never
 sees either. A valid signature does not open /internal/browser/* and the browser token does not open this router.
 
@@ -35,7 +35,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from . import browser_token
 from .audit import audit_log
 from .config import Settings, get_settings
-from .service_auth import ServiceCall, require_service_call
+from .auth.owner import owner_service_call  # B4-sec m-1: a call acting for an account serves the approved owner only
+from .service_auth import ServiceCall
 
 log = logging.getLogger("safwan.browser_tasks")
 
@@ -435,7 +436,7 @@ router = APIRouter(prefix="/internal/v1/browser", include_in_schema=False)
 
 
 @router.post("/tasks", status_code=202)
-def create_task(payload: NewTask, _: ServiceCall = Depends(require_service_call)) -> dict[str, Any]:
+def create_task(payload: NewTask, _: ServiceCall = Depends(owner_service_call)) -> dict[str, Any]:
     _require_enabled()
     body: dict[str, Any]
     if payload.mode == "interactive":
@@ -453,7 +454,7 @@ def create_task(payload: NewTask, _: ServiceCall = Depends(require_service_call)
 
 
 @router.get("/tasks/{task_id}")
-def get_task(task_id: str, _: ServiceCall = Depends(require_service_call)) -> dict[str, Any]:
+def get_task(task_id: str, _: ServiceCall = Depends(owner_service_call)) -> dict[str, Any]:
     _require_enabled()
     path = f"/v1/jobs/{_task_id(task_id)}"
     status, raw = _call_worker("GET", path, None, timeout=5, max_bytes=MAX_JOB_JSON)
@@ -461,7 +462,7 @@ def get_task(task_id: str, _: ServiceCall = Depends(require_service_call)) -> di
 
 
 @router.post("/tasks/{task_id}/cancel")
-def cancel_task(task_id: str, _: ServiceCall = Depends(require_service_call)) -> dict[str, Any]:
+def cancel_task(task_id: str, _: ServiceCall = Depends(owner_service_call)) -> dict[str, Any]:
     _require_enabled()
     path = f"/v1/jobs/{_task_id(task_id)}/cancel"
     status, raw = _call_worker("POST", path, None, timeout=10, max_bytes=MAX_JOB_JSON)
@@ -471,7 +472,7 @@ def cancel_task(task_id: str, _: ServiceCall = Depends(require_service_call)) ->
 
 
 @router.get("/tasks/{task_id}/screenshot")
-def task_screenshot(task_id: str, _: ServiceCall = Depends(require_service_call)) -> dict[str, Any]:
+def task_screenshot(task_id: str, _: ServiceCall = Depends(owner_service_call)) -> dict[str, Any]:
     _require_enabled()
     status, raw = _call_worker("GET", f"/v1/jobs/{_task_id(task_id)}/screenshot", None, timeout=10, max_bytes=MAX_SCREENSHOT)
     if status == 404:
@@ -490,7 +491,7 @@ def _require_interactive() -> None:
 
 
 @router.post("/tasks/{task_id}/actions", status_code=202)
-def queue_action(task_id: str, payload: NewAction, _: ServiceCall = Depends(require_service_call)) -> dict[str, Any]:
+def queue_action(task_id: str, payload: NewAction, _: ServiceCall = Depends(owner_service_call)) -> dict[str, Any]:
     """Queue ONE action. The text of a `type` action is forwarded and then forgotten: it is not logged, audited or returned."""
     _require_interactive()
     tid = _task_id(task_id)
@@ -516,17 +517,17 @@ def _decide(task_id: str, seq: int, verb: str) -> dict[str, Any]:
 
 
 @router.post("/tasks/{task_id}/actions/{seq}/approve")
-def approve_action(task_id: str, seq: int, _: ServiceCall = Depends(require_service_call)) -> dict[str, Any]:
+def approve_action(task_id: str, seq: int, _: ServiceCall = Depends(owner_service_call)) -> dict[str, Any]:
     return _decide(task_id, seq, "approve")
 
 
 @router.post("/tasks/{task_id}/actions/{seq}/reject")
-def reject_action(task_id: str, seq: int, _: ServiceCall = Depends(require_service_call)) -> dict[str, Any]:
+def reject_action(task_id: str, seq: int, _: ServiceCall = Depends(owner_service_call)) -> dict[str, Any]:
     return _decide(task_id, seq, "reject")
 
 
 @router.post("/tasks/{task_id}/finish")
-def finish_task(task_id: str, _: ServiceCall = Depends(require_service_call)) -> dict[str, Any]:
+def finish_task(task_id: str, _: ServiceCall = Depends(owner_service_call)) -> dict[str, Any]:
     _require_interactive()
     path = f"/v1/jobs/{_task_id(task_id)}/finish"
     status, raw = _call_worker("POST", path, {}, timeout=10, max_bytes=MAX_JOB_JSON)

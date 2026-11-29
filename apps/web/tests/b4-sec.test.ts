@@ -50,8 +50,8 @@ describe("I-3: the door opens for the approved owner only", () => {
   const ROUTES: [string, string, unknown?][] = [["GET", "approvals"], ["GET", "approvals/history"], ["POST", "approvals/decide", { id: "2f075550-246c-4742-97d7-5268e18d63d2", decision: "deny" }],
     ["GET", "history?key=agent:main:app:owner"], ["POST", "send", { message: "مرحبا" }], ["GET", "sessions"], ["POST", "new", {}], ["GET", "search?q=x"],
     ["GET", "models"], ["GET", `runs/${K}`], ["GET", "threads?tab=active"]];
-  it("a valid session of another account (owner:false), or an answer that does not say owner, is «not signed in»: nothing is asked", async () => {
-    for (const s of [ok(200, { account_id: ACCOUNT, owner: false }), ok(200, { account_id: ACCOUNT }), ok(200, { account_id: ACCOUNT, owner: "true" })]) {
+  it("an answer saying owner:false (a valid session of another account) is «not signed in»: nothing is asked", async () => {
+    for (const s of [ok(200, { account_id: ACCOUNT, owner: false }), ok(200, { owner: true }), ok(200, { account_id: 7, owner: true })]) {
       sessionAnswer = s; resetOwnerSessionCache();
       for (const [m, p, b] of ROUTES) {
         calls = [];
@@ -62,6 +62,13 @@ describe("I-3: the door opens for the approved owner only", () => {
       const st = await (await call("GET", "status")).json();
       expect(st.authenticated).toBe(false);
     }
+  });
+  it("I-a (rollback): an API from before this rule answers without `owner`: still the owner (no /login loop)", async () => {
+    sessionAnswer = ok(200, { account_id: ACCOUNT });
+    expect((await (await call("GET", "status")).json()).authenticated).toBe(true);
+    const r = await call("GET", "approvals");
+    expect(r.status).toBe(200);
+    expect(calls[0].account).toBe(ACCOUNT);
   });
   it("the owner's session opens it, and its account rides on every pre-B4 call too (the API refuses any other account)", async () => {
     for (const [m, p, b] of ROUTES) {
@@ -75,6 +82,41 @@ describe("I-3: the door opens for the approved owner only", () => {
     await call("GET", `media?key=agent:main:app:owner&msg=abcdef&ref=${"0".repeat(32)}`);
     const h = (fetchImpl.mock.calls[0] as [unknown, { headers: Record<string, string> }])[1].headers;
     expect(h["x-svc-acct"]).toBe(ACCOUNT);
+  });
+});
+
+describe("m-1 / m-5 (W12): the account on the control, voice and browser calls", () => {
+  it("every control route (tasks, usage, memory, capabilities) carries the owner's account", async () => {
+    for (const [m, p, b] of [["GET", "automations"], ["GET", "automations/job-1/runs"], ["POST", "automations/job-1/run", {}], ["POST", "automations/job-1/enabled", { enabled: true }],
+      ["GET", "usage"], ["GET", "memory/status"], ["GET", "capabilities"]] as [string, string, unknown?][]) {
+      calls = [];
+      await call(m, p, b);
+      expect(calls.length, `${m} ${p}`).toBe(1);
+      expect(calls[0].account, `${m} ${p}`).toBe(ACCOUNT);
+    }
+  });
+  it("speak, transcribe, voice-status and engine-status each carry it", async () => {
+    const stream = vi.fn(async (_o: { account?: string | null }) => ({ kind: "stream" as const, contentType: "audio/mpeg", body: new Response(new Uint8Array([1, 2])).body! }));
+    const d = { ...deps(), streamBackend: stream } as unknown as Deps;
+    expect((await handleBashtChat(req("POST", "speak", { text: "مرحبا" }), ["speak"], d)).status).toBe(200);
+    expect(stream.mock.calls[0][0].account).toBe(ACCOUNT);
+    calls = [];
+    answer = () => ok(200, { text: "مرحبا" });
+    const audio = new Request(`https://${HOST}/api/basht/transcribe`, { method: "POST", headers: { ...session, "content-type": "audio/webm" }, body: new Uint8Array(2048) });
+    expect((await handleBashtChat(audio, ["transcribe"], deps())).status).toBe(200);
+    expect(calls[0].path).toBe("/internal/v1/basht/transcribe");
+    expect(calls[0].account).toBe(ACCOUNT);
+    for (const p of ["voice-status", "engine-status"]) { calls = []; await call("GET", p); expect(calls[0].path, p).toBe(`/internal/v1/basht/${p}`); expect(calls[0].account, p).toBe(ACCOUNT); }
+  });
+  it("the browser door's task calls carry it too", async () => {
+    const { handleBrowserChat } = await import("@/server/browser-chat/api");
+    const id = K;
+    answer = () => ok(200, { id, status: "done" });
+    const r = new Request(`https://${HOST}/api/browser/tasks/${id}`, { method: "GET", headers: session });
+    await handleBrowserChat(r, ["tasks", id], { env, callBackend: backend as unknown as Deps["callBackend"], now: () => NOW });
+    const task = calls.find((c) => c.path.startsWith("/internal/v1/browser/tasks"));
+    expect(task, JSON.stringify(calls)).toBeDefined();
+    expect(task?.account).toBe(ACCOUNT);
   });
 });
 
@@ -109,8 +151,15 @@ describe("M-1: a photo over the conversation's limit is a definite refusal here"
 
 describe("M-3: a title with nothing visible in it", () => {
   it("only format marks and spaces: 400 bad_title, before the API; visible titles with marks pass as typed", async () => {
-    for (const title of ["\u200f", "\u200b \u200f", "\u2066\u2069", "\u202e", "\u180e"]) {
-      calls = [];
+    // B4-sec m-2: every probe that shows nothing: Default_Ignorable_Code_Point (each range, both ends), Mn/Me marks, Hangul fillers,
+    // the Braille blank (the same list as the API's test)
+    const probes = [0x00AD, 0x034F, 0x061C, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180B, 0x180E, 0x180F, 0x200B, 0x200F, 0x202A, 0x202E,
+      0x2060, 0x2064, 0x2065, 0x2066, 0x206F, 0x3164, 0xFE00, 0xFE0F, 0xFEFF, 0xFFA0, 0xFFF0, 0xFFF8, 0x1BCA0, 0x1BCA3,
+      0x1D173, 0x1D17A, 0xE0000, 0xE0001, 0xE0020, 0xE007F, 0xE0100, 0xE01EF, 0xE0FFF, 0x0300, 0x0301, 0x064B, 0x0670, 0x05B0, 0x20DD, 0x0488, 0x2800];
+    const one = probes.map((c) => String.fromCodePoint(c));
+    for (const title of ["\u200f", "\u200b \u200f", "\u2066\u2069", "\u202e", "\u180e", ...one, ...one.map((c) => `${c} ${c}`)]) {
+      calls = []; resetBashtLimits(); // the door's 30 writes a minute
+
       const r = await call("POST", "threads", { title });
       expect(r.status, JSON.stringify(title)).toBe(400);
       expect(await r.json()).toEqual({ error: "bad_request", reason: "bad_title" });
@@ -118,7 +167,7 @@ describe("M-3: a title with nothing visible in it", () => {
       expect(calls).toHaveLength(0);
     }
     answer = () => ok(200, { thread: { tid: T1, title: "x", version: 1 } });
-    for (const title of ["\u200fمرحبا", "a\u200b", "\u202eabc"]) {
+    for (const title of ["\u200fمرحبا", "a\u200b", "\u202eabc", "e\u0301", "\u2800a", "\u3164ب", "x\ufe0f"]) {
       calls = [];
       expect((await call("POST", "threads", { title })).status).toBe(200);
       expect(calls[0].body).toEqual({ title });

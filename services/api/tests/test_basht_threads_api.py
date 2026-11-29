@@ -1234,6 +1234,27 @@ def test_m3_a_title_of_only_format_and_space_characters_is_refused(client, engin
     assert pg_owner.execute("SELECT count(*) FROM basht_threads WHERE title = %s", (" ".join(title.split()),)).fetchone()[0] == 0
 
 
+# B4-sec m-2: every probe character that shows nothing: each Default_Ignorable_Code_Point range (both ends), combining marks (Mn,
+# Me), the Hangul fillers and the Braille blank
+INVISIBLE_PROBES = [0x00AD, 0x034F, 0x061C, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180B, 0x180E, 0x180F, 0x200B, 0x200F, 0x202A, 0x202E,
+                    0x2060, 0x2064, 0x2065, 0x2066, 0x206F, 0x3164, 0xFE00, 0xFE0F, 0xFEFF, 0xFFA0, 0xFFF0, 0xFFF8, 0x1BCA0, 0x1BCA3,
+                    0x1D173, 0x1D17A, 0xE0000, 0xE0001, 0xE0020, 0xE007F, 0xE0100, 0xE01EF, 0xE0FFF,
+                    0x0300, 0x0301, 0x064B, 0x0670, 0x05B0, 0x20DD, 0x0488, 0x2800]
+
+
+@pytest.mark.parametrize("cp", INVISIBLE_PROBES, ids=[f"U+{c:04X}" for c in INVISIBLE_PROBES])
+def test_m2_a_title_of_one_invisible_character_is_refused(client, engine, pg_owner, cp):
+    for title in (chr(cp), f" {chr(cp)} {chr(cp)} ", chr(cp) + "\u200f"):
+        r = call(client, "/create", {"title": title})
+        assert r.status_code == 400 and r.json()["detail"] == {"code": "bad_request", "reason": "bad_title"}, (hex(cp), r.text[:200])
+    assert not bt.visible_char(chr(cp))
+
+
+def test_m2_a_visible_character_with_marks_is_enough(client, engine, pg_owner):
+    for title in ("e\u0301", "مَرْحَبًا", "\u2800a", "\u3164ب", "\u20dd1", "x\ufe0f"):
+        assert new_thread(client, title=title)["title"] == title
+
+
 def test_m3_visible_titles_with_marks_are_stored_as_typed(client, engine, pg_owner):
     for title in ("\u200fمرحبا", "a\u200b", "\u202eabc", "\U0001f600"):
         assert new_thread(client, title=title)["title"] == title
@@ -1294,3 +1315,23 @@ def test_i1_the_run_view_never_overwrites_a_known_session_and_an_older_engine_ch
     engine.on("GET", RUN_RE, _run_view(S2))
     assert call(client, "/run", {"tid": u["tid"], "run_id": K(2)}).status_code == 404
     assert row(pg_owner, K(2))["engine_session_sha256"] is None
+
+
+def test_m4_a_reservation_s_created_at_is_the_real_time_it_was_made(client, engine, pg_owner):
+    """B4-sec m-4: created_at is taken when the row is inserted (under LOCK_SEND), not at the transaction's start: a reservation
+    that waited inside its transaction is never dated before a send made while it waited (the order _session_before relies on)."""
+    t = new_thread(client)
+    marks = []
+
+    def wait_then_mark():
+        import time as _t
+        _t.sleep(0.3)
+        marks.append(pg_owner.execute("SELECT clock_timestamp()").fetchone()[0])
+    bt._hooks["before_reserve"] = wait_then_mark
+    try:
+        send(client, t["tid"], K(1))
+    finally:
+        bt._hooks.clear()
+    r = row(pg_owner, K(1))
+    assert r["created_at"] >= marks[0], (r["created_at"], marks[0])
+    assert pg_owner.execute("SELECT created_at <= updated_at FROM basht_sends WHERE client_msg_id = %s", (UUID(K(1)),)).fetchone()[0] is True

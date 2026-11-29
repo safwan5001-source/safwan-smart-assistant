@@ -157,6 +157,8 @@ export async function handleBrowserChat(req: Request, path: string[], deps: Deps
     // everything below needs a valid owner cookie
     if (!access.authenticated) return access.outage ? err("unavailable", 503) : err("unauthorized", 401); // an unverifiable session is an outage, not a sign-out
     const id = path[1];
+    // B4-sec m-1: every task call carries the owner session's account (none on the legacy browser code): the API serves the approved owner's only
+    const backend: typeof deps.callBackend = (o) => deps.callBackend({ ...o, ...(access.account ? { account: access.account } : {}) });
 
     if (route === "POST /tasks") {
       if (!sameOrigin(req)) return err("forbidden", 403);
@@ -169,17 +171,17 @@ export async function handleBrowserChat(req: Request, path: string[], deps: Deps
         if (!scopes.length) return err("interactive_disabled", 503);       // no lab scope here: interactive control is OFF
         const url = body.url === undefined ? sessionStartUrl(scopes) : body.url;
         if (!sessionTargetOk(url, scopes)) return err("url_not_allowed", 400);
-        return taskReply(await deps.callBackend({ path: BASE, method: "POST", body: { url, mode: "interactive" }, timeoutMs: 12_000, maxBytes: VIEW_MAX, env: deps.env }), 202, scopes);
+        return taskReply(await backend({ path: BASE, method: "POST", body: { url, mode: "interactive" }, timeoutMs: 12_000, maxBytes: VIEW_MAX, env: deps.env }), 202, scopes);
       }
       if (body.mode !== undefined) return err("bad_request", 400);
       if (!isAllowedBrowserUrl(body.url)) return err("url_not_allowed", 400);
-      return taskReply(await deps.callBackend({ path: BASE, method: "POST", body: { url: body.url }, timeoutMs: 12_000, maxBytes: VIEW_MAX, env: deps.env }), 202);
+      return taskReply(await backend({ path: BASE, method: "POST", body: { url: body.url }, timeoutMs: 12_000, maxBytes: VIEW_MAX, env: deps.env }), 202);
     }
     if (path[0] === "tasks" && id !== undefined) {
       if (!isTaskId(id)) return err("not_found", 404);
       if (route === `GET /tasks/${id}`) {
         if (!limiters.poll("owner", now)) return err("rate_limited", 429);
-        return taskReply(await deps.callBackend({ path: `${BASE}/${id}`, timeoutMs: 6_000, maxBytes: VIEW_MAX, env: deps.env }), 200, scopes);
+        return taskReply(await backend({ path: `${BASE}/${id}`, timeoutMs: 6_000, maxBytes: VIEW_MAX, env: deps.env }), 200, scopes);
       }
       // ── interactive control: every route below needs the owner cookie, a same-origin write, a rate limit and a configured scope ──
       if (route === `POST /tasks/${id}/actions`) {
@@ -190,7 +192,7 @@ export async function handleBrowserChat(req: Request, path: string[], deps: Deps
         const action = parseActionRequest(raw, (u) => sessionTargetOk(u, scopes));
         if (!action) return err((raw as { tool?: unknown } | undefined)?.tool === "navigate" ? "url_not_allowed" : "bad_request", 400);
         // Rebuilt from validated fields; the typed text goes on to the worker and is never logged or echoed by this tier.
-        return taskReply(await deps.callBackend({ path: `${BASE}/${id}/actions`, method: "POST", body: action, timeoutMs: 12_000, maxBytes: VIEW_MAX, env: deps.env }), 202, scopes);
+        return taskReply(await backend({ path: `${BASE}/${id}/actions`, method: "POST", body: action, timeoutMs: 12_000, maxBytes: VIEW_MAX, env: deps.env }), 202, scopes);
       }
       const decision = /^(approve|reject)$/.exec(path[4] ?? "");
       if (path[2] === "actions" && decision && path.length === 5 && method === "POST") {
@@ -199,22 +201,22 @@ export async function handleBrowserChat(req: Request, path: string[], deps: Deps
         const seq = stepNumber(path[3]);
         if (seq === null) return err("not_found", 404);
         if (!limiters.decide("owner", now)) return err("rate_limited", 429);
-        return taskReply(await deps.callBackend({ path: `${BASE}/${id}/actions/${seq}/${decision[1]}`, method: "POST", body: {}, timeoutMs: 12_000, maxBytes: VIEW_MAX, env: deps.env }), 200, scopes);
+        return taskReply(await backend({ path: `${BASE}/${id}/actions/${seq}/${decision[1]}`, method: "POST", body: {}, timeoutMs: 12_000, maxBytes: VIEW_MAX, env: deps.env }), 200, scopes);
       }
       if (route === `POST /tasks/${id}/finish`) {
         if (!sameOrigin(req)) return err("forbidden", 403);
         if (!scopes.length) return err("interactive_disabled", 503);
         if (!limiters.cancel("owner", now)) return err("rate_limited", 429);
-        return taskReply(await deps.callBackend({ path: `${BASE}/${id}/finish`, method: "POST", body: {}, timeoutMs: 12_000, maxBytes: VIEW_MAX, env: deps.env }), 200, scopes);
+        return taskReply(await backend({ path: `${BASE}/${id}/finish`, method: "POST", body: {}, timeoutMs: 12_000, maxBytes: VIEW_MAX, env: deps.env }), 200, scopes);
       }
       if (route === `POST /tasks/${id}/cancel`) {
         if (!sameOrigin(req)) return err("forbidden", 403);
         if (!limiters.cancel("owner", now)) return err("rate_limited", 429);
-        return taskReply(await deps.callBackend({ path: `${BASE}/${id}/cancel`, method: "POST", body: {}, timeoutMs: 12_000, maxBytes: VIEW_MAX, env: deps.env }), 200, scopes);
+        return taskReply(await backend({ path: `${BASE}/${id}/cancel`, method: "POST", body: {}, timeoutMs: 12_000, maxBytes: VIEW_MAX, env: deps.env }), 200, scopes);
       }
       if (route === `GET /tasks/${id}/screenshot`) {
         if (!limiters.poll("owner", now)) return err("rate_limited", 429);
-        const r = await deps.callBackend({ path: `${BASE}/${id}/screenshot`, timeoutMs: 12_000, maxBytes: 400_000, env: deps.env });
+        const r = await backend({ path: `${BASE}/${id}/screenshot`, timeoutMs: 12_000, maxBytes: 400_000, env: deps.env });
         const bad = upstreamError(r);
         if (bad) return bad;
         const ok = r as Extract<BackendResult, { kind: "ok" }>;

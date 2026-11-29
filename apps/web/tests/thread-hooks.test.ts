@@ -295,6 +295,19 @@ describe("B4-sec M-5: a turn of THIS conversation from another device shows up w
     await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
     expect(history.mock.calls.length).toBe(after); // and it stops
   });
+  it("W10: busy here while THIS device has its own run here: its own poller follows it, the elsewhere-follow does not start", async () => {
+    const state = vi.fn(async () => ({}));
+    const history = vi.fn(async () => ({ messages: [], earlier: null }));
+    const run = vi.fn(() => new Promise<never>(() => {})); // the device's own run poll: pending (it is running)
+    const client = fakeClient({ sendOnce: busyIn(A), state, history, run } as Partial<ThreadsClient>);
+    const h = await mountThread(client);
+    act(() => { h.slots.update(A, () => ({ activeRun: { id: K, tid: A, prompt: "سؤالي", at: Date.now() } })); });
+    vi.useFakeTimers();
+    await act(async () => { await h.out.current.send("سؤال آخر").catch(() => {}); });
+    expect(h.out.current.busyIn).toBe(A);
+    await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
+    expect(state).not.toHaveBeenCalled();
+  });
   it("busy in ANOTHER conversation: nothing is polled here", async () => {
     const state = vi.fn(async () => ({}));
     const history = vi.fn(async () => ({ messages: [], earlier: null }));

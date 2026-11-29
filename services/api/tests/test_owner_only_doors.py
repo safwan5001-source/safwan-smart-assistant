@@ -151,3 +151,46 @@ def test_an_unknown_account_never_makes_the_fallback_create_an_owner(client, eng
     finally:
         pg_owner.execute("ALTER FUNCTION basht_is_owner_hidden(uuid) RENAME TO basht_is_owner")
     assert pg_owner.execute("SELECT count(*) FROM accounts").fetchone()[0] == 0
+
+
+def test_the_owner_answer_is_kept_5_seconds_by_the_clock_and_a_refusal_is_never_kept(client, engine, pg_owner, monkeypatch):
+    """B4-sec m-5 (mutants M17, M18): the positive answer expires by time.monotonic, without any reset; a refusal is asked again."""
+    clock = [1000.0]
+    monkeypatch.setattr(ow.time, "monotonic", lambda: clock[0])
+    ow.reset_limits()
+    assert call(client, "/internal/v1/basht/approvals", None, account=OWNER, method="GET").status_code == 200
+    pg_owner.execute("UPDATE accounts SET disabled_at = now() WHERE id = %s", (OWNER,))
+    clock[0] += 4.9
+    assert call(client, "/internal/v1/basht/approvals", None, account=OWNER, method="GET").status_code == 200  # still within 5 s
+    clock[0] += 0.2
+    assert call(client, "/internal/v1/basht/approvals", None, account=OWNER, method="GET").status_code == 404  # expired: asked again
+    # OTHER was refused while OWNER was the owner; once OWNER is disabled it is the owner at once (a refusal is never cached)
+    pg_owner.execute("UPDATE accounts SET disabled_at = NULL WHERE id = %s", (OWNER,))
+    assert call(client, "/internal/v1/basht/approvals", None, account=OTHER, method="GET").status_code == 404
+    assert call(client, "/internal/v1/basht/approvals", None, account=OTHER, method="GET").status_code == 404  # a refusal opens nothing later
+    pg_owner.execute("UPDATE accounts SET disabled_at = now() WHERE id = %s", (OWNER,))
+    assert call(client, "/internal/v1/basht/approvals", None, account=OTHER, method="GET").status_code == 200
+
+
+CONTROL_ROUTES = [("GET", "/internal/v1/basht/automations", None), ("GET", "/internal/v1/basht/automations/job-1/runs", None),
+                  ("POST", "/internal/v1/basht/automations/job-1/run", {}), ("POST", "/internal/v1/basht/automations/job-1/enabled", {"enabled": True}),
+                  ("GET", "/internal/v1/basht/usage", None), ("GET", "/internal/v1/basht/memory/status", None),
+                  ("POST", "/internal/v1/basht/memory/search", {"q": "x"}), ("POST", "/internal/v1/basht/memory/item", {"id": "x"}),
+                  ("POST", "/internal/v1/basht/memory/file", {"path": "MEMORY.md"}), ("GET", "/internal/v1/basht/capabilities", None),
+                  ("POST", "/internal/v1/browser/tasks", {"url": "https://example.com"}), ("GET", "/internal/v1/browser/tasks/t1", None),
+                  ("POST", "/internal/v1/browser/tasks/t1/cancel", {}), ("GET", "/internal/v1/browser/tasks/t1/screenshot", None),
+                  ("POST", "/internal/v1/browser/tasks/t1/actions", {"kind": "click"}), ("POST", "/internal/v1/browser/tasks/t1/actions/1/approve", {}),
+                  ("POST", "/internal/v1/browser/tasks/t1/actions/1/reject", {}), ("POST", "/internal/v1/browser/tasks/t1/finish", {})]
+
+
+@pytest.mark.parametrize("method,path,body", CONTROL_ROUTES, ids=[p.split("/v1/", 1)[1] for _, p, _ in CONTROL_ROUTES])
+def test_m1_control_and_browser_routes_refuse_a_non_owner_account(client, engine, method, path, body):
+    """B4-sec m-1: BASHT's scheduled tasks, usage, memory, capabilities and the browser tasks: the same owner-only rule."""
+    from app.audit import audit_log
+    before = len(engine.calls)
+    audit_log.clear()
+    r = call(client, path, body, account=OTHER, method=method)
+    assert r.status_code == 404 and r.json()["detail"] == {"code": "not_found"}, (path, r.status_code, r.text[:200])
+    assert len(engine.calls) == before
+    # refused by the owner rule itself (a browser task id that does not exist would also be a 404: the audit tells them apart)
+    assert [e["event"] for e in audit_log.recent(5)] == ["auth.owner_only"], audit_log.recent(5)

@@ -510,6 +510,9 @@ def login_verify(body: LoginVerify, settings: Settings = Depends(get_settings), 
         except Exception:
             audit_log.record("auth.login", method="passkey", status="rejected")
             raise denied from None
+        if not is_approved_owner(conn, account):  # B4-sec m-3: a passkey of any other account opens no session (as the code login)
+            audit_log.record("auth.login", method="passkey", status="not_owner")
+            raise denied
         conn.execute("SELECT auth_passkey_used(%s, %s)", (credential_id, v.new_sign_count))
         secret, expires = create_session(conn, account, remember=body.remember, device=body.device, pepper=session_pepper())
     audit_log.record("auth.login", method="passkey", status="ok", remember=body.remember)

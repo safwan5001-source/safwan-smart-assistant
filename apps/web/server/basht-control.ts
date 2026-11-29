@@ -35,9 +35,10 @@ async function readBody(req: Request): Promise<Record<string, unknown> | undefin
 const part = (v: string | null) => (v === null ? 0 : /^\d$/.test(v) ? Number(v) : null);
 
 /** Returns a Response for a control route, or null when `route` is not one (the caller continues with its own routes). */
-export async function handleBashtControl(req: Request, route: string, deps: Deps): Promise<Response | null> {
+export async function handleBashtControl(req: Request, route: string, deps: Deps, account: string | null = null): Promise<Response | null> {
   const relay = async (apiPath: string, method: "GET" | "POST", body?: unknown, timeoutMs = 20_000) => {
-    const r = await deps.callBackend({ path: apiPath, method, body, env: deps.env, timeoutMs, maxBytes: 512 * 1024 });
+    // B4-sec m-1: the owner session's account, as on every other call of this door (the API serves only the approved owner's)
+    const r = await deps.callBackend({ path: apiPath, method, body, env: deps.env, timeoutMs, maxBytes: 512 * 1024, ...(account ? { account } : {}) });
     if (r.kind !== "ok") return err("unavailable", 503);
     if (r.status !== 200) {
       const code = (r.json as { detail?: { code?: unknown } } | null)?.detail?.code;

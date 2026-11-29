@@ -116,10 +116,13 @@ export async function checkOwnerSession(req: Request, deps: OwnerDeps): Promise<
   if (!lookups(clientIp(req), now)) return { account: null, outage: true };
   const r = await deps.callBackend({ path: "/internal/v1/auth/session", method: "POST", body: { session: secret }, env: deps.env, timeoutMs: 5_000, maxBytes: 4096 });
   if (r.kind !== "ok") return { account: null, outage: true }; // outage: not signed in, and not cached
-  // B4-sec I-3: the door opens for the APPROVED OWNER only — the API's own owner rule (basht_is_owner / auth_ensure_owner), said as
-  // `owner: true` next to the account. A valid session of any other account (or an API that does not say so) is "not signed in".
+  // B4-sec I-3: the door opens for the APPROVED OWNER only. The API refuses any other account's session itself (its own owner rule,
+  // basht_is_owner / auth_ensure_owner) and says `owner: true` for the owner; an answer saying `owner: false` is refused here too.
+  // An answer WITHOUT the field (an API from before this rule: an API-only rollback, or this web deployed first) is still the
+  // owner's, as it always was (review I-a: requiring the field would loop the owner on /login): nothing is lost, since the new API
+  // never answers 200 for a non-owner.
   const j = (r.status === 200 ? r.json : null) as { account_id?: unknown; owner?: unknown } | null;
-  const account = j?.owner === true && typeof j.account_id === "string" ? j.account_id : null;
+  const account = j?.owner !== false && typeof j?.account_id === "string" ? j.account_id : null;
   seen.delete(key);
   seen.set(key, { until: now + SESSION_CACHE_MS, account });
   while (seen.size > CACHE_MAX) seen.delete(seen.keys().next().value as string); // evict the least recently used, never the whole cache

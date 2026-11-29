@@ -62,9 +62,11 @@ const obj = (v: unknown): Record<string, unknown> => (v && typeof v === "object"
 const tidOr = (v: unknown): string | null => (typeof v === "string" && TID.test(v) ? v : null);
 const idOr = (v: unknown): string | null => (typeof v === "string" && UUID.test(v) ? v : null);
 const text = (v: unknown, max: number): string => (typeof v === "string" ? v.slice(0, max) : "");
-/** B4-sec M-3: a title must show something: not empty once format characters (U+200F, U+200B, U+2066…: \p{Cf}) and whitespace
- *  are set aside (the API applies the same rule). It is stored as typed otherwise. */
-const titleOk = (t: string) => !!t && t.length <= MAX_TITLE && t.replace(/[\p{Cf}\s]/gu, "") !== "";
+/** B4-sec M-3, m-2: a title must show something: at least one character that is not whitespace, a control or format character
+ *  (\p{Cf}), a Default_Ignorable_Code_Point (joiners, bidi marks, variation selectors, Hangul fillers, tags…), a combining mark
+ *  (Mn, Me) or the Braille blank U+2800 (the API's visible_char applies the same rule). It is stored as typed otherwise. */
+const INVISIBLE = /[\s\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\p{Mn}\p{Me}\u115F\u1160\u3164\uFFA0\u2800]/gu;
+const titleOk = (t: string) => !!t && t.length <= MAX_TITLE && t.replace(INVISIBLE, "") !== "";
 
 export function threadView(v: unknown): Record<string, unknown> | null {
   const t = obj(v);

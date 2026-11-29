@@ -174,8 +174,9 @@ export async function handleBashtChat(req: Request, path: string[], deps: Deps =
   const voice = route === "speak" || route === "transcribe";
   if (!(voice ? limiters.voice : write ? limiters.write : limiters.read)("owner", now)) return err("rate_limited", 429);
 
-  // B4-sec I-3: every call carries the owner session's account (none while a door still runs on its own legacy code): the API serves
-  // a call that acts for an account only when it is the approved owner (defence in depth behind this door)
+  // B4-sec I-3: every API call of this door carries the owner session's account — relays, voice, engine status, media, threads and
+  // the control routes (server/basht-control.ts). There is no account only when the request came in on the legacy BASHT code
+  // (unified sign-in off). The API serves a call that acts for an account only when it is the approved owner (defence in depth).
   const account = access.account;
   const relay = async (apiPath: string, method: "GET" | "POST", body?: unknown, pick?: (j: Record<string, unknown>) => unknown, timeoutMs = 15_000) => {
     // 512 KiB is callBackend's hard ceiling; history pages are kept well under it (the engine also caps one page at 80 KiB)
@@ -275,7 +276,7 @@ export async function handleBashtChat(req: Request, path: string[], deps: Deps =
     return typeof text === "string" && text.trim() ? json({ text: text.trim().slice(0, MAX_MESSAGE) }) : err("no_speech", 422);
   }
   // B5–B7: BASHT's scheduled tasks, usage, memory (read-only) and capabilities — same gate and limits (server/basht-control.ts)
-  const control = await handleBashtControl(req, route, deps);
+  const control = await handleBashtControl(req, route, deps, account);
   if (control) return control;
   const run = /^runs\/([0-9a-f-]{36})(\/stop)?$/.exec(route);
   if (run && RUN.test(run[1])) {

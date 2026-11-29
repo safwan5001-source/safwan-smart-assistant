@@ -359,13 +359,30 @@ def default_title(now: datetime | None = None) -> str:
     return f"محادثة · {d.day} {_MONTHS[d.month - 1]}"
 
 
+# B4-sec M-3 / m-2: characters that show nothing on their own. Default_Ignorable_Code_Point (Unicode DerivedCoreProperties: soft
+# hyphen, joiners, bidi marks and isolates, variation selectors, Hangul fillers, tags…; Python's unicodedata has no such property,
+# so its ranges are listed), plus the Braille blank U+2800. Combining marks (Mn, Me), format (Cf) and whitespace are checked by
+# category. apps/web/server/basht-threads.ts applies the same rule with \p{Default_Ignorable_Code_Point}.
+_DEFAULT_IGNORABLE = ((0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F),
+                      (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x206F), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF),
+                      (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF))
+_BLANK = frozenset((0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800))
+
+
+def visible_char(ch: str) -> bool:
+    o = ord(ch)
+    if ch.isspace() or o in _BLANK or unicodedata.category(ch) in ("Cc", "Cf", "Mn", "Me"):
+        return False
+    return not any(a <= o <= b for a, b in _DEFAULT_IGNORABLE)
+
+
 def clean_title(v: str) -> str:
-    """Stored as typed (whitespace runs collapsed). Refused: empty, over 80, control characters, and (B4-sec M-3) a title with
-    nothing visible in it: only format characters (U+200F, U+200B, U+2066…: category Cf) and whitespace."""
+    """Stored as typed (whitespace runs collapsed). Refused: empty, over 80, control characters, and (B4-sec M-3, m-2) a title with
+    nothing visible in it: at least one character must show (see visible_char)."""
     t = " ".join(v.split())
     if not 1 <= len(t) <= 80 or any(unicodedata.category(ch) == "Cc" for ch in t):
         raise _no(400, "bad_request", reason="bad_title")
-    if all(ch.isspace() or unicodedata.category(ch) == "Cf" for ch in t):
+    if not any(visible_char(ch) for ch in t):
         raise _no(400, "bad_request", reason="bad_title")
     return t
 
@@ -961,8 +978,11 @@ def send(body: SendBody, settings: Settings = Depends(get_settings), call: Servi
             if not bc._allow_send(time.monotonic()):  # noqa: SLF001 - the shared 20/min of every send path
                 raise _no(429, "rate_limited")
             _hook("before_reserve")
-            # updated_at = the real reservation time (round-2 M-g; now() would be this transaction's start): the stale bound counts from it
-            r = conn.execute("INSERT INTO basht_sends (account_id, client_msg_id, thread_id, body_sha256, updated_at) VALUES (%s, %s, %s, %s, clock_timestamp()) "
+            # updated_at = the real reservation time (round-2 M-g; now() would be this transaction's start): the stale bound counts from it.
+            # created_at too (B4-sec m-4): reservations are made one at a time under LOCK_SEND, so the real time orders them as they were
+            # made, which _session_before relies on; a transaction's start could be earlier than another's reservation it waited for
+            r = conn.execute("INSERT INTO basht_sends (account_id, client_msg_id, thread_id, body_sha256, created_at, updated_at) "
+                             "VALUES (%s, %s, %s, %s, clock_timestamp(), clock_timestamp()) "
                              "ON CONFLICT DO NOTHING RETURNING client_msg_id", (account, k, t.id, digest)).fetchone()
             if r is None:  # a concurrent identical send won the insert, or the id belongs to another account
                 s = _get_send(conn, k)

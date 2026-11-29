@@ -315,3 +315,18 @@ def test_another_accounts_session_id_cannot_be_ended(client, env):
     foreign = env.execute("SELECT id FROM sessions WHERE account_id = %s", (other,)).fetchone()[0]
     assert call(client, "/sessions/revoke", {"session": sid, "id": str(foreign)}).json()["detail"]["code"] == "not_found"
     assert env.execute("SELECT revoked_at FROM sessions WHERE id = %s", (foreign,)).fetchone()[0] is None
+
+
+def test_b4sec_m3_a_passkey_of_an_account_that_is_not_the_approved_owner_opens_no_session(client, env):
+    """B4-sec m-3: as with the code login, only the approved owner (the oldest account not disabled) gets a session from a passkey."""
+    sid, key = login(client), SoftKey()
+    assert register(client, sid, key).status_code == 200
+    older = env.execute("INSERT INTO accounts (display_name, created_at) VALUES ('older', now() - interval '10 years') RETURNING id").fetchone()[0]
+    sessions = env.execute("SELECT count(*) FROM sessions").fetchone()[0]
+    o = call(client, "/passkeys/login/options").json()
+    r = call(client, "/passkeys/login/verify", {"challenge": o["challenge"], "credential": key.get(o["options"])})
+    assert r.status_code == 400 and r.json()["detail"]["code"] == "unauthorized"
+    assert env.execute("SELECT count(*) FROM sessions").fetchone()[0] == sessions
+    env.execute("DELETE FROM accounts WHERE id = %s", (older,))
+    o = call(client, "/passkeys/login/options").json()
+    assert call(client, "/passkeys/login/verify", {"challenge": o["challenge"], "credential": key.get(o["options"])}).status_code == 200
