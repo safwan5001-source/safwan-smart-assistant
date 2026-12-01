@@ -30,6 +30,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from . import business as biz
 from . import egress as egress_mod
 from . import knowledge_import as kimport
+from . import quota as quota_mod
 from . import store
 from . import usage as meter
 from .auth import BROKER_ROUTES, Principal, require_hq_principal  # noqa: F401 - BROKER_ROUTES names endpoints below
@@ -1038,3 +1039,106 @@ class LeakMarkerIn(_M):
 @router.post("/knowledge/leak-markers")
 def hq_knowledge_leak_marker(body: LeakMarkerIn, p: Principal = Depends(require_hq_principal)) -> dict:
     return _run(p, lambda c, pp: kimport.add_marker(c, pp, tenant=body.tenant_id, kind=body.kind, value=body.value))
+
+
+# ── Phase 3: quota sentinel (DEC-29 / DEC-24 / DEC-30; HQ track 0008) ────────────────────────────────────────────────────
+POOL = r"^P[1-9]$"
+
+
+class QuotaSignalIn(_M):
+    agent_id: str = Field(pattern=AGENT)
+    kind: Literal["error", "probe_ok", "probe_fail"]
+    provider: str | None = Field(default=None, pattern=PROVIDER)
+    pool_id: str | None = Field(default=None, pattern=POOL)
+    run_kind: Literal["interactive", "task", "background"] | None = None
+    excerpt: str | None = Field(default=None, max_length=quota_mod.EXCERPT_MAX)
+
+
+@router.post("/quota/signal")
+def hq_quota_signal(body: QuotaSignalIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: quota_mod.signal(c, pp, agent_id=body.agent_id, kind=body.kind, provider=body.provider,
+                                                   run_kind=body.run_kind, excerpt=body.excerpt, pool_id=body.pool_id))
+
+
+class QuotaRouteIn(_M):
+    agent_id: str = Field(pattern=AGENT)
+    run_kind: Literal["interactive", "task", "background", "dev"]
+
+
+@router.post("/quota/route")
+def hq_quota_route(body: QuotaRouteIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: quota_mod.route(c, pp, agent_id=body.agent_id, run_kind=body.run_kind))
+
+
+@router.post("/quota/state")
+def hq_quota_state(p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: quota_mod.state(c, pp))
+
+
+@router.post("/quota/dev-status")
+def hq_quota_dev_status(p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: quota_mod.dev_status(c, pp))
+
+
+class QuotaDevReportIn(_M):
+    pool_id: str = Field(pattern=POOL)
+    tokens: int = Field(ge=0, le=100_000_000)
+
+
+@router.post("/quota/dev-report")
+def hq_quota_dev_report(body: QuotaDevReportIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: quota_mod.dev_report(c, pp, pool_id=body.pool_id, tokens=body.tokens))
+
+
+class QuotaPoolRef(_M):
+    pool_id: str = Field(pattern=POOL)
+
+
+@router.post("/quota/owner-reset")
+def hq_quota_owner_reset(body: QuotaPoolRef, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: quota_mod.owner_reset(c, pp, pool_id=body.pool_id))
+
+
+class QuotaSettingsIn(_M):
+    warn_pct: int | None = Field(default=None, ge=10, le=95)
+    throttle_pct: int | None = Field(default=None, ge=20, le=98)
+    critical_pct: int | None = Field(default=None, ge=30, le=99)
+    dev_share_p1_pct: int | None = Field(default=None, ge=0, le=100)
+    dev_share_p2_pct: int | None = Field(default=None, ge=0, le=100)
+    default_reset_seconds: int | None = Field(default=None, ge=60, le=2_592_000)
+
+
+class QuotaPoolCfgIn(_M):
+    allowed: bool | None = None
+    capacity_tokens: int | None = Field(default=None, ge=1, le=10_000_000_000)
+    window_seconds: int | None = Field(default=None, ge=600, le=2_592_000)
+    providers: list[str] | None = Field(default=None, min_length=1, max_length=16)
+
+
+class QuotaClassIn(_M):
+    class_: Literal["C0", "C1", "C2", "C3", "C4"] = Field(alias="class")
+    pools: list[str] = Field(min_length=1, max_length=4)
+
+
+class QuotaConfigureIn(_M):
+    settings: QuotaSettingsIn | None = None
+    pools: dict[str, QuotaPoolCfgIn] | None = None
+    classes: dict[str, QuotaClassIn] | None = None
+
+
+@router.post("/quota/configure")
+def hq_quota_configure(body: QuotaConfigureIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    settings = body.settings.model_dump(exclude_none=True) if body.settings else None
+    pools = {k: v.model_dump(exclude_none=True) for k, v in (body.pools or {}).items()}
+    for k in pools:
+        if not re.fullmatch(POOL, k):
+            raise HTTPException(status_code=422, detail={"code": "quota_pool_invalid"})
+    for v in body.pools.values() if body.pools else []:
+        if v.providers and not all(re.fullmatch(PROVIDER, x) for x in v.providers):
+            raise HTTPException(status_code=422, detail={"code": "provider_invalid"})
+    classes = {k: {"class": v.class_, "pools": v.pools} for k, v in (body.classes or {}).items()}
+    for k, v in classes.items():
+        if not re.fullmatch(AGENT, k) or not all(re.fullmatch(POOL, x) for x in v["pools"]):
+            raise HTTPException(status_code=422, detail={"code": "quota_class_invalid"})
+    return _run(p, lambda c, pp: quota_mod.configure(c, pp, settings=settings, pools=pools, classes=classes))
+
