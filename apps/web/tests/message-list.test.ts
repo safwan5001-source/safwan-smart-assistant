@@ -96,7 +96,11 @@ describe("announcements: the log is silent, one status region speaks", () => {
   });
   it("«باشت يكتب الرد» once when a reply starts, how it ended when it ends — never the streaming text", () => {
     const chat = src("features/chat/chat-screen.tsx");
-    expect(chat).toMatch(/if \(liveRun && liveRun !== lastRun\.current\?\.id\) say\("باشت يكتب الرد"\);/);
+    expect(chat).toMatch(/if \(replyRun && replyRun !== lastRun\.current\?\.id\) say\("باشت يكتب الرد"\);/);
+    // Codex P2: the direct-Claude fallback (streaming, no basht.live) is announced the same way: the run is either source
+    expect(chat).toMatch(/const claudeRun = !bashtOn && streaming \? "claude:" \+ streaming\.threadId : null;/);
+    expect(chat).toMatch(/const replyRun = liveRun \?\? claudeRun;/);
+    expect(chat).toMatch(/\}, \[replyRun, activity\.phase\]\);/);
     expect(chat).toMatch(/"أُوقف الرد" : activity\.phase === "reply_failed" \? "تعذّر رد باشت" : "اكتمل رد باشت"/);
     expect(chat).not.toMatch(/aria-live="polite" aria-label="رسائل المحادثة"/);
   });

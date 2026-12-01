@@ -312,14 +312,18 @@ export default function ChatScreen() {
   /** Says `text` in the status region; the same words again are said again (an invisible mark toggles, so the region changes). */
   const say = useCallback((text: string) => setAnnounce((a) => (a.replace(/\u200b$/, "") === text && !a.endsWith("\u200b") ? text + "\u200b" : text)), []);
   const liveRun = view.kind === "main" ? basht.live?.runId ?? null : null;
+  // Codex P2: the direct-Claude fallback (no BASHT engine) streams through `streaming`, not basht.live: its replies are announced the
+  // same way (start once, then how it ended), the streaming text itself never
+  const claudeRun = !bashtOn && streaming ? "claude:" + streaming.threadId : null;
+  const replyRun = liveRun ?? claudeRun;
   const lastRun = useRef<{ id: string; conv: string } | null>(null);
   useEffect(() => {
     const conv = view.kind === "main" ? convKey : "";
-    if (liveRun && liveRun !== lastRun.current?.id) say("باشت يكتب الرد");
+    if (replyRun && replyRun !== lastRun.current?.id) say("باشت يكتب الرد");
     // only a reply that ended HERE is announced; leaving the conversation is not «اكتمل» (review M-3)
-    else if (!liveRun && lastRun.current && lastRun.current.conv === conv) say(activity.phase === "stopped" ? "أُوقف الرد" : activity.phase === "reply_failed" ? "تعذّر رد باشت" : "اكتمل رد باشت");
-    lastRun.current = liveRun ? { id: liveRun, conv } : null;
-  }, [liveRun, activity.phase]); // eslint-disable-line react-hooks/exhaustive-deps -- conv is read with the run, not a trigger
+    else if (!replyRun && lastRun.current && lastRun.current.conv === conv) say(activity.phase === "stopped" ? "أُوقف الرد" : activity.phase === "reply_failed" ? "تعذّر رد باشت" : "اكتمل رد باشت");
+    lastRun.current = replyRun ? { id: replyRun, conv } : null;
+  }, [replyRun, activity.phase]); // eslint-disable-line react-hooks/exhaustive-deps -- conv is read with the run, not a trigger
   // review I-6: the log is silent, so a new approval request is announced here (the resume-guard card included)
   // m-2: by REQUEST id (ids are unique across conversations): a request is said once on this page, so returning to a conversation
   // whose request still waits says nothing again; a new one there (or anywhere) is said
