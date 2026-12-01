@@ -143,7 +143,7 @@ describe("review fixes wired in the screen (behaviour: e2e/chat-ui/review.spec.m
     expect(src("features/chat/approval-inline-card.tsx")).toMatch(/useEffect\(\(\) => \{ onPending\?\.\(ids \? ids\.split\(","\) : \[\]\); \}, \[ids, onPending\]\);/);
   });
   it("M-3: only a reply that ended in the conversation on screen is announced", () => {
-    expect(chat).toMatch(/else if \(!liveRun && lastRun\.current && lastRun\.current\.conv === conv\)/);
+    expect(chat).toMatch(/else if \(!replyRun && lastRun\.current && lastRun\.current\.conv === conv\)/);
   });
   it("M-5: a conversation that could not be read shows «تعذّر تحميل المحادثة» with one retry", () => {
     expect(chat).toMatch(/loadFailed: bashtOn && basht\.gate === "open" && basht\.messages !== null && basht\.messages\.length === 0 && basht\.loadError,/);
