@@ -688,7 +688,7 @@ def _engine_status_view(j: Any) -> dict[str, Any]:
             # B7 (BASHT_FILES on only; off: none of these keys exist): files_v1 / files_office / files_ocr, and the limits the app must
             # check before an upload (the stricter of the API's and the engine's), only while files_v1 is true
             from .basht_files import capabilities as file_capabilities
-            caps, limits = file_capabilities(get_settings(), have, att)
+            caps, limits = file_capabilities(get_settings(), have, att, j.get("files"))
             out["capabilities"].update(caps)
             if limits is not None:
                 out["files"] = limits

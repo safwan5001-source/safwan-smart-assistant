@@ -1057,14 +1057,41 @@ def _engine_send_body(body: SendBody | Any, k: str, engine_files: list[str] | No
     return out
 
 
+MAX_MESSAGE_WITH_FILES = 7000  # review B7-3: the engine appends a footer (<= 900 characters) per turn with files; ~1,000 are reserved
+
+
 def _send_files(body: SendBody, settings: Settings) -> list[UUID]:
-    """B7: the `files` of a send/resend body, checked BEFORE anything is reserved (a refusal leaves no row)."""
+    """B7: the `files` of a send/resend body, checked BEFORE anything is reserved (a refusal leaves no row). The engine's capability is
+    read FRESH here (review B7-4: a 30 s cached status could still say files.v1 after the engine turned files off)."""
     if not body.files:
         return []
     from . import basht_files as bf
-    if not bf.files_active(settings):
+    if not settings.files_on:
+        raise _no(400, "bad_request", reason="files_unavailable")  # never dropped silently; flag off: no engine read, no database
+    ids = bf.parse_ids(body.files)
+    if bc.utf16_len(body.message) > MAX_MESSAGE_WITH_FILES:
+        raise _no(400, "message_too_long_with_files", limit=MAX_MESSAGE_WITH_FILES,
+                  reason="with files the text may be at most 7000 characters (the engine adds a note about the files)")
+    if not bc.configured() or not bf.fresh_engine_files():
         raise _no(400, "bad_request", reason="files_unavailable")  # never dropped silently
-    return bf.parse_ids(body.files)
+    return ids
+
+
+def _image_bytes(body: SendBody) -> int:
+    return sum(bm._decoded_size(i.data) for i in body.images)  # noqa: SLF001
+
+
+def _files_not_delivered(conn: psycopg.Connection, account: UUID, k: UUID, s: Send | None, tid: str, t_kind: str) -> HTTPException:
+    """Review B7-4: the engine accepted the turn but did not echo its files: they did NOT reach it. They are staged again (sendable),
+    never marked delivered; the message itself was accepted (its run is real), which the answer says."""
+    from . import basht_files as bf
+    try:
+        with _scoped(conn, account):
+            bf.release_rejected(conn, k)
+    except (psycopg.Error, HTTPException) as e:
+        log.warning("basht thread send: files not released (%s)", type(e).__name__)
+    _audit("send", t_kind, status="files_not_delivered")
+    return _no(502, "files_not_delivered", **({"send": send_view(s, tid)} if s is not None else {}))
 
 
 def _existing_answer(s: Send, tid: str, digest: bytes, thread_id: UUID) -> dict[str, Any]:
@@ -1103,7 +1130,7 @@ def send(body: SendBody, settings: Settings = Depends(get_settings), call: Servi
                 raise _no(409, "thread_archived")
             if file_ids:
                 from . import basht_files as bf
-                files = bf.lock_for_send(conn, file_ids)
+                files = bf.lock_for_send(conn, file_ids, image_bytes=_image_bytes(body))
             _no_reset_running(conn, account, t)
             bt = _in_flight(conn, k)
             if bt is not None:
@@ -1133,6 +1160,8 @@ def send(body: SendBody, settings: Settings = Depends(get_settings), call: Servi
         o = classify_send(answer, str(k), tid)
         forget_state(account, tid, (o.extra or {}).get("busy_thread"))  # dispatched (or refused): the cached state is old news
         s = _record_safely(conn, account, k, o, from_states=("reserved",), attempt=1, files=bool(files))  # never a 503 for a call that happened
+        if files and o.state == "accepted" and not bf.echo_ok(answer.body, files):
+            raise _files_not_delivered(conn, account, k, s, tid, t.kind)
     _audit("send", t.kind, status=o.state, refusal=o.refusal, **({"files": len(files)} if files else {}))
     extra = {k2: v for k2, v in (o.extra or {}).items() if k2 in ("busy_thread", "retry_after_ms", "reason", "ack")}
     if files:
@@ -1283,7 +1312,7 @@ def resend(body: SendBody, settings: Settings = Depends(get_settings), call: Ser
             if file_ids:
                 from . import basht_files as bf
                 # a refused send's files were staged again (a NEW send binds them); an unknown one's must still be its own
-                files = bf.lock_for_send(conn, file_ids, bound_to=None if s.state == "rejected" else k)
+                files = bf.lock_for_send(conn, file_ids, bound_to=None if s.state == "rejected" else k, image_bytes=_image_bytes(body))
             try:
                 with conn.transaction():
                     if s.state == "rejected":
@@ -1316,6 +1345,8 @@ def resend(body: SendBody, settings: Settings = Depends(get_settings), call: Ser
             o = classify_send(a, str(k2), tid)
             forget_state(account, tid, (o.extra or {}).get("busy_thread"))
             s2 = _record_safely(conn, account, k2, o, from_states=("reserved",), attempt=1, files=bool(files))
+            if files and o.state == "accepted" and not bf.echo_ok(a.body, files):
+                raise _files_not_delivered(conn, account, k2, s2, tid, t.kind)
             _audit("resend", t.kind, status=o.state, refusal=o.refusal, mode="new")
             extra = {x: v for x, v in (o.extra or {}).items() if x in ("busy_thread", "retry_after_ms", "reason", "ack")}
             if files:
@@ -1348,6 +1379,8 @@ def resend(body: SendBody, settings: Settings = Depends(get_settings), call: Ser
         if o.state == "rejected":
             o = Outcome("unknown", extra=o.extra)  # review I-2: a refusal of the RESEND does not make the original "not sent"
         s4 = _record_safely(conn, account, k, o, from_states=("reserved",), attempt=attempt)
+        if files and o.state == "accepted" and not bf.echo_ok(a.body, files):
+            raise _files_not_delivered(conn, account, k, s4, tid, t.kind)
     _audit("resend", t.kind, status=o.state, refusal=refused, mode="same")
     extra = {x: v for x, v in (o.extra or {}).items() if x in ("busy_thread", "retry_after_ms", "reason", "ack")}
     extra = {**extra, **({"resend_refusal": refused} if refused else {}), **({"files": bf.send_files_view(files)} if files else {})}

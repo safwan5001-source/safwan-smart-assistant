@@ -99,6 +99,7 @@ def test_the_last_chunk_is_held_back_until_the_signed_hash_matches(files_env, pg
     parts = chunked(data)
     status, j = run_upload(parts, signed_headers(hashlib.sha256(data + b"!").hexdigest()))
     assert status == 400 and j["detail"]["reason"] == "digest_mismatch"
+    wait_slots()
     # at most everything but the held-back last chunk (chunks still queued are dropped too): the engine never had it whole
     assert len(store.received) == 1 and store.received[0] <= len(data) - len(parts[-1])
     assert pg_owner.execute("SELECT count(*) FROM basht_files").fetchone()[0] == 0
@@ -123,7 +124,8 @@ def test_a_client_that_goes_away_mid_body_leaves_nothing(files_env, pg_owner):
     data = body_of(600_000)
     status, j = run_upload(chunked(data), signed_headers(hashlib.sha256(data).hexdigest()), disconnect_after=4)
     assert status == 400 and j["detail"]["reason"] == "incomplete"
-    assert store.received and store.received[0] < len(data)
+    wait_slots()
+    assert len(store.received) == 1 and store.received[0] < len(data)
     assert pg_owner.execute("SELECT count(*) FROM basht_files").fetchone()[0] == 0
     wait_slots()
 
@@ -136,7 +138,8 @@ def test_a_body_that_takes_too_long_is_cut_at_the_deadline(files_env, pg_owner, 
     status, j = run_upload(chunked(data), signed_headers(hashlib.sha256(data).hexdigest()), delay=0.2)
     assert status == 408 and j["detail"]["code"] == "request_timeout"
     assert time.monotonic() - t0 < 3
-    assert store.received and store.received[0] < len(data)
+    wait_slots()  # the engine thread has ended (and recorded what it received) before its slot is free: no race with the fake engine
+    assert len(store.received) == 1 and store.received[0] < len(data)
     assert pg_owner.execute("SELECT count(*) FROM basht_files").fetchone()[0] == 0
     wait_slots()
 

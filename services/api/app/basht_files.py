@@ -63,9 +63,11 @@ MAX_TOTAL_BYTES = 18_874_368          # maxTotalBytes per message (18 MiB: what 
 DAILY_BYTES = 200_000_000             # per account, rolling 24 h, every upload counted (a deleted one too)
 UPLOAD_SLOTS = 2                      # concurrent uploads per API process (each holds ONE dedicated thread, never a request-pool one)
 UPLOAD_DEADLINE = 120.0               # seconds for the whole body to arrive
-ENGINE_SOCKET_TIMEOUT = 130.0         # per socket operation towards the engine: its answer comes after extraction (<= 120 s)
-ENGINE_ANSWER_WAIT = 140.0            # how long the request waits for the engine thread once the body is complete
+ENGINE_SOCKET_TIMEOUT = 175.0         # per socket operation towards the engine: its answer comes after its slot wait and extraction
+ENGINE_ANSWER_WAIT = 180.0            # the request's wait for the engine once the body is complete (engine worst case: 15 s slot wait
+                                      # + 130 s extractor + precheck); the BFF's deadline for this route stays 280 s
 UPLOADS_PER_MINUTE = 30               # per process, its own bucket (not the 20/min send budget)
+PIPE_POLL = 0.25                      # seconds between the engine thread's checks of the abort flag while it waits for a chunk
 QUEUE_CHUNKS = 4                      # chunks buffered between the request and the engine thread (each <= ~64 KiB)
 SNIFF_BYTES = 4096                    # the first bytes checked before anything is forwarded
 LIST_LIMIT = 50
@@ -98,9 +100,19 @@ EXT_HINTS = {ext: kind for kind, (_m, exts) in KINDS.items() for ext in exts}
 ENGINE_REFUSALS: dict[str, int] = {"unsupported_type": 415, "empty": 400, "too_large": 413, "macro_rejected": 422, "encrypted": 422,
                                    "corrupt": 422, "unsafe": 422, "busy": 429, "quota": 429, "storage": 507, "rate_limited": 429,
                                    "engine_unavailable": 503}
+# Review B7-7: the engine's other DEFINITE refusals of an upload: (status, the API's code, reason). None of them is ever a retryable 502.
+ENGINE_DEFINITE: dict[str, tuple[int, str, str | None]] = {
+    "conflict": (409, "conflict", None), "idem_reused": (409, "conflict", "idem_reused"),
+    "digest_mismatch": (400, "bad_request", "digest_mismatch"), "incomplete": (400, "bad_request", "incomplete"),
+    "length_required": (411, "length_required", None)}
 EXTRACT_WARNINGS = ("text_truncated", "pages_truncated", "rows_truncated", "sheets_truncated", "scanned_unreadable", "scanned_images_only",
-                    "ocr_used", "not_utf8_text", "formulas_uncached", "hidden_content", "external_links_ignored", "dde_neutralised")
-EXTRACT_COUNTS = ("pages", "pagesRead", "chars", "charsRead", "sheets", "rows", "slides")
+                    "ocr_used", "not_utf8_text", "formulas_uncached", "hidden_content", "external_links_ignored", "dde_neutralised",
+                    "transcoded")  # transcoded: non-UTF-8 text (Windows-1256, UTF-16…) converted to UTF-8 for the model; original kept
+EXTRACT_COUNTS = ("pages", "pagesRead", "chars", "charsRead", "sheets", "rows", "slides", "sendBytes")
+# Review B7-5: the bytes a file adds to a chat.send frame. Native kinds: their size. A file the engine sends as a DERIVED text (Office, or a
+# PDF read by OCR): `sendBytes` from the engine's upload answer (file.sendBytes or extract.sendBytes); until the engine reports it, the
+# bound of the engine's own cap on a derived text (lab L10: 60,000 UTF-16 units, at most 3 bytes each in UTF-8, + its truncation line).
+DERIVED_MAX_BYTES = 60_000 * 3 + 4096
 TEXT_LAYERS = ("full", "partial", "none")
 
 ENGINE_ID_RE = re.compile(r"[0-9a-f]{32}")
@@ -176,7 +188,30 @@ def files_active(settings: Settings) -> bool:
     return settings.files_on and engine_mode() == "on"
 
 
-def capabilities(settings: Settings, engine_features: Any, engine_attachments: Any) -> tuple[dict[str, bool], dict[str, Any] | None]:
+def _count(v: Any, cap: int) -> int | None:
+    return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= cap else None
+
+
+def usage_view(engine_files: Any) -> dict[str, Any]:
+    """The engine's /status `files` block -> {usage: {count, bytes}, stagedCount} (each optional: absent or malformed = omitted)."""
+    out: dict[str, Any] = {}
+    if not isinstance(engine_files, dict):
+        return out
+    u = engine_files.get("usage") if isinstance(engine_files.get("usage"), dict) else None
+    if u is not None:
+        count, size = _count(u.get("count"), 10_000_000), _count(u.get("bytes"), 10**15)
+        if count is not None and size is not None:
+            out["usage"] = {"count": count, "bytes": size}
+    staged = _count(engine_files.get("stagedCount"), 10_000_000)
+    if staged is None and u is not None:
+        staged = _count(u.get("stagedCount"), 10_000_000)
+    if staged is not None:
+        out["stagedCount"] = staged
+    return out
+
+
+def capabilities(settings: Settings, engine_features: Any, engine_attachments: Any,
+                 engine_files: Any = None) -> tuple[dict[str, bool], dict[str, Any] | None]:
     """(capabilities, limits) for /engine-status, called ONLY with BASHT_FILES on (off: none of these keys exist). Each capability is
     true only with the flag AND the engine feature; `limits` (None unless files_v1) is the stricter of the API's and the engine's."""
     have = engine_features if isinstance(engine_features, (set, frozenset, list, tuple)) else ()
@@ -194,7 +229,8 @@ def capabilities(settings: Settings, engine_features: Any, engine_attachments: A
     if isinstance(eng.get("kinds"), list):
         kinds = [k for k in kinds if k in eng["kinds"]]
     return caps, {"max_files": stricter("maxFiles", MAX_FILES), "max_file_bytes": stricter("maxFileBytes", MAX_FILE_BYTES),
-                  "max_total_bytes": stricter("maxTotalBytes", MAX_TOTAL_BYTES), "daily_bytes": DAILY_BYTES, "kinds": kinds}
+                  "max_total_bytes": stricter("maxTotalBytes", MAX_TOTAL_BYTES), "daily_bytes": DAILY_BYTES, "kinds": kinds,
+                  **usage_view(engine_files)}
 
 
 # ── names ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -400,18 +436,23 @@ class _Pipe:
     def chunks(self) -> Iterator[bytes]:
         held: bytes | None = None
         while True:
+            # ONE pending get per item, never cancelled while waiting (review B7-2: cancelling a get that had just completed at the
+            # poll timeout dropped that chunk). Between polls the abort flag and the deadline are checked; on abort the get is
+            # cancelled, and a chunk it may still take is irrelevant: the body is abandoned anyway.
             if self.aborted.is_set():
-                raise _Abort()
+                raise _Abort()  # never start a get for an abandoned body (its loop may already be gone)
             fut = asyncio.run_coroutine_threadsafe(self.queue.get(), self.loop)
-            try:
-                item = fut.result(timeout=1.0)
-            except TimeoutError:
-                fut.cancel()
-                if time.monotonic() > self.deadline:
+            while True:
+                if self.aborted.is_set() or time.monotonic() > self.deadline:
+                    fut.cancel()
+                    raise _Abort()
+                try:
+                    item = fut.result(timeout=PIPE_POLL)
+                    break
+                except TimeoutError:
+                    continue
+                except Exception:  # noqa: BLE001 - the loop is gone (shutdown), or the get was cancelled: never complete the body
                     raise _Abort() from None
-                continue
-            except Exception:  # noqa: BLE001 - the loop is gone (shutdown): never complete the body
-                raise _Abort() from None
             if item is _END:
                 break
             if held is not None:
@@ -472,6 +513,9 @@ def _refusal(a: bt.Answer) -> HTTPException:
     if a.status == 404:
         bt._forget_status()  # noqa: SLF001 - an engine rolled back to one without /files: re-read its capabilities
         return _no(404, "files_unavailable")
+    if code in ENGINE_DEFINITE:
+        st, api_code, reason = ENGINE_DEFINITE[code]
+        return _no(st, api_code, **({"reason": reason} if reason else {}))
     if code in ENGINE_REFUSALS:
         extra: dict[str, Any] = {}
         j = a.body if isinstance(a.body, dict) else {}
@@ -495,7 +539,11 @@ def _accepted(a: bt.Answer, size: int, sha: str) -> tuple[dict, dict | None] | N
         return None
     exp = f.get("expiresAt")
     f = {**f, "expiresAt": exp if isinstance(exp, int) and not isinstance(exp, bool) and 0 < exp < 10**14 else None}
-    return f, clean_extract(j.get("extract"))
+    extract = clean_extract(j.get("extract"))
+    sb = f.get("sendBytes")
+    if isinstance(sb, int) and not isinstance(sb, bool) and 0 <= sb <= 1_000_000_000:
+        extract = {**(extract or {"kind": f["kind"], "truncated": False, "warnings": []}), "sendBytes": sb}
+    return f, extract
 
 
 def _pre_upload(settings: Settings, account: UUID, row_id: UUID, size: int) -> FileRow | None:
@@ -610,6 +658,9 @@ async def upload(request: Request, call: ServiceCall = Depends(gate_upload)):
     _audit("upload", status="ok" if created else "existing", kind=row.kind, bytes=row.size, ms=ms,
            warnings=len((extract or {}).get("warnings", [])))
     if not created:  # a concurrent retry of this key won the insert (or the engine named a file this account already has)
+        if row.engine_id != f["id"]:
+            # review B7-6: this upload's own engine file is not the row's: nobody would ever see or delete it
+            await run_in_threadpool(_engine_delete_quiet, answer)
         return JSONResponse(_existing(row, sha, _now()), status_code=200)
     return JSONResponse(file_view(row, _now()), status_code=201)
 
@@ -731,12 +782,25 @@ def parse_ids(v: Any) -> list[UUID]:
     return out
 
 
-def lock_for_send(conn: psycopg.Connection, ids: list[UUID], *, bound_to: UUID | None = None) -> list[FileRow]:
+def send_bytes(f: FileRow) -> int:
+    """What this file adds to the chat.send frame (review B7-5): its own size, or its derived text's for Office / OCR-read files."""
+    ex = f.extract if isinstance(f.extract, dict) else {}
+    derived = f.kind in OFFICE_KINDS or "ocr_used" in (ex.get("warnings") or [])
+    if not derived:
+        return f.size
+    sb = ex.get("sendBytes")
+    if isinstance(sb, int) and not isinstance(sb, bool) and sb >= 0:
+        return sb
+    return min(f.size, DERIVED_MAX_BYTES)
+
+
+def lock_for_send(conn: psycopg.Connection, ids: list[UUID], *, bound_to: UUID | None = None, image_bytes: int = 0) -> list[FileRow]:
     """Inside the send's reservation transaction (RLS): lock the files and check them, in the given order. A refusal here rolls the
     reservation back (no row). `bound_to` (a same-id resend of an unknown send): the files must still be this send's own.
       404 file_not_found          not this account's (or no such id): the same answer either way
       409 file_unavailable {reason: deleted | sent | expired | failed | other_send}
-      413 too_large {reason: files_too_large}   the files together exceed maxTotalBytes"""
+      413 too_large {reason: files_too_large}   what the files add to the frame (send_bytes: derived texts count, not originals)
+                                                plus the message's photos (`image_bytes`) exceed maxTotalBytes"""
     rows = {f.id: f for f in (_file(r) for r in conn.execute(
         f"SELECT {_COLS} FROM basht_files f WHERE f.id = ANY(%s) AND f.direction = 'in' ORDER BY f.id FOR UPDATE", (ids,)).fetchall())}
     now = conn.execute("SELECT now()").fetchone()[0]
@@ -755,7 +819,7 @@ def lock_for_send(conn: psycopg.Connection, ids: list[UUID], *, bound_to: UUID |
         elif f.expires_at is not None and f.expires_at <= now:
             raise _no(409, "file_unavailable", reason="expired")
         out.append(f)
-    if sum(f.size for f in out) > MAX_TOTAL_BYTES:
+    if sum(send_bytes(f) for f in out) + image_bytes > MAX_TOTAL_BYTES:
         raise _no(413, "too_large", reason="files_too_large", limit=MAX_TOTAL_BYTES)
     return out
 
@@ -771,6 +835,26 @@ def release_rejected(conn: psycopg.Connection, k: UUID) -> None:
     """A DEFINITE refusal of send K (nothing reached the gateway): its files are staged again (sendable; the binding stays as a record
     until they are bound to another send)."""
     conn.execute("UPDATE basht_files SET state = 'staged' WHERE client_msg_id = %s AND state = 'sent'", (k,))
+
+
+def echo_ok(body: Any, files: list[FileRow]) -> bool:
+    """Review B7-4: the engine's 202 must echo exactly the files it put on the turn: [{id: <engine id>, n}] in order. Anything else
+    (absent: an engine that dropped them; another list) = the files were NOT delivered."""
+    echo = body.get("files") if isinstance(body, dict) else None
+    if not isinstance(echo, list) or len(echo) != len(files):
+        return False
+    return all(isinstance(e, dict) and e.get("id") == f.engine_id and e.get("n") == n for n, (e, f) in enumerate(zip(echo, files), start=1))
+
+
+def fresh_engine_files() -> bool:
+    """Review B7-4: before a send that carries files, the engine's /status read NOW (never the 30 s cache): files.v1 advertised?
+    An unreadable status is 503 (nothing reserved)."""
+    try:
+        raw = bc._call("GET", "/status", timeout=bc.VOICE_STATUS_TIMEOUT)  # noqa: SLF001
+    except bc.EngineError:
+        raise _no(503, "basht_unavailable") from None
+    feats = raw.get("features") if isinstance(raw, dict) and isinstance(raw.get("features"), list) else []
+    return FILES_V1 in feats
 
 
 def send_files_view(files: list[FileRow]) -> list[dict[str, Any]]:
@@ -866,9 +950,13 @@ def _tid(f: FileRow, legacy: bool | None, visible: bool | None) -> str | None:
 
 
 # ── list, download, delete ─────────────────────────────────────────────────────────────────────────────────────────────────────
+KindName = Literal["pdf", "txt", "md", "csv", "json", "docx", "xlsx", "pptx", "xls"]
+
+
 class ListBody(BaseModel):
     direction: Literal["in", "out"] | None = None
-    kind: Literal["pdf", "txt", "md", "csv", "json", "docx", "xlsx", "pptx", "xls"] | None = None
+    kind: KindName | None = None
+    kinds: list[KindName] | None = Field(None, min_length=1, max_length=8)  # several kinds at once (the app's «نصوص», «جداول»)
     q: str | None = Field(None, min_length=1, max_length=200)
     thread: str | None = Field(None, min_length=1, max_length=40)
     before: str | None = Field(None, max_length=200)
@@ -906,7 +994,7 @@ def _parse_id(v: str) -> UUID:
 @router.post("/list")
 def list_files(body: ListBody, settings: Settings = Depends(get_settings), call: ServiceCall = Depends(gate)):
     """The owner's library (database only: works while the engine is down), newest first, deleted files never listed. Filters:
-    direction, kind, thread (a tid of the owner's own), q (the name, with the Arabic variants of search). Keyset cursor `before`."""
+    direction, kind or kinds (<= 8 of the closed list), thread (a tid of the owner's own), q (the name, with the Arabic variants of search). Keyset cursor `before`."""
     account = bt._account(call)  # noqa: SLF001
     after = _cursor_in(body.before) if body.before else None
     tid = bt.parse_tid(body.thread) if body.thread else None
@@ -920,6 +1008,9 @@ def list_files(body: ListBody, settings: Settings = Depends(get_settings), call:
     if body.kind:
         where.append("f.kind = %s")
         args.append(body.kind)
+    if body.kinds:  # with `kind` too, both apply (AND)
+        where.append("f.kind = ANY(%s)")
+        args.append(list(dict.fromkeys(body.kinds)))
     if q:
         where.append(f"{NAME_NORM_SQL} ILIKE ANY(%s)")
         args.append(name_patterns(q) or ["%"])

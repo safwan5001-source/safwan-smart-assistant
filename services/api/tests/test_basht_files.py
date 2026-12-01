@@ -717,3 +717,156 @@ def test_the_body_caps_while_on(client, files_env):
     assert r.status_code == 413 and r.json()["detail"]["code"] == "payload_too_large"
     r = call(client, "/internal/v1/basht/files/list", {"q": "x" * (2 * 1024 * 1024)})
     assert r.status_code == 413  # the sub-routes keep the generic 1 MiB
+
+
+# ── independent review of b7-api 7c63aef: regressions ──────────────────────────────────────────────────────────────────────────
+def test_review4_the_engine_capability_is_read_fresh_before_a_send_with_files(client, files_env, pg_owner):
+    engine, store = files_env
+    a = up(client)
+    t = new_thread(client)
+    status(client)  # the 30 s cache now says files.v1
+    engine.features = [f for f in engine.features if f not in FILES_FEATURES]  # the engine turned files off since
+    r = send(client, t["tid"], K(1), "x", files=[a["id"]])
+    assert r.status_code == 400 and r.json()["detail"]["reason"] == "files_unavailable"
+    assert _no_reservation(pg_owner) and engine.count("POST", r"/threads/[^/]+/send") == 0
+
+
+@pytest.mark.parametrize("echo", [None, [], "drop_n", "other_id"])
+def test_review4_a_202_without_the_files_echo_never_marks_them_delivered(client, files_env, pg_owner, echo):
+    engine, store = files_env
+    a, b = up(client, PDF, "1.pdf"), up(client, TEXT, "2.txt")
+    t = new_thread(client)
+
+    def accept(c):
+        status, body = engine.accept(c)
+        body.pop("files", None)
+        if echo == []:
+            body["files"] = []
+        elif echo == "drop_n":
+            body["files"] = [{"id": f, "n": 1} for f in c["body"]["files"]]
+        elif echo == "other_id":
+            body["files"] = [{"id": "0" * 32, "n": 1}, {"id": c["body"]["files"][1], "n": 2}]
+        return status, body
+    engine.on("POST", r"/threads/(?P<tid>[^/]+)/send", accept)
+    r = send(client, t["tid"], K(1), "x", files=[a["id"], b["id"]])
+    assert r.status_code == 502 and r.json()["detail"]["code"] == "files_not_delivered"
+    assert r.json()["detail"]["send"]["state"] == "accepted"  # the message itself went (its run is real); the files did not
+    assert frow(pg_owner, a["id"])["state"] == "staged" and frow(pg_owner, b["id"])["state"] == "staged"  # sendable again
+
+
+def test_review3_text_is_capped_at_7000_characters_with_files(client, files_env, pg_owner):
+    a = up(client)
+    t = new_thread(client)
+    r = send(client, t["tid"], K(1), "ب" * 7001, files=[a["id"]])
+    assert r.status_code == 400 and r.json()["detail"]["code"] == "message_too_long_with_files" and r.json()["detail"]["limit"] == 7000
+    assert _no_reservation(pg_owner)
+    assert send(client, t["tid"], K(2), "ب" * 8000).status_code == 200            # without files: the B4 limit
+    assert send(client, t["tid"], K(3), "ب" * 7000, files=[a["id"]]).status_code == 200
+
+
+def test_review5_the_budget_counts_what_the_engine_sends(client, files_env, pg_owner):
+    engine, store = files_env
+    t = new_thread(client)
+    docs = [up(client, b"PK\x03\x04" + b"\0" * 50, f"{i}.docx")["id"] for i in range(3)]
+    pg_owner.execute("UPDATE basht_files SET size = 7000000 WHERE id = ANY(%s)", ([UUID(x) for x in docs],))  # 3 x 7 MB originals
+    assert send(client, t["tid"], K(1), "x", files=docs).status_code == 200  # their derived texts are small: never refused
+    pdfs = [up(client, PDF, f"{i}.pdf")["id"] for i in range(3)]
+    pg_owner.execute("UPDATE basht_files SET size = 7000000 WHERE id = ANY(%s)", ([UUID(x) for x in pdfs],))
+    r = send(client, t["tid"], K(2), "x", files=pdfs)                      # native: 21 MB > 18 MiB
+    assert r.status_code == 413 and r.json()["detail"]["reason"] == "files_too_large"
+    # a docx whose engine-reported derived text is big counts that size
+    pg_owner.execute("UPDATE basht_files SET extract = jsonb_build_object('kind','docx','truncated',false,'warnings','[]'::jsonb,"
+                     "'sendBytes', 7000000), state = 'staged' WHERE id = ANY(%s)", ([UUID(x) for x in docs],))
+    r = send(client, t["tid"], K(3), "x", files=docs)
+    assert r.status_code == 413
+    # photos + files over the cap: refused BEFORE a row is reserved
+    one = pdfs[0]
+    pg_owner.execute("UPDATE basht_files SET size = 15000000 WHERE id = %s", (UUID(one),))
+    before = pg_owner.execute("SELECT count(*) FROM basht_sends").fetchone()[0]
+    img = {"mime": "image/png", "data": "A" * (5 * 1024 * 1024)}  # ~3.75 MiB decoded
+    r = send(client, t["tid"], K(4), "x", files=[one], images=[img])
+    assert r.status_code == 413 and r.json()["detail"]["reason"] == "files_too_large"
+    assert pg_owner.execute("SELECT count(*) FROM basht_sends").fetchone()[0] == before
+
+
+def test_review5_the_engine_reported_derived_size_and_transcoded_are_kept(client, files_env, pg_owner):
+    engine, store = files_env
+    store.tamper = {"sendBytes": 1234}
+    store.extract = {"kind": "csv", "truncated": False, "warnings": ["transcoded"]}
+    j = up(client, b"a,b\n", "x.csv")
+    assert j["extract"]["sendBytes"] == 1234 and j["extract"]["warnings"] == ["transcoded"]
+    assert frow(pg_owner, j["id"])["extract"]["warnings"] == ["transcoded"]
+    store.tamper = None
+    store.extract = {"kind": "docx", "truncated": False, "warnings": [], "sendBytes": 99}  # the other place the engine may report it
+    assert up(client, b"PK\x03\x04" + b"\0" * 50, "y.docx")["extract"]["sendBytes"] == 99
+
+
+def test_review6_a_racing_upload_of_the_same_key_leaves_no_orphan_engine_file(client, files_env, monkeypatch):
+    engine, store = files_env
+    n = iter(range(100))
+    monkeypatch.setattr(bf, "_pre_upload", lambda *a, **k: None)  # both requests passed the retry check before either inserted
+    orig = store.post
+
+    def distinct_ids(c):
+        store.tamper = {"id": f"{next(n):032x}"}  # an engine that gives each upload its own id
+        return orig(c)
+    engine.on("POST", r"/files\?(?P<q>.*)", distinct_ids)
+    key = str(uuid4())
+    assert upload(client, PDF, key=key).status_code == 201
+    r = upload(client, PDF, key=key)
+    assert r.status_code == 200 and r.json()["existing"] is True
+    # the second upload's own engine file is deleted at once; the row's (the first) is kept
+    assert engine.count("DELETE", f"/files/{1:032x}") == 1 and engine.count("DELETE", f"/files/{0:032x}") == 0
+
+
+@pytest.mark.parametrize("answer,status,detail", [
+    ((409, {"ok": False, "error": "conflict"}), 409, {"code": "conflict"}),
+    ((409, {"ok": False, "error": "idem_reused"}), 409, {"code": "conflict", "reason": "idem_reused"}),
+    ((400, {"ok": False, "error": "digest_mismatch"}), 400, {"code": "bad_request", "reason": "digest_mismatch"}),
+    ((400, {"ok": False, "error": "incomplete"}), 400, {"code": "bad_request", "reason": "incomplete"}),
+    ((411, {"ok": False, "error": "length_required"}), 411, {"code": "length_required"}),
+])
+def test_review7_definite_engine_refusals_are_never_a_retryable_502(client, files_env, pg_owner, answer, status, detail):
+    engine, store = files_env
+    store.refuse = answer
+    r = upload(client, PDF)
+    assert r.status_code == status and r.json()["detail"] == detail
+    assert pg_owner.execute("SELECT count(*) FROM basht_files").fetchone()[0] == 0
+
+
+def test_mutation_the_sub_routes_keep_the_1_mib_body_cap_before_authentication(client, files_env):
+    """Without the ("/internal/v1/basht/files/", 1 MiB) entry the upload's 15 MB cap would cover list/delete/download: an UNSIGNED
+    2 MiB body would reach authentication (401) instead of being refused by the middleware (413) before anything runs."""
+    for path in ("/internal/v1/basht/files/list", "/internal/v1/basht/files/delete", f"/internal/v1/basht/files/{K(1)}"):
+        r = client.post(path, content=b"x" * (2 * 1024 * 1024), headers={"content-type": "application/json"})
+        assert r.status_code == 413, path
+
+
+def test_review9_the_engine_answer_wait_covers_the_engine_worst_case():
+    assert bf.ENGINE_ANSWER_WAIT >= 15 + 130 + 30 and bf.ENGINE_SOCKET_TIMEOUT >= 15 + 130 + 25
+
+
+def test_list_accepts_several_kinds(client, files_env):
+    ids = {k: up(client, d, f"f.{k}")["id"] for k, d in (("pdf", PDF), ("txt", TEXT), ("csv", b"a,b\n"), ("md", b"# t\n"))}
+    L = lambda **b: call(client, "/internal/v1/basht/files/list", b)  # noqa: E731
+    got = {x["id"] for x in L(kinds=["txt", "md", "md"]).json()["items"]}
+    assert got == {ids["txt"], ids["md"]}
+    assert {x["id"] for x in L(kinds=["txt", "csv"], kind="csv").json()["items"]} == {ids["csv"]}
+    assert L(kinds=[]).status_code == 422 and L(kinds=["exe"]).status_code == 422 and L(kinds=["pdf"] * 9).status_code == 422
+
+
+@pytest.mark.parametrize("files_block,want", [
+    ({"usage": {"count": 12, "bytes": 3456}, "stagedCount": 2}, {"usage": {"count": 12, "bytes": 3456}, "stagedCount": 2}),
+    ({"usage": {"count": 1, "bytes": 5, "stagedCount": 4}}, {"usage": {"count": 1, "bytes": 5}, "stagedCount": 4}),
+    ({"usage": {"count": -1, "bytes": "x"}}, {}),
+    (None, {}),
+])
+def test_engine_files_usage_is_passed_through_only_with_files_v1(client, files_env, files_block, want):
+    engine, store = files_env
+    engine.on("GET", r"/status", lambda c: (200, {"ok": True, "features": engine.features, **({"files": files_block} if files_block else {})}))
+    bc.reset_limits()
+    s = status(client)["files"]
+    assert {k: s[k] for k in ("usage", "stagedCount") if k in s} == want
+    engine.features = [f for f in engine.features if f != "files.v1"]
+    bc.reset_limits()
+    assert "files" not in status(client)

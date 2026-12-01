@@ -22,8 +22,14 @@ Code: `services/api/app/basht_files.py` (new: upload, list, download, delete, na
 `files_v1` (the flag AND the engine advertises `files.v1`), `files_office` (`files_v1` AND `files.office.v1`), `files_ocr`
 (`files_v1` AND `files.ocr.v1`), passes those three engine features on in `features`, and adds a top-level
 `files: {max_files, max_file_bytes, max_total_bytes, daily_bytes, kinds}` while `files_v1` is true (the stricter of the API's limits
-and the engine's `attachments.files`; office kinds only with `files_office`). With the flag off none of these keys exist (absent =
-false) and the view is byte-for-byte the B6 one.
+and the engine's `attachments.files`; office kinds only with `files_office`), plus, passed through from the engine's `/status`
+`files` block when it reports them, `usage: {count, bytes}` (the library's size, for the app's usage meter) and `stagedCount`
+(each omitted when absent or malformed). With the flag off none of these keys exist (absent = false) and the view is byte-for-byte the
+B6 one. Extract warning codes that pass through (closed list, CONTRACT §2.3 + review): `text_truncated`, `pages_truncated`,
+`rows_truncated`, `sheets_truncated`, `scanned_unreadable`, `scanned_images_only`, `ocr_used`, `not_utf8_text`, `formulas_uncached`,
+`hidden_content`, `external_links_ignored`, `dde_neutralised`, **`transcoded`** (non-UTF-8 text such as Windows-1256 or UTF-16 Arabic
+CSV converted to UTF-8 for the model; the original is kept). `extract.sendBytes` (the size of the derived text the engine will send,
+when it reports it) is kept too.
 
 ## 2. Routes (internal, signed, with an acting account; owner only, like every thread route)
 
@@ -63,9 +69,12 @@ In each of these the engine never receives the body whole and no row is written.
 Engine refusals (closed list, CONTRACT §2.2) map to: `unsupported_type` 415, `empty` 400, `too_large` 413, `macro_rejected` /
 `encrypted` / `corrupt` / `unsafe` 422, `busy` / `quota` / `rate_limited` 429 (+ `retry_after_ms` from the engine's `retryAfterMs`, or
 `retryAfter` in seconds), `storage` 507, `engine_unavailable` 503; an engine 404 = 404 `files_unavailable` (and its cached status is
-dropped); anything else or no answer = 502 `basht_unavailable`. A 201 that does not describe exactly these bytes (id not 32 hex, kind
+dropped); the engine's other definite refusals are never a retryable 502: `conflict` / `idem_reused` = 409 `conflict` (reason
+`idem_reused` for the latter), `digest_mismatch` / `incomplete` = 400 `bad_request` with that reason, `length_required` = 411; anything
+else or no answer = 502 `basht_unavailable`. A 201 that does not describe exactly these bytes (id not 32 hex, kind
 or mime off the closed list, size or sha256 different) is refused (502) and that engine file is deleted. If the row cannot be written
-after the engine accepted, the engine file is deleted too (503 `unavailable`).
+after the engine accepted, the engine file is deleted too (503 `unavailable`). Two concurrent uploads with the same key: the loser's
+own engine file (when the engine gave it another id) is deleted at once, and it answers the winner's row (200 `existing`).
 
 Name cleaning (`clean_name`): strict percent-decoding (invalid UTF-8 refused), NFC, the basename only (`/` and `\` split), control /
 format / bidi-override characters and default-ignorables removed (tashkeel kept), `<>:"|?*` → `_`, whitespace collapsed, leading and
@@ -75,7 +84,9 @@ trailing spaces and dots trimmed; nothing visible left = refused; more than 255 
 ### `POST /internal/v1/basht/threads/send` and `/threads/sends/resend` with `files`
 
 Body: as in B4, plus `files: [id, …]` (≤ 3, API ids, in the order attached = positions n 1..3). A message may be files alone (empty
-text). Refusals, all **before anything is reserved** (no `basht_sends` row, no engine call):
+text). With files the text is capped at **7,000** UTF-16 characters (the engine appends a note about the files, ≤ 900 characters;
+~1,000 are reserved). Before anything is reserved the engine's `/status` is read **fresh** (never the 30 s cache): no `files.v1` =
+400 `files_unavailable`. Refusals, all **before anything is reserved** (no `basht_sends` row, no engine call):
 
 | Status | `detail` | When |
 |---|---|---|
@@ -83,7 +94,8 @@ text). Refusals, all **before anything is reserved** (no `basht_sends` row, no e
 | 400 | `bad_request` / `too_many_files`, `duplicate_file`, `bad_file_id` | more than 3, the same id twice, not a lowercase UUID |
 | 404 | `file_not_found` | not this account's (RLS) or no such file |
 | 409 | `file_unavailable` / `deleted`, `failed`, `sent`, `expired`, `other_send` | deleted, failed, already sent with another message, staged past `expires_at`; on a same-id resend: not this send's own file any more |
-| 413 | `too_large` / `files_too_large` | together over 18,874,368 bytes |
+| 400 | `message_too_long_with_files` (`limit: 7000`, `reason` in words) | text over 7,000 characters with files |
+| 413 | `too_large` / `files_too_large` | what goes into the frame is over 18,874,368 bytes: native files (pdf/txt/md/csv/json) by their size, Office files and OCR-read PDFs by their DERIVED text (`extract.sendBytes` when the engine reports it, else the engine's derived-text cap of 184,096 bytes), plus the message's photos (decoded) |
 | 409 | `thread_archived` | as for any send |
 
 In the reservation transaction (under the account's send lock, RLS) the files are locked, checked and bound: `state = sent`,
@@ -92,6 +104,9 @@ In the reservation transaction (under the account's send lock, RLS) the files ar
 without files hashes exactly as in B4, so stored rows keep matching). A DEFINITE refusal of the send (nothing reached the gateway)
 puts its files back to `staged` (sendable again; the binding stays as a record); the owner's resend of it (a successor, new id) binds them
 to the successor. An `unknown` send keeps its files `sent` (they may have been delivered); its same-id resend passes the same files.
+**The 202 must echo the files**: `files: [{id: <engine id>, n}]` exactly as sent, in order. Absent or different = the engine did not
+take them (an engine whose files are off): the files are staged again (sendable, never marked delivered) and the answer is
+**502 `files_not_delivered`** with `send` (the message itself was accepted: its run is real and stays followable).
 The legacy path (`POST /internal/v1/basht/send`, `/send-media`) **refuses any body that names `files`**: 400 `files_not_supported`.
 
 ### `POST /internal/v1/basht/threads/history`
@@ -112,7 +127,7 @@ on the file's creation. `"files"` while the flag is off contributes nothing. Del
 
 ### `POST /internal/v1/basht/files/list`
 
-`{direction?: "in"|"out", kind?: <closed kind>, q?: ≤200, thread?: tid, before?: cursor, limit?: 1..50 (30)}` →
+`{direction?: "in"|"out", kind?: <closed kind>, kinds?: [<closed kind>, …] (1..8; with `kind`, both apply), q?: ≤200, thread?: tid, before?: cursor, limit?: 1..50 (30)}` →
 `{items: [{id, name, kind, mime, size, direction, thread, createdAt, available, state, extract}], next, quota?}`. Newest first, keyset
 cursor, deleted files never listed, `q` = the name search above, `thread` must be one of the owner's own (else 404). `available`:
 `sent`, or `staged` before `expires_at`. The first page also carries `quota: {used_bytes, daily_bytes}` (rolling 24 h). Database
@@ -159,8 +174,12 @@ Design: the upload route is `async`. The request body is read on the event loop 
 (`basht-file-upload`, not the anyio request pool of 40) through an `asyncio.Queue` of 4 chunks (backpressure without blocking the loop
 and without a pool thread); that thread runs the single streamed `urllib` POST to the engine. At most **2 uploads per process**
 (`UPLOAD_SLOTS`; a third is refused at once, 429 `busy`); a slot belongs to the engine thread from the moment it starts and is given back
-when that thread really ends (a bound on threads, not on requests). Deadlines: 120 s for the body (`UPLOAD_DEADLINE`), 130 s per socket
-operation and 140 s for the engine's answer once the body is complete (the extractor may take up to 120 s). The database steps
+when that thread really ends (a bound on threads, not on requests). Deadlines: 120 s for the body (`UPLOAD_DEADLINE`), 175 s per socket
+operation and **180 s** for the engine's answer once the body is complete (engine worst case: 15 s waiting for its extractor slot +
+130 s extractor + precheck). **The BFF's deadline for this route stays 280 s.** The engine thread waits for each chunk on ONE pending
+queue get that is never cancelled while it waits (review: cancelling a get that had just completed at the poll timeout dropped a chunk);
+it checks the abort flag every 0.25 s, so a slow or vanished client releases the engine thread and its slot within a poll, never after a
+socket timeout. The database steps
 (idempotency, quota, the insert) are short `run_in_threadpool` calls. Memory per upload: ≤ 4 queued chunks + the held-back one + ≤ 4 KiB
 for the first-bytes check (each chunk is what the server delivered, about 64 KiB).
 
@@ -236,5 +255,6 @@ search, list, download, delete, capabilities, flag-off matrix, log/audit markers
 (multi-chunk ASGI: hold-back, length, disconnect, deadline, first bytes in tiny pieces, no pool thread), `tests/test_basht_files_db.py`
 (0009: RLS as the runtime role, grants, immutable columns, composite keys, checks, state machine for every role, cascade, smoke matrix,
 idempotent twice and by hand, upgrade from 0008 with data and its locks, fail-fast lock_timeout, wrong shape / tampered table refused),
-`tests/test_basht_files_bench.py` (opt-in measurement), plus updates to `test_internal_auth_boundary.py` (the four routes and the streamed
+`tests/test_basht_files_bench.py` (opt-in measurement), `tests/test_basht_files_pipe.py` (the hand-over under randomized gaps around a
+2 ms poll; fails on the pre-review code), the `review*`/`mutation*` tests of `test_basht_files.py` (each checked to fail with its fix removed), plus updates to `test_internal_auth_boundary.py` (the four routes and the streamed
 guard) and the migration-number assertions of the 0007/0008 tests. CI runs them with the rest on PostgreSQL 16 and 18.

@@ -31,9 +31,8 @@ items marked **WEB** or **ENG-1** need that package's agreement (or a v2 of the 
 6. **ENG-1 — `files` on resend.** A same-id resend of an `unknown` send (`POST /threads/:tid/sends/:k/resend`) carries the same `files`
    (engine ids) as the original; a successor (new id after a definite refusal) carries them on `POST /threads/:tid/send`. A definite
    refusal must leave the engine's files sendable again (the API stages them again).
-7. **WEB — deadlines.** The API allows 120 s for the body and then waits up to 140 s for the engine's answer (its extractor may take
-   120 s). §4 gives the BFF 120 s in all: a slow Office extraction would be cut by the BFF first. Proposal: the BFF's deadline for this
-   route ≥ 270 s, or the engine answers fast and extracts later (would change §2.2). **Open.**
+7. **WEB — deadlines (settled after review).** The API allows 120 s for the body, then waits up to 180 s for the engine's answer
+   (15 s extractor slot + 130 s extractor + precheck). **The BFF's deadline for the upload route is 280 s.**
 8. **WEB — early answers.** The API may answer an upload before reading its body (an idempotent retry 200, 4xx refusals, 429 busy) and
    then the server closes the connection. The BFF's streamed `callBackend` must read the answer even when its own body upload is cut.
 
@@ -64,3 +63,21 @@ items marked **WEB** or **ENG-1** need that package's agreement (or a v2 of the 
 20. State `failed` is never set by the B7 API (reserved for ENG-3 / verify-files); `out` rows are not written yet ([L7]).
 21. The legacy path refuses any body that names `files` (400 `files_not_supported`), not only a non-empty list.
 22. `extract`: a `truncated: true` without any `*_truncated` warning gets `text_truncated` added (§0 "no silent truncation").
+
+## C. After the independent review of 7c63aef
+
+23. **ENG-1 — the send echo is required.** A 202 for a send with files must carry `files: [{id, n, name?}]` exactly as the request's
+    engine ids in order; otherwise the API stages the files again and answers 502 `files_not_delivered` (with the accepted `send`).
+    The capability is read fresh (no cache) before every send that carries files.
+24. **WEB — text cap with files.** With files the message text is at most 7,000 characters: 400 `message_too_long_with_files`
+    (`limit: 7000`). Without files the limit stays 8,000.
+25. **ENG-1 — `sendBytes` (question).** The frame budget (18,874,368 bytes, photos included) counts a derived file by the size of the text
+    the engine will send. The API reads it from `file.sendBytes` (preferred) or `extract.sendBytes` of the upload answer; until the engine
+    reports it, Office files and OCR-read PDFs count as `min(size, 184,096)` (the engine's derived-text cap, lab L10). Please confirm the
+    field name.
+26. **ENG-1 — definite upload refusals.** `conflict`, `idem_reused` (409), `digest_mismatch`, `incomplete` (400), `length_required` (411)
+    are mapped to 409 `conflict` / 400 `bad_request`+reason / 411 `length_required`; never 502.
+27. Extract warning `transcoded` passes through (and is documented with the capabilities).
+28. `POST /files/list` accepts `kinds: [...]` (1..8 of the closed list) besides `kind`.
+29. `/engine-status` `files` passes the engine's `/status` `files.usage = {count, bytes}` and `files.stagedCount` (or
+    `files.usage.stagedCount`) through, only while `files_v1`; absent or malformed = omitted.
