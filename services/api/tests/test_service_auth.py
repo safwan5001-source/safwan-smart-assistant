@@ -107,7 +107,9 @@ def test_each_required_header_is_required(client, missing):
 
 def test_stale_and_future_timestamps(client):
     denied(get(client, ts=int(time.time()) - 61))
-    denied(get(client, ts=int(time.time()) + 61))
+    # +62, not +61: int() truncates now by up to 1 s while the server compares the float clock, so +61 could land at <= 60 s by the
+    # time the request is checked (a race seen in CI); the stale side (-61) is always > 60 s after truncation
+    denied(get(client, ts=int(time.time()) + 62))
     assert get(client, ts=int(time.time()) - 30).status_code == 200
 
 
