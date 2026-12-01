@@ -48,7 +48,9 @@ export const UPLOAD_STATUS: Record<string, number> = {
   length_mismatch: 400, bad_name: 400, ambiguous_length: 400, incomplete: 400, request_timeout: 408, conflict: 409, basht_unavailable: 503,
 };
 /** `reason`s of an upload refusal the browser may see (the API's closed list: unsupported_type's kind of content, conflict's deleted…). */
-const UPLOAD_REASONS = new Set(["image", "archive", "markup", "binary", "legacy_office", "mismatch", "deleted", "file_too_large", "bad_idempotency_key", "bad_name"]);
+const UPLOAD_REASONS = new Set(["image", "archive", "markup", "binary", "legacy_office", "mismatch", "deleted", "file_too_large", "bad_idempotency_key", "bad_name",
+  // the engine's definite refusals, passed on by the API as such (never retried as they are)
+  "digest_mismatch", "incomplete", "idem_reused"]);
 /** List/delete/download refusals the browser may see as they are. */
 const OTHER_CODES: Record<string, number> = { not_found: 404, gone: 404, bad_request: 400, rate_limited: 429, owner_session_required: 403, files_unavailable: 404 };
 
@@ -237,6 +239,10 @@ export async function handleBashtFiles(req: Request, route: string, ctx: FilesCt
     const body: Record<string, unknown> = {};
     if (d.direction !== undefined) { if (d.direction !== "in" && d.direction !== "out") return err("bad_request", 400); body.direction = d.direction; }
     if (d.kind !== undefined) { if (!isFileKind(d.kind)) return err("bad_request", 400); body.kind = d.kind; }
+    if (d.kinds !== undefined) {
+      if (!Array.isArray(d.kinds) || d.kinds.length < 1 || d.kinds.length > 8 || !d.kinds.every(isFileKind)) return err("bad_request", 400);
+      body.kinds = [...new Set(d.kinds as string[])];
+    }
     if (d.q !== undefined) { const q = typeof d.q === "string" ? d.q.trim() : ""; if (q.length > 100) return err("bad_request", 400); if (q) body.q = q; }
     if (d.thread !== undefined) { if (typeof d.thread !== "string" || !TID.test(d.thread)) return err("bad_request", 400); body.thread = d.thread; }
     if (d.before !== undefined) { if (typeof d.before !== "string" || !LIST_CURSOR.test(d.before)) return err("bad_request", 400); body.before = d.before; }

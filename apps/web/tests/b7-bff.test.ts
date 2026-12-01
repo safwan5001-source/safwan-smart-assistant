@@ -220,7 +220,9 @@ describe("files/list · files/delete · files/<id>", () => {
       { id: FID2, name: "جدول.xlsx", kind: "xlsx", mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", size: 99, direction: "out", thread: null, createdAt: NOW - 5, available: false },
     ]);
     expect(j.next).toBe("c1");
-    for (const bad of [{ direction: "up" }, { kind: "exe" }, { q: "x".repeat(101) }, { limit: 0 }, { limit: 51 }, { thread: "../x" }, { before: "a b" }]) {
+    await post("files/list", { kinds: ["csv", "xlsx", "csv"] });
+    expect(calls.at(-1)?.body).toEqual({ kinds: ["csv", "xlsx"], limit: 30 });
+    for (const bad of [{ kinds: [] }, { kinds: ["exe"] }, { kinds: Array(9).fill("pdf") }, { direction: "up" }, { kind: "exe" }, { q: "x".repeat(101) }, { limit: 0 }, { limit: 51 }, { thread: "../x" }, { before: "a b" }]) {
       expect((await post("files/list", bad)).status, JSON.stringify(bad)).toBe(400);
     }
   });
@@ -267,6 +269,14 @@ describe("thread send / history / search with files", () => {
       expect([r.status, (await r.json()).reason], JSON.stringify(files)).toEqual([400, "too_many_files"]);
     }
   });
+  it("a send asks callBackend to read a 502 (files_not_delivered); other calls do not", async () => {
+    answer = () => ok(200, send);
+    await post(`threads/${T1}/send`, { clientMsgId: K, message: "x" });
+    expect((backend.mock.calls.at(-1)![0] as { read502?: boolean }).read502).toBe(true);
+    answer = () => ok(200, { threads: [] });
+    await post("threads/search", { q: "abc" });
+    expect((backend.mock.calls.at(-1)![0] as { read502?: boolean }).read502).toBeUndefined();
+  });
   it("send WITHOUT files: the body is exactly as before B7 (no `files` key)", async () => {
     answer = () => ok(200, send);
     await post(`threads/${T1}/send`, { clientMsgId: K, message: "مرحبا" });
@@ -282,6 +292,10 @@ describe("thread send / history / search with files", () => {
       [400, { code: "bad_request", reason: "duplicate_file" }, 400, { error: "bad_request", reason: "duplicate_file" }],
       [413, { code: "too_large", reason: "files_too_large" }, 413, { error: "too_large", reason: "files_too_large" }],
       [409, { code: "file_unavailable", reason: "/etc/x" }, 409, { error: "file_unavailable" }],
+      [400, { code: "message_too_long_with_files", limit: 7000, reason: "free text never passes" }, 400, { error: "message_too_long_with_files" }],
+      [502, { code: "files_not_delivered" }, 502, { error: "files_not_delivered" }],
+      [409, { code: "files_not_delivered" }, 502, { error: "files_not_delivered" }],
+      [502, { code: "anything_else" }, 502, { error: "outcome_unknown" }],
     ];
     for (const [st, detail, want, body] of cases) {
       answer = () => ok(st, { detail });

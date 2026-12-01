@@ -42,7 +42,9 @@ export const THREAD_CODES: Record<string, number> = {
   unknown_model: 400, model_unavailable: 400, model_not_selectable: 400, unsupported_level: 400, fast_mode_unsupported: 400, rejected: 400,
   model_control_unavailable: 400,
   // B7: documents on a send (docs/BASHT-B7-API.md §2): all refused before anything is reserved
-  file_not_found: 404, file_unavailable: 409,
+  file_not_found: 404, file_unavailable: 409, message_too_long_with_files: 400,
+  // the engine took the turn but did not echo its documents: they did not arrive (the API stages them again)
+  files_not_delivered: 502,
 };
 /** Allow-listed `reason`s (bad_request reasons, resend refusals, send reasons). Anything else is dropped. */
 const REASONS = new Set(["bad_tid", "bad_client_msg_id", "bad_message", "too_many_images", "unsupported_image", "bad_image", "image_too_large",
@@ -231,13 +233,13 @@ export async function handleBashtThreads(req: Request, route: string, ctx: Threa
   /** One signed call WITH the account. `send`: an unreadable outcome is `outcome_unknown` (it may have reached the engine). */
   const api = async (p: string, body: unknown, pick: (j: Record<string, unknown>) => Response, o: { timeoutMs?: number; send?: boolean; signal?: AbortSignal } = {}) => {
     const r = await deps.callBackend({ path: `${API}/${p}`, method: "POST", body, account: ctx.account, env: deps.env, timeoutMs: o.timeoutMs ?? 20_000, maxBytes: 512 * 1024,
-      ...(o.signal ? { signal: o.signal } : {}) });
+      ...(o.signal ? { signal: o.signal } : {}), ...(o.send ? { read502: true } : {}) });
     if (r.kind === "ok" && r.status === 200) return pick(obj(r.json));
     if (r.kind === "ok") {
       const d = obj(obj(r.json).detail);
       const code = typeof d.code === "string" ? d.code : "";
       const status = r.status === 422 ? 400 : THREAD_CODES[code];
-      if (status !== undefined && (r.status === status || r.status === 422 || (r.status === 400 && status === 400))) {
+      if (status !== undefined && (r.status === status || r.status === 422 || (r.status === 400 && status === 400) || (code === "files_not_delivered" && r.status === 409))) {
         const extra: Record<string, unknown> = {};
         if (code === "busy" && tidOr(d.busy_thread)) extra.busyThread = d.busy_thread;
         if (typeof d.reason === "string" && REASONS.has(d.reason)) extra.reason = d.reason;
@@ -247,6 +249,7 @@ export async function handleBashtThreads(req: Request, route: string, ctx: Threa
         return err(r.status === 422 ? "bad_request" : code, status, extra);
       }
       if (r.status === 404) return err("not_found", 404);
+      // (a 502 read for a send: anything but files_not_delivered stays «outcome unknown», as before)
       // B4-sec M-1: the API answers 413 only BEFORE anything is reserved (its body limit, or its photo check): a definite refusal
       if (r.status === 413) return err("too_large", 413);
       return o.send ? err("outcome_unknown", 502) : err("unavailable", 502);

@@ -67,6 +67,8 @@ export type CallOptions = {
   timeoutMs?: number; maxBytes?: number; env?: Env; fetchImpl?: typeof fetch; now?: () => number;
   /** B6: the caller's own abort (a browser that went away during a long poll): the upstream request is torn down at once. */
   signal?: AbortSignal;
+  /** B7: a 502 is read (capped) and returned as `ok` so the caller can see the API's fixed code (`files_not_delivered`); off by default. */
+  read502?: boolean;
 };
 /** Content types a raw body may carry (the voice note's MIME type, no parameters). */
 const RAW_TYPE = /^audio\/[a-z0-9.+-]{1,40}$/;
@@ -92,7 +94,7 @@ export async function callBackend(opts: CallOptions): Promise<BackendResult> {
     const res = await (opts.fetchImpl ?? fetch)(url, { method, headers, body: body.length ? (body as BodyInit) : undefined, redirect: "manual", cache: "no-store", signal: ctl.signal });
     if (res.status >= 300 && res.status < 400) { await discard(res); return { kind: "rejected", status: res.status }; }
     if (res.status === 401 || res.status === 403) { await discard(res); return { kind: "rejected", status: res.status }; }
-    if (res.status >= 500 || res.status === 429) { await discard(res); return { kind: "unavailable", status: res.status }; }
+    if ((res.status >= 500 && !(opts.read502 && res.status === 502)) || res.status === 429) { await discard(res); return { kind: "unavailable", status: res.status }; }
     const text = await readCapped(res, Math.min(Math.max(opts.maxBytes ?? MAX_RESPONSE_BYTES, 1), MAX_RESPONSE_BYTES_CEILING));
     if (text === null) return { kind: "invalid_response" };
     try { return { kind: "ok", status: res.status, json: text ? JSON.parse(text) : null }; } catch { return { kind: "invalid_response" }; }

@@ -111,7 +111,7 @@ export function precheckText(code: PrecheckCode, limits: FileLimits = FILE_DEFAU
 
 // ── Extract (CONTRACT §2.3) ────────────────────────────────────────────────────────────────────────────────────────────────
 export const EXTRACT_CODES = ["text_truncated", "pages_truncated", "rows_truncated", "sheets_truncated", "scanned_unreadable", "scanned_images_only",
-  "ocr_used", "not_utf8_text", "formulas_uncached", "hidden_content", "external_links_ignored", "dde_neutralised"] as const;
+  "ocr_used", "not_utf8_text", "formulas_uncached", "hidden_content", "external_links_ignored", "dde_neutralised", "transcoded"] as const;
 export type ExtractCode = (typeof EXTRACT_CODES)[number];
 export type Extract = { kind: string | null; truncated: boolean; warnings: ExtractCode[]; pages?: number; pagesRead?: number; chars?: number; charsRead?: number;
   textLayer?: "full" | "partial" | "none"; sheets?: number; rows?: number; slides?: number };
@@ -141,6 +141,7 @@ const n = (x: number | undefined) => (x === undefined ? "" : x.toLocaleString("e
 export const WARNING_TONE: Record<ExtractCode, "warn" | "info"> = {
   text_truncated: "warn", pages_truncated: "warn", rows_truncated: "warn", sheets_truncated: "warn", scanned_unreadable: "warn", scanned_images_only: "warn",
   ocr_used: "warn", not_utf8_text: "warn", formulas_uncached: "warn", hidden_content: "info", external_links_ignored: "info", dde_neutralised: "info",
+  transcoded: "info",
 };
 /** One warning in Arabic, with the figures the extractor gave (or a general sentence when it gave none). */
 export function warningText(code: ExtractCode, e: Partial<Extract> = {}): string {
@@ -157,6 +158,7 @@ export function warningText(code: ExtractCode, e: Partial<Extract> = {}): string
     case "hidden_content": return "فيه محتوى مخفي (أوراق أو صفوف أو تعليقات) قرأه باشت أيضًا.";
     case "external_links_ignored": return "تجاهل باشت الروابط الخارجية في الملف.";
     case "dde_neutralised": return "عُطّلت صيغ DDE الخطرة في الملف.";
+    case "transcoded": return "حُوّل ترميز الملف إلى UTF-8.";
   }
 }
 /** The warnings of an extract, most important first (cuts before safety notes). */
@@ -179,12 +181,14 @@ export const UPLOAD_CODES = ["unsupported_type", "empty", "too_large", "macro_re
   "rate_limited", "engine_unavailable", "files_unavailable", "bad_request", "unauthorized", "unavailable", "network", "timeout", "office_unavailable",
   // the API's own (docs/BASHT-B7-API.md §2)
   "length_required", "digest_mismatch", "length_mismatch", "bad_name", "ambiguous_length", "incomplete", "request_timeout", "conflict", "basht_unavailable",
-  "crypto_unavailable"] as const;
+  "crypto_unavailable", "files_not_delivered"] as const;
 export type UploadCode = (typeof UPLOAD_CODES)[number];
 export const isUploadCode = (v: unknown): v is UploadCode => (UPLOAD_CODES as readonly unknown[]).includes(v);
 /** Codes worth another try as they are (the same file, the same key): the others need the owner to change something. */
+/** (A definite refusal — length_required, conflict, a digest / length mismatch, an incomplete body — is never offered as «إعادة المحاولة»:
+ *  the owner removes the file and picks it again.) */
 export const RETRYABLE = new Set<UploadCode>(["busy", "rate_limited", "engine_unavailable", "storage", "unavailable", "network", "timeout",
-  "request_timeout", "incomplete", "basht_unavailable", "digest_mismatch", "length_mismatch"]);
+  "request_timeout", "basht_unavailable"]);
 /** What kind of content an `unsupported_type` was (the API's `reason`). */
 const UNSUPPORTED_REASON: Record<string, string> = {
   image: "هذه صورة: أرسلها من «الصور» في «+».",
@@ -211,18 +215,19 @@ export function uploadErrorText(code: UploadCode, retryAfterS?: number | null, r
     case "engine_unavailable": return "محرك باشت غير متاح الآن. أعد المحاولة بعد قليل.";
     case "files_unavailable": return "إرسال الملفات إلى باشت غير متاح الآن.";
     case "office_unavailable": return "قراءة ملفات Office غير متاحة الآن: حُفظ على جهازك فقط.";
-    case "digest_mismatch": case "length_mismatch": return "وصل الملف ناقصًا أو تغيّر أثناء الرفع. أعد المحاولة.";
+    case "digest_mismatch": case "length_mismatch": return "وصل الملف ناقصًا أو تغيّر أثناء الرفع: أزله واختره من جديد.";
     case "length_required": case "ambiguous_length": return "تعذّر رفع الملف (طول غير معروف). أعد المحاولة.";
     case "bad_name": return "اسم الملف غير صالح: أعد تسميته ثم أعد المحاولة.";
-    case "incomplete": return "انقطع الرفع قبل اكتماله. أعد المحاولة.";
+    case "incomplete": return "انقطع الرفع قبل اكتماله: أزله واختره من جديد.";
     case "request_timeout": return "استغرق الرفع وقتًا طويلًا (الاتصال بطيء). أعد المحاولة.";
     case "conflict": return reason === "deleted" ? "حذفتَ هذا الملف من «مع باشت»: اختره من جديد." : "تعارض مع رفع سابق لهذا الملف: أزله واختره من جديد.";
+    case "files_not_delivered": return "لم تصل المرفقات، أعد المحاولة.";
     case "basht_unavailable": return "باشت غير متاح الآن. أعد المحاولة بعد قليل.";
     case "crypto_unavailable": return "هذا المتصفح لا يستطيع تجهيز الملف للرفع الآمن. حدّث المتصفح أو استخدم Safari.";
     case "unauthorized": return "انتهت جلستك. سجّل الدخول ثم أعد المحاولة.";
     case "network": return "انقطع الاتصال أثناء الرفع.";
     case "timeout": return "استغرق الرفع وقتًا طويلًا. أعد المحاولة.";
-    case "bad_request": return "تعذّر رفع الملف (طلب غير صالح).";
+    case "bad_request": return reason === "digest_mismatch" || reason === "incomplete" ? "وصل الملف ناقصًا أو تغيّر أثناء الرفع: أزله واختره من جديد." : "تعذّر رفع الملف (طلب غير صالح).";
     default: return "تعذّر رفع الملف الآن. أعد المحاولة.";
   }
 }
@@ -251,15 +256,24 @@ export function parseUploadAnswer(v: unknown): UploadAnswer | null {
   return file ? { file, extract: parseExtractWire(o.extract) } : null;
 }
 export type Direction = "in" | "out";
-export type LibraryFile = { id: string; name: string; kind: FileKind; mime: string; size: number; direction: Direction; thread: string | null; createdAt: number; available: boolean };
+export type LibraryFile = { id: string; name: string; kind: FileKind; mime: string; size: number; direction: Direction; thread: string | null; createdAt: number; available: boolean;
+  /** `staged`: uploaded, never sent (expires 24 h after `createdAt` unless the API says `expiresAt`). */
+  staged?: boolean; expiresAt?: number | null };
 const TID = /^(?:legacy|[0-9a-f]{32})$/;
 export function parseLibraryFile(v: unknown): LibraryFile | null {
   const o = obj(v);
   const id = isFileId(o.id) ? o.id : null, name = cleanName(o.name), kind = isFileKind(o.kind) ? o.kind : null, size = nonNeg(o.size), at = nonNeg(o.createdAt ?? o.created_at);
   if (!id || !name || !kind || size === null || at === null) return null;
   const mime = typeof o.mime === "string" && /^[a-z]+\/[a-z0-9.+-]{1,100}$/.test(o.mime) ? o.mime : KIND_MIME[kind];
-  return { id, name, kind, mime, size, direction: o.direction === "out" ? "out" : "in", thread: typeof o.thread === "string" && TID.test(o.thread) ? o.thread : null, createdAt: at, available: o.available !== false };
+  const staged = o.state === "staged" || o.staged === true; // (the API says `state`; the BFF passes it on as `staged`)
+  const exp = nonNeg(o.expiresAt ?? o.expires_at);
+  return { id, name, kind, mime, size, direction: o.direction === "out" ? "out" : "in", thread: typeof o.thread === "string" && TID.test(o.thread) ? o.thread : null, createdAt: at, available: o.available !== false,
+    ...(staged ? { staged: true, expiresAt: exp ?? at + STAGED_TTL_MS } : {}) };
 }
+/** The library's kind groups as the API's `kinds` list (≤ 8 of the closed list). */
+export const GROUP_KINDS: Record<KindGroup, FileKind[]> = { pdf: ["pdf"], text: ["txt", "md", "json"], sheet: ["csv", "xlsx", "xls"], doc: ["docx"], slides: ["pptx"] };
+/** A staged file (uploaded, not sent yet) lives 24 h on the server. */
+export const STAGED_TTL_MS = 24 * 3600 * 1000;
 export const LIST_CURSOR = /^[A-Za-z0-9_.:-]{1,200}$/;
 /** The rolling 24 h upload quota (the API's first list page). */
 export type UploadQuota = { usedBytes: number; dailyBytes: number };
@@ -317,7 +331,11 @@ export const SEND_FILE_REASONS: Record<string, { text: string; restage: boolean 
   other_send: { text: "أُرسل أحد الملفات مع رسالة أخرى؛ يُرفع من جديد، ثم أرسل.", restage: true },
   failed: { text: "تعذّر تجهيز أحد الملفات؛ يُرفع من جديد، ثم أرسل.", restage: true },
   file_unavailable: { text: "أحد الملفات لم يعد متاحًا؛ يُرفع من جديد، ثم أرسل.", restage: true },
+  // the engine took the turn but not its documents: they are staged again on the server (the same ids go again); the composer keeps all
+  files_not_delivered: { text: "لم تصل المرفقات، أعد المحاولة.", restage: false },
+  message_too_long_with_files: { text: "مع الملفات يمكن أن تكون رسالتك 7,000 حرف على الأكثر.", restage: false },
 };
+export { MAX_MESSAGE_WITH_FILES } from "./files-lite";
 /** The send refusal about documents: by its reason first (file_unavailable's deleted / sent / expired …), else by its code. */
 export const sendFileRefusal = (code: string, reason?: string | null) => (reason && SEND_FILE_REASONS[reason]) || SEND_FILE_REASONS[code];
 /** Which way a file went, for people. */

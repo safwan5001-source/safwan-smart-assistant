@@ -54,7 +54,7 @@ import { rowKeys } from "@/lib/row-keys";
 import { buildTimeline, type TimelineItem } from "@/lib/timeline-items";
 import { ComposerImages, useComposerImages } from "./composer-images";
 import { useComposerFiles } from "./use-composer-files";
-import { FILE_DEFAULTS, PICKER_ACCEPT } from "@/lib/files-lite";
+import { FILE_DEFAULTS, MAX_MESSAGE_WITH_FILES, PICKER_ACCEPT } from "@/lib/files-lite";
 import Composer from "./composer";
 import PlusSheet from "./plus-sheet";
 import { useDraftLifecycle } from "./use-draft";
@@ -258,7 +258,8 @@ export default function ChatScreen() {
   const pics = useComposerImages(convKey); // B2: photos waiting to go to BASHT with the next message — B4: per conversation (review I1)
   // B7 (files_v1, independent conversations only): documents to BASHT, uploaded when picked (their warnings show before the send)
   const caps7 = b7Caps(engineSnap.status);
-  const filesOn = threadsOn && caps7.filesV1;
+  // only in an independent conversation (never the legacy one), and only with files_v1
+  const filesOn = threadsOn && caps7.filesV1 && tid !== LEGACY_TID;
   const fileLimits = useMemo(() => ({ ...FILE_DEFAULTS, ...engineSnap.status?.fileLimits }), [engineSnap.status?.fileLimits]);
   // the files kit (chips, upload queue, checks) is a separate chunk, loaded once the capability says files_v1
   const [kit, setKit] = useState<typeof import("./files-kit") | null>(null);
@@ -477,6 +478,7 @@ export default function ChatScreen() {
     const docsOpt = docFiles.length ? { files: docFiles } : {};
     if (filesOn && docs.summary.busy) { setNotice("انتظر حتى يكتمل رفع الملفات، ثم أرسل."); return; }
     if (filesOn && docs.summary.blocked) { setNotice("ملف لم يكتمل رفعه: أكمل رفعه أو أزله، ثم أرسل."); return; }
+    if (docFiles.length && raw.length > MAX_MESSAGE_WITH_FILES) { setNotice("مع الملفات يمكن أن تكون رسالتك 7,000 حرف على الأكثر: اختصرها أو أرسلها دون الملفات."); return; }
     if ((!text && !attachments.length && !photos.length && !docFiles.length) || busy || view.kind !== "main") return;
     // review I2: this send belongs to the conversation it was made from, whatever is open when its answer comes back
     const sendKey = convKey;
@@ -1004,11 +1006,13 @@ export default function ChatScreen() {
                 onStop={() => void stopReply()}
                 running={!!(live || claudeLive)} stopping={stopping} blocked={busy || autoArchived || ownerArchived}
                 hasAttachments={attachments.length > 0 || pics.images.length > 0 || (filesOn && docs.summary.count > 0)} preparing={pics.preparing} {...(filesOn && docs.summary.busy ? { uploading: true } : {})}
+                {...(filesOn && docs.summary.count > 0 ? { limit: MAX_MESSAGE_WITH_FILES } : {})}
                 voice onVoice={() => { primeVoiceFromGesture(); openVoice(true); }}
                 attach={<button type="button" className="icon-btn bordered plus-btn" onClick={() => setPlusOpen(true)} aria-label="إضافة إلى الرسالة" aria-haspopup="dialog" title="إضافة إلى الرسالة"><Icon name="plus" size={22} /></button>}
                 mic={{ noteMode, recorder, dictation, noteBusy, live: !!live, recordNote: () => void recordNote() }}
                 error={notice || pics.error || basht.error || dictation.error || recorder.error}>
-                {bashtOn && basht.failedTurn && !live && <RetryBar text={basht.failedTurn.text} images={basht.failedTurn.images} disabled={busy || !ready} onRetry={() => void basht.retry()} />}
+                {bashtOn && basht.failedTurn && !live && <RetryBar text={basht.failedTurn.text} images={basht.failedTurn.images} disabled={busy || !ready} onRetry={() => void basht.retry()}
+                  {...("files" in basht.failedTurn && basht.failedTurn.files ? { files: basht.failedTurn.files } : {})} />}
                 {filesOn && kit && <kit.ComposerFiles queue={docs.queue} maxFiles={fileLimits.maxFiles} />}
                 <ComposerImages images={pics.images} preparing={pics.preparing} onRemove={pics.remove} submitting={pics.submitting}
                   modelReads={modelReadsImages(model.state?.model.id, model.models)} modelName={model.state?.model.id ? replyModelName(null, model.state.model.id, model.models) : ""} />

@@ -7,10 +7,10 @@
 import { describe, expect, it } from "vitest";
 import {
   coverageText, decodeFileName, encodeFileName, extractNotes, FILE_DEFAULTS, kindByName, parseExtract, parseExtractWire, parseFileHit, parseLibraryPage,
-  parseUploadAnswer, precheckText, SEND_FILE_REASONS, sendFileRefusal, sniff, UPLOAD_CODES, uploadErrorText, warningText, EXTRACT_CODES, previewOf, cleanName,
+  parseUploadAnswer, precheckText, SEND_FILE_REASONS, sendFileRefusal, RETRYABLE, sniff, UPLOAD_CODES, uploadErrorText, warningText, EXTRACT_CODES, previewOf, cleanName,
 } from "@/lib/basht-files";
 import { createUploadQueue, PROGRESS_MS, STALL_MS, type UploadDeps, type XhrLike } from "@/lib/file-upload";
-import { kindParam, nameMatches, usageLevel, viewLibrary } from "@/lib/files-library";
+import { kindParam, kindsParam, nameMatches, usageLevel, viewLibrary } from "@/lib/files-library";
 import { parseCsv, readCapped } from "@/lib/text-preview";
 import { b7Caps, engineStatusWire, parseEngineStatus } from "@/lib/engine-status";
 import { composerPrimary, PRIMARY_LABEL, UPLOADING_LABEL } from "@/lib/composer-state";
@@ -94,6 +94,27 @@ describe("Extract and its warnings (CONTRACT §2.3, §6)", () => {
     expect(uploadErrorText("unsupported_type", null, "archive")).toContain("مضغوط");
     expect(uploadErrorText("unsupported_type", null, "image")).toContain("الصور");
     expect(uploadErrorText("conflict", null, "deleted")).toContain("حذفت");
+  });
+});
+
+describe("B7 fix round: transcoded, definite refusals, kinds groups, staged rows", () => {
+  it("transcoded is a neutral note; definite upload refusals are never offered as a retry", () => {
+    expect(warningText("transcoded")).toBe("حُوّل ترميز الملف إلى UTF-8.");
+    expect(extractNotes({ kind: "txt", truncated: false, warnings: ["transcoded"] })[0].tone).toBe("info");
+    for (const c of ["length_required", "conflict", "digest_mismatch", "length_mismatch", "incomplete"] as const) expect(RETRYABLE.has(c), c).toBe(false);
+    expect(uploadErrorText("bad_request", null, "digest_mismatch")).toContain("أزله واختره من جديد");
+    expect(uploadErrorText("conflict", null, "idem_reused")).toContain("أزله واختره من جديد");
+    expect(sendFileRefusal("files_not_delivered")).toEqual({ text: "لم تصل المرفقات، أعد المحاولة.", restage: false });
+    expect(sendFileRefusal("message_too_long_with_files")?.text).toContain("7,000");
+  });
+  it("«نصوص» / «جداول» ask the API for `kinds`; single-kind groups for `kind`", () => {
+    expect([kindsParam("text"), kindsParam("sheet"), kindsParam("pdf"), kindsParam("all")]).toEqual([["txt", "md", "json"], ["csv", "xlsx", "xls"], undefined, undefined]);
+  });
+  it("a staged row (uploaded, never sent) carries its expiry (24 h after upload unless the API says)", () => {
+    const p = parseLibraryPage({ items: [{ id: FID, name: "a.pdf", kind: "pdf", size: 1, createdAt: 1000, state: "staged" }, { id: FID.replace(/5$/, "6"), name: "b.pdf", kind: "pdf", size: 1, createdAt: 1000, state: "sent" }] });
+    expect(p.items[0]).toMatchObject({ staged: true, expiresAt: 1000 + 24 * 3600 * 1000 });
+    expect("staged" in p.items[1]).toBe(false);
+    expect(parseLibraryPage(JSON.parse(JSON.stringify(p))).items[0]).toMatchObject({ staged: true, expiresAt: 1000 + 24 * 3600 * 1000 }); // through the BFF
   });
 });
 

@@ -140,6 +140,9 @@ test("/files: «على جهازك» unchanged, «مع باشت» lists, searches
   await expect(page.locator('.fchip[data-phase="ready"]')).toHaveCount(2, { timeout: 30_000 });
   await page.getByRole("button", { name: "إرسال", exact: true }).click();
   await expect(page.locator(".fchip")).toHaveCount(0, { timeout: 20_000 });
+  // one more, uploaded but never sent (staged): the library labels it «لم تُرسل بعد» with its expiry and an easy delete
+  await pickToBasht(page, [{ name: "مسودة.md", mimeType: "text/markdown", buffer: Buffer.from("# مسودة") }]);
+  await expect(chip(page, "مسودة.md")).toHaveAttribute("data-phase", "ready", { timeout: 30_000 });
   await page.goto(`${owner.web}/files`);
   const tabs = page.getByRole("tablist", { name: "مكان الملفات" });
   await expect(tabs).toBeVisible({ timeout: 20_000 });
@@ -147,8 +150,13 @@ test("/files: «على جهازك» unchanged, «مع باشت» lists, searches
   await expect(page.locator("#files-panel-device .dropzone")).toBeVisible();
   await page.getByRole("tab", { name: "مع باشت" }).click();
   const panel = page.locator("#files-panel-basht");
-  await expect(panel.locator("li.file")).toHaveCount(2, { timeout: 20_000 });
-  await expect(panel.locator('[role=progressbar]')).toBeVisible();
+  await expect(panel.locator("li.file")).toHaveCount(3, { timeout: 20_000 });
+  const draft = panel.locator("li.file", { hasText: "مسودة.md" });
+  await expect(draft.locator(".file-staged")).toContainText("لم تُرسل بعد");
+  await expect(draft.getByRole("button", { name: "احذفه الآن" })).toBeVisible();
+  await expect(panel.locator(".file-staged")).toHaveCount(1);
+  await expect(panel.getByRole("progressbar", { name: "نسبة المساحة المستخدمة على الخادم" })).toBeVisible(); // files.usage (the API passes it on)
+  await expect(panel.getByRole("progressbar")).toHaveCount(1);
   await shot(page, "b7-4-files-basht-tab", testInfo);
   for (const scheme of ["light", "dark"]) { await page.emulateMedia({ colorScheme: scheme }); expect(await axe(page)).toEqual([]); }
   await page.emulateMedia({ colorScheme: "light" });
@@ -158,7 +166,9 @@ test("/files: «على جهازك» unchanged, «مع باشت» lists, searches
   await expect(panel.locator("li.file")).toHaveCount(1);
   await expect(panel.locator("li.file")).toContainText("إقرار ضريبي.pdf");
   await panel.getByRole("searchbox", { name: "البحث بالاسم في ملفات باشت" }).fill("");
+  const kindsAsked = page.waitForRequest((r) => r.url().endsWith("/api/basht/files/list") && Array.isArray(r.postDataJSON()?.kinds));
   await panel.getByRole("button", { name: "جداول" }).click();
+  expect((await kindsAsked).postDataJSON().kinds).toEqual(["csv", "xlsx", "xls"]); // the API's `kinds`
   await expect(panel.locator("li.file")).toHaveCount(1);
   // text preview: a table, never HTML
   await panel.getByRole("button", { name: "معاينة مبيعات الربع.csv" }).click();
@@ -171,8 +181,11 @@ test("/files: «على جهازك» unchanged, «مع باشت» lists, searches
   await panel.getByRole("button", { name: "الكل" }).first().click();
   await panel.getByRole("button", { name: "حذف مبيعات الربع.csv من باشت" }).click();
   await page.locator("dialog[open]").getByRole("button", { name: "حذف" }).click();
+  await expect(panel.locator("li.file")).toHaveCount(2);
+  expect((await library(owner)).items.map((f) => f.name).sort()).toEqual(["إقرار ضريبي.pdf", "مسودة.md"].sort());
+  await draft.getByRole("button", { name: "احذفه الآن" }).click();
+  await page.locator("dialog[open]").getByRole("button", { name: "حذف" }).click();
   await expect(panel.locator("li.file")).toHaveCount(1);
-  expect((await library(owner)).items.map((f) => f.name)).toEqual(["إقرار ضريبي.pdf"]);
   // global search: «ملفات» by name opens the library on it
   await openChat(page, owner.web, tid);
   await page.getByRole("button", { name: "المحادثات والأرشيف" }).click();
@@ -190,3 +203,40 @@ test("/files: «على جهازك» unchanged, «مع باشت» lists, searches
   await expect(page.locator("#files-panel-basht").getByRole("searchbox")).toHaveValue("إقرار ضريبي.pdf");
 });
 
+
+test("only in independent conversations; the 7,000-character cap with documents; «لم تصل المرفقات» keeps everything; a transcoded note", async ({ owner, page }) => {
+  // the legacy conversation never offers «إلى باشت» (and has no document picker at all)
+  await openChat(page, owner.web, "legacy");
+  await plus(page).click();
+  await expect(sheet(page)).toContainText("يُحفظ على جهازك فقط");
+  await expect(sheet(page).getByRole("button", { name: /^إلى باشت/ })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(page.locator('input[aria-label="ملفات إلى باشت"]')).toHaveCount(0);
+  // an independent conversation
+  const tid = await owner.api.thread("حدود", historyRows(2));
+  await openChat(page, owner.web, tid);
+  await pickToBasht(page, [{ name: "نص قديم.txt", mimeType: "text/plain", buffer: Buffer.from("TRANSCODED نص") }]);
+  const c = chip(page, "نص قديم.txt");
+  await expect(c).toHaveAttribute("data-phase", "ready", { timeout: 30_000 });
+  await expect(c.locator(".file-notes")).toContainText("حُوّل ترميز الملف إلى UTF-8.");
+  await expect(c).toContainText("جاهز للإرسال"); // a neutral note, not a warning
+  // the cap: a counter near it, a clear refusal over it, nothing sent
+  const box = page.getByRole("textbox", { name: "اكتب رسالة" });
+  const sends = owner.engine.sendCalls();
+  await box.fill("ب".repeat(7001));
+  await expect(page.locator(".composer")).toContainText("7,001 / 7,000");
+  await page.getByRole("button", { name: "إرسال", exact: true }).click();
+  await expect(page.locator(".composer-error").first()).toContainText("7,000 حرف على الأكثر");
+  expect(owner.engine.sendCalls()).toBe(sends);
+  // the engine takes the turn without its documents: «لم تصل المرفقات، أعد المحاولة», the draft and the chip stay
+  owner.engine.state.dropFileEcho = true;
+  await box.fill("لخّص الملف");
+  await page.getByRole("button", { name: "إرسال", exact: true }).click();
+  await expect(page.locator(".composer-error")).toContainText("لم تصل المرفقات، أعد المحاولة", { timeout: 20_000 });
+  await expect(box).toHaveValue("لخّص الملف");
+  await expect(c).toHaveAttribute("data-phase", "ready");
+  owner.engine.state.dropFileEcho = false;
+  await tick(2500); // (the turn the engine did take ends first)
+  await page.getByRole("button", { name: "إرسال", exact: true }).click();
+  await expect(c).toHaveCount(0, { timeout: 20_000 }); // sent again with the same ids (the API staged them again)
+});

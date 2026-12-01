@@ -12,7 +12,7 @@ import Icon from "@/components/icon";
 import { Empty, ListSkeleton } from "@/components/ui";
 import { useDialogs } from "@/components/dialogs";
 import { DIRECTION_LABEL, formatBytesAr, GROUP_LABEL, KIND_LABEL, LIBRARY_SOFT_BYTES, previewOf, type Direction, type KindGroup, type LibraryFile, type UploadQuota, fileHref } from "@/lib/basht-files";
-import { kindParam, SORT_LABEL, usageLevel, viewLibrary, type GroupChip, type SortKey } from "@/lib/files-library";
+import { kindParam, kindsParam, SORT_LABEL, usageLevel, viewLibrary, type GroupChip, type SortKey } from "@/lib/files-library";
 import { deleteLibraryFile, FilesError, listLibrary } from "@/lib/files-client";
 import { formatTime } from "@/lib/format";
 import type { FilesUsage } from "@/lib/engine-status";
@@ -48,7 +48,7 @@ export default function BashtFilesTab({ usage, initialQuery }: { usage: FilesUsa
     ctl.current?.abort();
     const c = new AbortController(); ctl.current = c;
     setLoad({ status: "loading" });
-    listLibrary({ q: asked || undefined, direction: dir === "all" ? undefined : dir, kind: kindParam(group) }, c.signal).then(
+    listLibrary({ q: asked || undefined, direction: dir === "all" ? undefined : dir, kind: kindParam(group), kinds: kindsParam(group) }, c.signal).then(
       (p) => { if (c.signal.aborted) return; setItems(p.items); setNext(p.next); if (p.quota) setQuota(p.quota); setLoad({ status: "ready" }); },
       (e: unknown) => { if (c.signal.aborted) return; setLoad({ status: "error", code: e instanceof FilesError ? e.code : "unavailable" }); });
     return () => c.abort();
@@ -57,7 +57,7 @@ export default function BashtFilesTab({ usage, initialQuery }: { usage: FilesUsa
     if (!next || more) return;
     setMore(true);
     try {
-      const p = await listLibrary({ q: asked || undefined, direction: dir === "all" ? undefined : dir, kind: kindParam(group), before: next });
+      const p = await listLibrary({ q: asked || undefined, direction: dir === "all" ? undefined : dir, kind: kindParam(group), kinds: kindsParam(group), before: next });
       setItems((old) => [...old, ...p.items.filter((x) => !old.some((o) => o.id === x.id))]); setNext(p.next);
     } catch { toast("تعذّر تحميل المزيد.", "error"); } finally { setMore(false); }
   }, [next, more, asked, dir, group, toast]);
@@ -114,6 +114,8 @@ export default function BashtFilesTab({ usage, initialQuery }: { usage: FilesUsa
                     <span className="file-main">
                       <bdi className="name" dir="auto">{f.name}</bdi>
                       <small className="muted num">{KIND_LABEL[f.kind]} · {formatBytesAr(f.size)} · {formatTime(f.createdAt)} · {DIRECTION_LABEL[f.direction]}{f.available ? "" : " · غير متاح"}</small>
+                      {f.staged && <small className="file-staged">لم تُرسل بعد · تُحذف تلقائيًا {f.expiresAt ? <time className="num" dateTime={new Date(f.expiresAt).toISOString()}>{formatTime(f.expiresAt)}</time> : "بعد 24 ساعة"}
+                        <button type="button" className="btn-link" disabled={busyId === f.id} onClick={() => void remove(f)}>احذفه الآن</button></small>}
                     </span>
                     <span className="file-acts">
                       {pv && <button type="button" className="icon-btn sm" onClick={() => setPreview({ file: f, as: pv })} aria-label={"معاينة " + f.name}><Icon name="search" size={18} /></button>}
@@ -141,7 +143,7 @@ export default function BashtFilesTab({ usage, initialQuery }: { usage: FilesUsa
           {meter.tone !== "ok" && <small className={meter.tone === "danger" ? "files-warn danger" : "files-warn"} role="note">{meter.tone === "danger" ? "اقتربت مكتبة باشت من حدّها: احذف ملفات لا تحتاجها." : "تجاوزت مكتبة باشت 70% من حدّها المقترح."}</small>}
         </div>
       )}
-      {quota && daily && (
+      {!usage && quota && daily && ( /* the library's size when the status says it (files.usage); else the rolling 24 h upload quota */
         <div className="card card-pad stack" aria-label="الرفع اليومي">
           <div className="row"><strong style={{ flex: 1 }}>الرفع خلال 24 ساعة</strong>
             <small className="muted num">{formatBytesAr(quota.usedBytes)} من {formatBytesAr(quota.dailyBytes)}</small></div>

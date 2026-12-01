@@ -477,7 +477,12 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
         settle(run.id, { status: "lost", text: "" });
       } else {
         const out = turnOutcome({ status, text: r.text, errorCode: r.errorCode }, s.lastTurn);
-        slots.update(run.tid, () => ({ activeRun: null, lastTurn: out.nextLastTurn, failedTurn: out.failed ? { text: out.failed.text, images: out.failed.images.length } : null }));
+        // B7: a failed turn that carried documents is retried as its TEXT (its documents are already in the conversation from the original
+        // send); one that was documents only has nothing to resend
+        const f = out.failed;
+        const retryable = !!f && (!!f.text.trim() || f.images.length > 0);
+        slots.update(run.tid, () => ({ activeRun: null, lastTurn: out.nextLastTurn,
+          failedTurn: f && retryable ? { text: f.text, images: f.images.length, ...(f.files?.length ? { files: f.files.length } : {}) } : null }));
         localAttachments().markDone(run.id, status);
         settle(run.id, { status, text: out.endText });
         phase(run.tid, status === "done" ? "replied" : status === "stopped" ? "stopped" : "reply_failed");
@@ -769,7 +774,8 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
     const t = tidRef.current;
     const turn = t ? retryFor(slots, t) : null;
     if (!t || !turn || !begin(`retry:${t}`)) return; // one retry at a time (review m2)
-    try { await send(turn.text, turn.images, { supersedes: turn.clientMsgId, tid: t, ...(turn.files?.length ? { files: turn.files } : {}) }); } catch (e) { if (tidRef.current === t) setError(errText(e)); }
+    // B7: never the documents again (they were sent with the original message and are `sent`): the text only
+    try { await send(turn.text, turn.images, { supersedes: turn.clientMsgId, tid: t }); } catch (e) { if (tidRef.current === t) setError(errText(e)); }
     finally { finish(`retry:${t}`); }
   }, [send, slots, begin, finish]);
   const refresh = useCallback(() => { const t = tidRef.current; if (t) { olderRowsRef.current = []; setOlderRows([]); setFocusId(null); void load(t); for (const p of slots.get(t).pendingSends) void check(p); } }, [load, check, slots]);

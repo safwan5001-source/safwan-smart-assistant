@@ -1,12 +1,15 @@
 /** B7: the «مع باشت» library's pure view rules — kind groups, the name filter (the API's Arabic folding), the sort, the usage meter. */
 import { foldArabic } from "./arabic-search";
-import { KIND_GROUP, LIBRARY_SOFT_BYTES, type FileKind, type KindGroup, type LibraryFile } from "./basht-files";
+import { GROUP_KINDS, KIND_GROUP, LIBRARY_SOFT_BYTES, type FileKind, type KindGroup, type LibraryFile } from "./basht-files";
 
 export type GroupChip = "all" | KindGroup;
 export type SortKey = "new" | "old" | "name" | "size";
 export const SORT_LABEL: Record<SortKey, string> = { new: "الأحدث", old: "الأقدم", name: "الاسم", size: "الحجم" };
 /** A group that is ONE kind is asked from the server (`kind`); a group of several (text, sheets) is filtered here. */
 export const kindParam = (g: GroupChip): FileKind | undefined => (g === "pdf" ? "pdf" : g === "doc" ? "docx" : g === "slides" ? "pptx" : undefined);
+/** The API's `kinds` for a group of several kinds («نصوص», «جداول»); the page also filters the loaded rows (a fallback for an API
+ *  that would ignore the field). */
+export const kindsParam = (g: GroupChip): FileKind[] | undefined => (g === "text" || g === "sheet" ? GROUP_KINDS[g] : undefined);
 /** Does `name` match `q` under the same folding as the API (alef/ya/ta marbuta/tashkeel/tatweel, Arabic-Indic digits, case)? */
 export const nameMatches = (name: string, q: string): boolean => {
   const t = foldArabic(q).trim();

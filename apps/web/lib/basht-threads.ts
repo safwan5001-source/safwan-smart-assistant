@@ -92,6 +92,8 @@ export const THREAD_ERROR_TEXT: Record<string, string> = {
   conflict: "تعارض في هذه الرسالة؛ لم تُرسل.",
   command_not_allowed: "لا تُرسل إلى باشت من هنا رسالة تبدأ بـ «/» أو «!».",
   file_not_found: "لم يعد أحد الملفات موجودًا؛ أزله واختره من جديد.",
+  message_too_long_with_files: "مع الملفات يمكن أن تكون رسالتك 7,000 حرف على الأكثر.",
+  files_not_delivered: "لم تصل المرفقات، أعد المحاولة.",
   file_unavailable: "أحد الملفات لم يعد متاحًا للإرسال (أُرسل أو حُذف أو انتهت صلاحيته)؛ اختره من جديد.",
   resend_not_allowed: "لا يمكن إعادة إرسال هذه الرسالة. انسخ النص إلى المسودة إن أردت إرسالها من جديد.",
   not_abandonable: "لم تعد هذه الرسالة بحاجة إلى قرار.",
@@ -283,7 +285,7 @@ export function modelStateOf(j: unknown): BashtModelState & { started: boolean; 
 /** HTTP refusals that mean "nothing was reserved, nothing was sent" (the API answers them BEFORE a row exists). */
 export const DEFINITE_SEND_REFUSALS = new Set(["bad_request", "command_not_allowed", "too_large", "too_many_images", "image_too_large", "images_too_large",
   "unsupported_image", "conflict", "busy", "thread_archived", "not_found", "rate_limited", "owner_session_required", "threads_unavailable",
-  "forbidden", "unauthorized", "disabled", "file_not_found", "file_unavailable"]);
+  "forbidden", "unauthorized", "disabled", "file_not_found", "file_unavailable", "message_too_long_with_files", "files_not_delivered"]);
 export type SendOutcome =
   | { kind: "accepted"; send: SendView }
   | { kind: "interrupted"; send: SendView }
@@ -319,7 +321,8 @@ export async function sendWithRetry(client: Pick<ThreadsClient, "sendOnce">, tid
         if (attempt < 2) continue; // the same clientMsgId: the API answers the stored state, never a second engine call
         return { kind: "unknown", send: null, reason: "no_answer" };
       }
-      if (e instanceof ThreadError && e.httpStatus !== null && e.httpStatus < 500 && DEFINITE_SEND_REFUSALS.has(e.code)) {
+      // (files_not_delivered is a 502 that is still definite for the documents: the API staged them again; the composer keeps everything)
+      if (e instanceof ThreadError && e.httpStatus !== null && (e.httpStatus < 500 || e.code === "files_not_delivered") && DEFINITE_SEND_REFUSALS.has(e.code)) {
         return { kind: "refused", code: e.code, send: null, busyThread: e.extra.busyThread ?? null, ...(e.extra.reason ? { reason: e.extra.reason } : {}) };
       }
       return { kind: "unknown", send: null, reason: e instanceof ThreadError ? e.code : "unexpected" };
@@ -336,7 +339,7 @@ export type PendingSend = { clientMsgId: string; tid: string; text: string; imag
   state: "unknown" | "interrupted" | "rejected"; send: SendView | null; reason: string | null;
   /** Read back from the API after a reload (/threads/sends/pending): the API keeps no text, so this device may not know it. */
   restored?: boolean };
-export type ThreadSlot = { activeRun: ThreadActiveRun | null; lastTurn: ThreadTurn | null; failedTurn: { text: string; images: number } | null; pendingSends: PendingSend[] };
+export type ThreadSlot = { activeRun: ThreadActiveRun | null; lastTurn: ThreadTurn | null; failedTurn: { text: string; images: number; files?: number } | null; pendingSends: PendingSend[] };
 const EMPTY: ThreadSlot = Object.freeze({ activeRun: null, lastTurn: null, failedTurn: null, pendingSends: [] }) as ThreadSlot;
 
 export function createThreadSlots() {

@@ -154,7 +154,8 @@ export async function startFakeEngine({ certDir, token, threads = true, replyMs 
     ["GET", /^\/healthz$/, () => [200, { ok: true, gateway: "ready" }]],
     ["GET", /^\/app\/v1\/status$/, () => [200, { ok: true, engine: { version: "2026.11.1" }, wrapper: { commit: "abc1234" }, features: [...state.features, ...(files ? ["files.v1", "files.office.v1", "search.scope.v2"] : [])],
       attachments: { maxImages: 8, maxImageBytes: 6291456, ...(files ? { files: { maxFiles: 3, maxFileBytes: 15000000, maxTotalBytes: 18874368, kinds: ["pdf", "txt", "md", "csv", "json", "docx", "xlsx", "pptx", "xls"] } } : {}) }, link: { state: "up", pendingApprovals: state.approvals.length }, voice: { speak: "unconfigured", reason: "no_tts_config" },
-      runs: { active: busyIn() ? 1 : 0, total: busyIn() ? 1 : 0, approvalsPending: state.approvals.length, complete: true }, signing: { mode: "off", active: false }, writeLinkProfile: "A" }]],
+      runs: { active: busyIn() ? 1 : 0, total: busyIn() ? 1 : 0, approvalsPending: state.approvals.length, complete: true }, signing: { mode: "off", active: false }, writeLinkProfile: "A",
+      ...(files ? { files: { usage: { count: [...state.files.values()].filter((f) => !f.deleted).length, bytes: [...state.files.values()].filter((f) => !f.deleted).reduce((n, f) => n + f.bytes.length, 0) } } } : {}) }]],
     ["GET", /^\/app\/v1\/sessions$/, () => [200, { sessions: [{ key: "agent:main:app:owner", label: "التطبيق", channel: "app", updatedAt: Date.now(), writable: true },
       ...(extraSessions ? [{ key: MAIN_KEY, label: "الرئيسية", channel: "main", updatedAt: Date.now() - 5000, writable: false },
         { key: WA_OWNER_KEY, label: "واتساب", channel: "whatsapp", updatedAt: Date.now() - 4000, writable: false },
@@ -194,9 +195,13 @@ export async function startFakeEngine({ certDir, token, threads = true, replyMs 
       const other = busyIn();
       if (other) return [409, { ok: false, error: "busy", busyThread: other }];
       if (Array.isArray(b?.files) && b.files.some((id) => !state.files.has(id))) return [400, { ok: false, error: "bad_request", reason: "unknown_file" }];
-      accept(tid, k, message, Array.isArray(b?.files) ? b.files : []);
+      const fileIds = Array.isArray(b?.files) ? b.files : [];
+      accept(tid, k, message, fileIds);
       if (/#cut/.test(message)) { req.socket.destroy(); return null; } // accepted, then the answer is lost on the way
-      return [202, { ok: true, runId: k, thread: tid, ack: "started", boot: BOOT, sessionSha256: SHA }];
+      // B7 (ENG-1): the documents put on the turn are echoed [{id, n}] (the API refuses a send whose files are not); `state.dropFileEcho`
+      // = an engine that took the turn without them (files_not_delivered)
+      const echo = fileIds.length && !state.dropFileEcho ? { files: fileIds.map((id, i) => ({ id, n: i + 1 })) } : {};
+      return [202, { ok: true, runId: k, thread: tid, ack: "started", boot: BOOT, sessionSha256: SHA, ...echo }];
     }],
     ["GET", /^\/app\/v1\/threads\/([^/]+)\/sends\/([^/?]+)\?since=\d+$/, (m) => {
       const t = thread(m[1]);
@@ -205,8 +210,9 @@ export async function startFakeEngine({ certDir, token, threads = true, replyMs 
     ["POST", /^\/app\/v1\/threads\/([^/]+)\/sends\/([^/]+)\/resend$/, (m, b) => {
       const t = thread(m[1]);
       if (t.rows.some((r) => r.role === "user" && r.runId === m[2])) return [409, { ok: false, error: "resend_not_allowed", reason: "already_received" }];
-      accept(m[1], m[2], b?.message ?? "");
-      return [202, { ok: true, runId: m[2], thread: m[1], ack: "started", boot: BOOT, sessionSha256: SHA, resent: true }];
+      const fileIds = Array.isArray(b?.files) ? b.files : [];
+      accept(m[1], m[2], b?.message ?? "", fileIds);
+      return [202, { ok: true, runId: m[2], thread: m[1], ack: "started", boot: BOOT, sessionSha256: SHA, resent: true, ...(fileIds.length ? { files: fileIds.map((id, i) => ({ id, n: i + 1 })) } : {}) }];
     }],
     ["GET", /^\/app\/v1\/threads\/([^/]+)\/runs\/([^/]+)$/, (m) => { const r = state.runs.get(m[2]); return r && r.tid === m[1] ? [200, runView(m[2], r)] : [404, { ok: false, error: "not_found" }]; }],
     ["POST", /^\/app\/v1\/threads\/([^/]+)\/runs\/([^/]+)\/abort$/, (m) => { const r = state.runs.get(m[2]); if (r && r.status === "running") { r.status = "stopped"; r.finishedAt = Date.now(); return [200, { ok: true, aborted: true }]; } return [200, { ok: true, aborted: false }]; }],
@@ -256,6 +262,7 @@ export async function startFakeEngine({ certDir, token, threads = true, replyMs 
   const extractOf = (bytes, kind) => {
     const head = bytes.subarray(0, 4096).toString("latin1");
     if (head.includes("LONGDOC")) return { kind, truncated: true, warnings: ["pages_truncated", "text_truncated"], pages: 30, pagesRead: 20, chars: 150128, charsRead: 60000, textLayer: "full" };
+    if (head.includes("TRANSCODED")) return { kind, truncated: false, warnings: ["transcoded"] };
     if (head.includes("SCANNED")) return { kind, truncated: false, warnings: ["ocr_used"], pages: 2, pagesRead: 2, textLayer: "none" };
     if (kind === "xlsx" || kind === "xls") return { kind, truncated: false, warnings: ["external_links_ignored"], sheets: 2, rows: 120 };
     return { kind, truncated: false, warnings: [] };
