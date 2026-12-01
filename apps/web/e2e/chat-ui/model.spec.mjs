@@ -7,7 +7,13 @@ test("A's model change is A's only: the chip, the engine request, B untouched", 
   const B = await owner.api.thread("محادثة ب", historyRows(2));
   await openChat(page, owner.web, A);
   const chip = page.locator(".model-chip");
-  await expect(chip).toContainText("Claude Opus 4.5"); // the engine's default for this conversation, from its catalog
+  // the engine's default for this conversation, from its catalog: the chip SHOWS the family and version with the level (m-4: a
+  // narrow chip never cuts the level), and its accessible name says the catalog's full name
+  const shows = async (short, full) => {
+    await expect(chip.locator(".model-chip-name")).toHaveText(short);
+    await expect(chip).toHaveAttribute("aria-label", new RegExp(`^النموذج لهذه المحادثة: ${full.replace(".", "\\.")} · `));
+  };
+  await shows("Opus 4.5", "Claude Opus 4.5");
   await chip.click();
   const sheet = page.locator("dialog[open].bottom-dialog");
   await expect(sheet).toContainText("لهذه المحادثة فقط");
@@ -22,10 +28,10 @@ test("A's model change is A's only: the chip, the engine request, B untouched", 
   const posts = owner.engine.state.calls.slice(before).filter((c) => c.method === "POST" && /\/model$/.test(c.path)).map((c) => c.path);
   expect(posts).toEqual([`/threads/${A}/model`]);
   await sheet.getByRole("button", { name: "إغلاق" }).click();
-  await expect(chip).toContainText("Claude Sonnet 4.5");
+  await shows("Sonnet 4.5", "Claude Sonnet 4.5");
   await expect(chip).toHaveAttribute("data-tone", "accent");
   await openChat(page, owner.web, B);
-  await expect(chip).toContainText("Claude Opus 4.5");
+  await shows("Opus 4.5", "Claude Opus 4.5");
   await expect(chip).toHaveAttribute("data-tone", "neutral");
 });
 
