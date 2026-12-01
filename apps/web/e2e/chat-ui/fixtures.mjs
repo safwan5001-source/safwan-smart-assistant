@@ -7,6 +7,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { test as base, expect } from "@playwright/test";
 import { root, startThreadsStack } from "../threads-stack.mjs";
+import { engineDirFromEnv } from "../chain-engine.mjs";
 import { historyRows } from "../chat-fixtures.mjs";
 
 export { expect };
@@ -85,7 +86,10 @@ export const test = base.extend({
     if (stackPool.file !== testInfo.file) {
       if (stackPool.current) await stackPool.current.stop();
       stackPool.current = null;
-      stackPool.current = await startThreadsStack({ dsn, rich: true, ...stackOptions });
+      // B6 specs (`b6: true`) run on the REAL chain (real API with the B6 flags -> the real engine bridge -> a fake gateway) whenever BASHT_ENGINE_DIR names an
+      // engine checkout; without it they run on the B6 API test double (e2e/b6-shim.mjs) as before. See docs/verification/b6/README.md.
+      const chain = !!stackOptions.b6 && !!engineDirFromEnv();
+      stackPool.current = await startThreadsStack({ dsn, rich: true, ...stackOptions, ...(chain ? { chain: true, engineDir: engineDirFromEnv() } : {}) });
       stackPool.file = testInfo.file;
     }
     await provide(stackPool.current);
@@ -108,11 +112,62 @@ export const test = base.extend({
         return t.thread.tid;
       },
     };
-    await provide({ api, web: stack.web, engine: stack.engine, shim: stack.shim, stack });
+    const b6 = b6Control({ stack, api, context });
+    await provide({ api, web: stack.web, engine: stack.engine, shim: stack.shim, b6, stack });
+    b6.dispose();
   },
 });
 
 export { historyRows };
+
+/**
+ * The B6 controls the specs turn, the same calls on both backends: the API test double (`b6-shim.mjs`: the old CI path) or the REAL chain (the B6 flags on the real API,
+ * the engine's real bridge over a fake gateway). `state` has the shape of the shim's state (`searches`, `readCalls`, `eventCalls`, `indexing`, `truncate`, `failSearch`):
+ *   chain: `searches` / `readCalls` / `eventCalls` are what the OWNER'S browsers asked the BFF (listeners on the contexts passed to `watch`), the knobs set the fake gateway.
+ *   shim:  the shim's own state.
+ * `setCaps({ search_v2: false, ... })` switches capabilities off (chain: the API flag off / the engine feature not advertised + an API restart, so reload the page after);
+ * `setCaps({})` puts them all back.
+ */
+function b6Control({ stack, api, context }) {
+  const shim = stack.shim;
+  if (shim) {
+    return { mode: "shim", state: shim.state, watch: () => {}, dispose: () => {}, setAroundFails: (v) => { stack.engine.state.aroundFails = v; }, resetEngineBudgets: async () => {},
+      readAll: async () => shim.readAll(), markUnread: async (tid) => shim.markUnread(tid),
+      setCaps: async (caps) => { for (const k of ["search_v2", "sync_v1", "read_state", "history_around"]) shim.state.caps[k] = caps[k] !== false; } };
+  }
+  const gw = stack.engine.gw;
+  const state = { searches: [], readCalls: [], eventCalls: 0,
+    get indexing() { return gw.indexing; }, set indexing(v) { gw.indexing = v; },
+    get truncate() { return gw.truncate; }, set truncate(v) { gw.truncate = v; },
+    get failSearch() { return gw.failSearch; }, set failSearch(v) { gw.failSearch = v; } };
+  const hooked = new WeakSet();
+  const watch = (ctx) => {
+    if (hooked.has(ctx)) return; hooked.add(ctx);
+    ctx.on("request", (r) => {
+      const u = r.url();
+      if (r.method() !== "POST") return;
+      if (/\/api\/basht\/threads\/search$/.test(u)) { let b = {}; try { b = JSON.parse(r.postData() ?? "{}"); } catch { /* not json */ } state.searches.push({ q: b.q ?? null, sources: b.sources ?? null, from_ms: b.from_ms ?? null, to_ms: b.to_ms ?? null }); }
+      else if (/\/api\/basht\/threads\/read$/.test(u)) { let b = {}; try { b = JSON.parse(r.postData() ?? "{}"); } catch { /* not json */ } state.readCalls.push({ tid: b.tid ?? null, upto_ms: b.upto_ms ?? null, at: Date.now() }); }
+      else if (/\/api\/basht\/events$/.test(u)) state.eventCalls++;
+    });
+  };
+  watch(context);
+  const FLAG = { search_v2: "BASHT_SEARCH_V2", sync_v1: "BASHT_SYNC", read_state: "BASHT_READ_STATE" };
+  return { mode: "chain", state, watch, dispose: () => {}, setAroundFails: (v) => { gw.failAround = v; },
+    /** the engine's own per-minute search budget (120): a fresh engine process, for a file that searches a lot in one minute */
+    resetEngineBudgets: async () => { await stack.engine.restart(); },
+    /** every conversation is read (what a person who has been through them has): through the real read route, as the page does */
+    readAll: async () => {
+      const list = await api.get("threads");
+      for (const t of list.threads ?? []) await api.post("threads/read", { tid: t.tid });
+    },
+    markUnread: async (tid) => { stack.engine.seed(tid, [{ role: "assistant", text: "رد جديد", at: Date.now() }]); stack.engine.emit("chat.final", tid); },
+    setCaps: async (caps) => {
+      const env = {}; for (const [cap, flag] of Object.entries(FLAG)) env[flag] = caps[cap] === false ? null : "on";
+      gw.dropFeatures = caps.history_around === false ? ["history.around.v1"] : [];
+      await stack.restartApi({ env });
+    } };
+}
 
 /** Opens /chat (optionally a conversation) and waits until the conversation screen is ready. */
 export async function openChat(page, web, tid) {

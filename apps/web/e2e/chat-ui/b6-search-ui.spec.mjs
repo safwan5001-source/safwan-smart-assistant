@@ -1,5 +1,5 @@
 // B6-3 (W), part 2 (a file of its own: each file gets its own stack, and the BFF's production read limit of 240 a minute is shared by all its tests): the global search over app conversations, BASHT's main session and the owner's own WhatsApp chat — on the real B4 stack
-// (real API, real BFF, fake engine holding the readable conversations) with the B6 test double in front of the API (e2e/b6-shim.mjs).
+// (real API, real BFF, fake engine holding the readable conversations) with the B6 API test double in front of the API (e2e/b6-shim.mjs) — or, with BASHT_ENGINE_DIR set, on the REAL chain (see fixtures.mjs b6Control).
 //   chips and highlight · every state (none / indexing / truncated / error + retry) · opening an app hit at its message (older than
 //   the newest page) · opening main / WhatsApp hits in the READ-ONLY viewer (no composer; the key is the owner's direct chat, never the
 //   group) · capability off = today's dialog · a11y (axe, light and dark; focus order; 44 px targets; aria-live; RTL).
@@ -14,7 +14,7 @@ let seeded = [];
 async function seed(owner) {
   const now = Date.now();
   for (const old of seeded) owner.engine.state.threads.delete(old); // the stack lives for the whole file: each test searches only its own data
-  owner.shim.state.searches.length = 0;
+  owner.b6.state.searches.length = 0;
   const filler = Array.from({ length: 125 }, (_, i) => ({ role: i % 2 ? "assistant" : "user", text: `سطر عادي رقم ${i + 1} بلا موضوع`, at: now - 3 * D + i * 60_000 }));
   const rows = [
     { role: "user", text: "هل تم تحديد موعد الاجتماع مع سالم؟", at: now - 4 * D },
@@ -38,7 +38,7 @@ async function seed(owner) {
     ...after(70, now - 6 * D),
   ]);
   owner.engine.seedKey(WA_GROUP_KEY, [{ role: "user", text: "اجتماع المجموعة السرية", at: now - 10 * 60_000 }]); // must never be found nor opened
-  owner.shim.readAll();
+  await owner.b6.readAll();
   return tid;
 }
 const searchBtn = (page) => page.getByRole("button", { name: "بحث في كل المحادثات" });
@@ -57,8 +57,8 @@ const chip = (page, name, i = 0) => page.locator("dialog[open] button.gs-chip", 
 
 test("capability off (search_v2 absent): today's dialog and list — no «في المحادثات», no «بحث في كل المحادثات», the old wording", async ({ owner, page }) => {
   const tid = await owner.api.thread("قديم", historyRows(2));
-  const s0 = owner.shim.state.searches.length;
-  owner.shim.state.caps.search_v2 = false;
+  const s0 = owner.b6.state.searches.length;
+  await owner.b6.setCaps({ search_v2: false });
   try {
     await openChat(page, owner.web, tid);
     await page.getByRole("button", { name: "المحادثات والأرشيف" }).click();
@@ -70,8 +70,8 @@ test("capability off (search_v2 absent): today's dialog and list — no «في �
     await expect(dlg.getByRole("combobox", { name: "بحث شامل" })).toBeVisible();
     await expect(dlg.getByRole("button", { name: "في المحادثات" })).toHaveCount(0);
     await expect(dlg).toContainText("البحث يشمل بيانات هذا الجهاز فقط.");
-    expect(owner.shim.state.searches.length).toBe(s0);
-  } finally { owner.shim.state.caps.search_v2 = true; }
+    expect(owner.b6.state.searches.length).toBe(s0);
+  } finally { await owner.b6.setCaps({}); }
 });
 
 test("with search_v2 the app dialog has two modes and the server mode never says «هذا الجهاز فقط»", async ({ owner, page }) => {

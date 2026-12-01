@@ -1,5 +1,5 @@
 // B6-2 / B6-4 (W): live sync across TWO devices of the same owner, on the real B4 stack (real API, real BFF, fake engine) with the B6 test
-// double in front of the API (e2e/b6-shim.mjs). Two browser contexts = two sessions = two devices.
+// double in front of the API (e2e/b6-shim.mjs), or the REAL chain with BASHT_ENGINE_DIR (fixtures.mjs b6Control). Two browser contexts = two sessions = two devices.
 //   · a message answered on A appears on B within the poll window, once, without a reload
 //   · unread appears on B (a dot), clears when B opens the conversation, and A sees it read at its next refresh
 //   · a hidden tab stops polling; coming back re-reads and continues
@@ -15,6 +15,7 @@ async function secondDevice(browser, owner, testInfo) {
   const ctx = await browser.newContext({ viewport: u.viewport, userAgent: u.userAgent, deviceScaleFactor: u.deviceScaleFactor, isMobile: u.isMobile, hasTouch: u.hasTouch,
     locale: u.locale, timezoneId: u.timezoneId, reducedMotion: u.reducedMotion });
   const headers = { origin: owner.web, "sec-fetch-site": "same-origin" };
+  owner.b6.watch(ctx);
   const r = await ctx.request.post(`${owner.web}/api/auth/login/code`, { headers, data: { code: owner.stack.ownerCode, remember: true } });
   if (r.status() !== 200) throw new Error(`login ${r.status()}`);
   await plainHttpCookies(ctx);
@@ -35,7 +36,7 @@ const polling = (engine, since) => expect.poll(() => longPolls(engine).length, {
 
 test("a message answered on A appears on B within the poll window — once, without a reload", async ({ owner, page, browser }, testInfo) => {
   const tid = await owner.api.thread("مشاركة بين الجهازين", historyRows(4));
-  owner.shim.readAll();
+  await owner.b6.readAll();
   await openChat(page, owner.web, tid);
   const b = await secondDevice(browser, owner, testInfo);
   try {
@@ -72,7 +73,7 @@ test("a message answered on A appears on B within the poll window — once, with
 
 test("reading position: a reply that arrives while B is reading older messages does not move B's scroll", async ({ owner, page, browser }, testInfo) => {
   const tid = await owner.api.thread("موضع القراءة", historyRows(40));
-  owner.shim.readAll();
+  await owner.b6.readAll();
   await openChat(page, owner.web, tid);
   const b = await secondDevice(browser, owner, testInfo);
   try {
@@ -98,7 +99,7 @@ test("reading position: a reply that arrives while B is reading older messages d
 
 test("a new engine run (epoch) re-reads the screen: a change made while the feed was restarting still shows up", async ({ owner, page }) => {
   const tid = await owner.api.thread("إعادة تشغيل", historyRows(2));
-  owner.shim.readAll();
+  await owner.b6.readAll();
   const m = mark(owner.engine);
   await openChat(page, owner.web, tid);
   await polling(owner.engine, m);

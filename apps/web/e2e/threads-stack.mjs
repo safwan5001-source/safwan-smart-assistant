@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { startFakeEngine } from "./fake-engine.mjs";
+import { startChainEngine } from "./chain-engine.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const root = join(here, "..", "..", "..");
@@ -27,8 +28,11 @@ async function waitHttp(url, label, ms = 60_000) {
 }
 
 /** `rich` (B5): the fake engine's rich mode (fake-engine.mjs). `b6` (B6): the readable conversations in the fake engine + the B6 API test double
- *  (b6-shim.mjs: capabilities, unread, search v2) between the BFF and the real API. `webEnv`: extra environment for `next start` (non-secret). */
-export async function startThreadsStack({ dsn, threads = true, apiThreads = true, rich = false, b6 = false, webEnv: extraWebEnv = {} }) {
+ *  (b6-shim.mjs: capabilities, unread, search v2) between the BFF and the real API. `webEnv`: extra environment for `next start` (non-secret).
+ *  `chain` (B6-4, wins over `b6`): NO test double at all. The engine is the REAL bridge (chain-engine.mjs, from `engineDir` / BASHT_ENGINE_DIR) in front of a fake
+ *  gateway, the API carries the B6 flags (`flags`: BASHT_READ_STATE / BASHT_SEARCH_V2 / BASHT_SYNC, on unless a test says otherwise) and the BFF talks to the API directly.
+ *  `apiEnv`: extra (non-secret) environment of the API process, also kept over restartApi. */
+export async function startThreadsStack({ dsn, threads = true, apiThreads = true, rich = false, b6 = false, chain = false, engineDir, flags = {}, apiEnv: extraApiEnv = {}, apiLogLevel = "warning", webEnv: extraWebEnv = {} }) {
   if (!existsSync(join(here, "..", ".next", "BUILD_ID"))) throw new Error("run `pnpm build:web` first");
   const py = process.env.PYTHON ?? join(root, "services", "api", ".venv", "bin", "python");
   const children = [], cleanups = [];
@@ -52,30 +56,34 @@ export async function startThreadsStack({ dsn, threads = true, apiThreads = true
 
   // ── the fake engine ──
   const TOKEN = secret(), SERVICE_SECRET = secret(), OWNER_CODE = secret() + "-Owner-Code-0123456789";
-  const engine = await startFakeEngine({ certDir: tmp, token: TOKEN, threads, rich, extraSessions: b6 });
+  const engine = chain ? await startChainEngine({ certDir: tmp, token: TOKEN, threads, engineDir }) : await startFakeEngine({ certDir: tmp, token: TOKEN, threads, rich, extraSessions: b6 });
   cleanups.push(() => engine.stop());
 
   // ── API: development mode (memory nonce store), runtime role, owner login, flag on; no proxy variables at all ──
   const apiPort = await freePort();
   const apiEnv = { PATH: process.env.PATH, HOME: process.env.HOME, APP_ENV: "development", SERVICE_NONCE_STORE: "memory", SERVICE_AUTH_SECRET: SERVICE_SECRET,
     APP_DATABASE_URL: runtimeDsn, OWNER_ACCESS_CODE: OWNER_CODE, BASHT_CORE_URL: engine.url, BASHT_APP_TOKEN: TOKEN, SSL_CERT_FILE: engine.caFile,
-    ...(apiThreads ? { BASHT_THREADS: "on" } : {}) };
-  const startApi = (env) => start("api", py, ["-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", String(apiPort), "--log-level", "warning"], { cwd: join(root, "services", "api"), env });
+    ...(apiThreads ? { BASHT_THREADS: "on" } : {}),
+    ...(chain && apiThreads ? { BASHT_READ_STATE: "on", BASHT_SEARCH_V2: "on", BASHT_SYNC: "on" } : {}), ...extraApiEnv };
+  for (const [k, v] of Object.entries(flags)) { if (v === false || v === "off") delete apiEnv[k]; else apiEnv[k] = v === true ? "on" : v; }
+  const startApi = (env) => start("api", py, ["-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", String(apiPort), "--log-level", apiLogLevel], { cwd: join(root, "services", "api"), env });
   let apiProc = startApi(apiEnv);
   const api = `http://127.0.0.1:${apiPort}`;
   await waitHttp(`${api}/health`, "API");
-  /** Restarts the API with the flag on or off (a rollback of BASHT_THREADS), same database and secrets. */
-  const restartApi = async ({ threads: on }) => {
-    apiProc.kill("SIGTERM");
-    await new Promise((r) => apiProc.once("exit", r));
-    const env = { ...apiEnv }; if (on) env.BASHT_THREADS = "on"; else delete env.BASHT_THREADS;
+  /** Restarts the API with the flag on or off (a rollback of BASHT_THREADS), same database and secrets. `env`: variables to set (a value of null removes it):
+   *  `restartApi({ env: { BASHT_SEARCH_V2: null } })` is the search flag rolled back. The change stays for the next restarts. */
+  const restartApi = async ({ threads: on = apiEnv.BASHT_THREADS === "on", env: change = {} } = {}) => {
+    if (apiProc.exitCode === null && apiProc.signalCode === null) { apiProc.kill("SIGTERM"); await new Promise((r) => apiProc.once("exit", r)); } // (already gone: a test killed it)
+    for (const [k, v] of Object.entries(change)) { if (v === null) delete apiEnv[k]; else apiEnv[k] = v; }
+    if (on) apiEnv.BASHT_THREADS = "on"; else delete apiEnv.BASHT_THREADS;
+    const env = { ...apiEnv };
     apiProc = startApi(env);
     await waitHttp(`${api}/health`, "API (restarted)");
   };
 
   // ── B6: the test double of the API's new routes sits in front of the real API ──
   let shim = null;
-  if (b6) {
+  if (b6 && !chain) {
     const { startB6Shim } = await import("./b6-shim.mjs");
     shim = await startB6Shim({ api, engine });
     cleanups.push(() => shim.stop());
@@ -100,5 +108,7 @@ export async function startThreadsStack({ dsn, threads = true, apiThreads = true
     await tick(300);
     for (const f of cleanups.reverse()) { try { await f(); } catch { /* best effort */ } }
   };
-  return { web, api, engine, shim, login, sql, restartApi, ownerCode: OWNER_CODE, logs: () => Object.fromEntries(children.map((c) => [c.label, c.logOf().slice(-4000)])), stop };
+  /** every captured process log, whole (the chain's no-leak check greps these for planted markers) */
+  const fullLogs = () => Object.fromEntries(children.map((c) => [c.label, c.logOf()]));
+  return { web, api, engine, shim, chain, ownerDsn, runtimeDsn, apiPid: () => apiProc.pid, fullLogs, login, sql, restartApi, ownerCode: OWNER_CODE, logs: () => Object.fromEntries(children.map((c) => [c.label, c.logOf().slice(-4000)])), stop };
 }

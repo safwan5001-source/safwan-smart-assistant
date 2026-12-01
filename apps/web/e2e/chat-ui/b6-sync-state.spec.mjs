@@ -1,5 +1,5 @@
 // B6-2 / B6-4 (W): live sync across TWO devices of the same owner, on the real B4 stack (real API, real BFF, fake engine) with the B6 test
-// double in front of the API (e2e/b6-shim.mjs). Two browser contexts = two sessions = two devices.
+// double in front of the API (e2e/b6-shim.mjs), or the REAL chain with BASHT_ENGINE_DIR (fixtures.mjs b6Control). Two browser contexts = two sessions = two devices.
 //   · a message answered on A appears on B within the poll window, once, without a reload
 //   · unread appears on B (a dot), clears when B opens the conversation, and A sees it read at its next refresh
 //   · a hidden tab stops polling; coming back re-reads and continues
@@ -15,6 +15,7 @@ async function secondDevice(browser, owner, testInfo) {
   const ctx = await browser.newContext({ viewport: u.viewport, userAgent: u.userAgent, deviceScaleFactor: u.deviceScaleFactor, isMobile: u.isMobile, hasTouch: u.hasTouch,
     locale: u.locale, timezoneId: u.timezoneId, reducedMotion: u.reducedMotion });
   const headers = { origin: owner.web, "sec-fetch-site": "same-origin" };
+  owner.b6.watch(ctx);
   const r = await ctx.request.post(`${owner.web}/api/auth/login/code`, { headers, data: { code: owner.stack.ownerCode, remember: true } });
   if (r.status() !== 200) throw new Error(`login ${r.status()}`);
   await plainHttpCookies(ctx);
@@ -36,7 +37,7 @@ const polling = (engine, since) => expect.poll(() => longPolls(engine).length, {
 test("unread: appears on B when A's reply lands in another conversation, clears at once when B opens it, A sees it read at its next refresh", async ({ owner, page, browser }, testInfo) => {
   const t1 = await owner.api.thread("الأولى", historyRows(2));
   const t2 = await owner.api.thread("الثانية", historyRows(2));
-  owner.shim.readAll();
+  await owner.b6.readAll();
   await openChat(page, owner.web, t1);
   const b = await secondDevice(browser, owner, testInfo);
   try {
@@ -68,14 +69,14 @@ test("unread: appears on B when A's reply lands in another conversation, clears 
     expect(await row(b.page, t1).locator("strong").evaluate((e) => Number(getComputedStyle(e).fontWeight))).toBeGreaterThanOrEqual(700);
 
     // B opens it: the dot goes at once (before any answer), threads/read confirms ONCE
-    const reads0 = owner.shim.state.readCalls.length;
+    const reads0 = owner.b6.state.readCalls.length;
     await row(b.page, t1).locator(".thread-open").click();
     await b.page.locator(".chat-head .who-name", { hasText: "الأولى" }).waitFor();
     await sheet(b.page).click();
     await expect(row(b.page, t1)).not.toHaveAttribute("data-unread", "true");
     await b.page.keyboard.press("Escape");
-    await expect.poll(() => owner.shim.state.readCalls.length - reads0).toBe(1);
-    expect(owner.shim.state.readCalls.at(-1).tid).toBe(t1);
+    await expect.poll(() => owner.b6.state.readCalls.length - reads0).toBe(1);
+    expect(owner.b6.state.readCalls.at(-1).tid).toBe(t1);
 
     // A has not looked since: its list still says unread until it refreshes (focus / visible / any conversation event) — then it is read.
     // (the list re-reads on focus at most every 1.5 s: coming back to the page is tried a few times, as a person would)
@@ -95,7 +96,7 @@ test("unread: appears on B when A's reply lands in another conversation, clears 
 
 test("a hidden tab stops polling (the request in flight is dropped); coming back re-reads the conversation and polls again", async ({ owner, page, browser }, testInfo) => {
   const tid = await owner.api.thread("مخفي", historyRows(2));
-  owner.shim.readAll();
+  await owner.b6.readAll();
   await openChat(page, owner.web, tid);
   const b = await secondDevice(browser, owner, testInfo);
   try {
@@ -125,7 +126,7 @@ test("a hidden tab stops polling (the request in flight is dropped); coming back
 
 test("a second concurrent poll of one device gets 429 busy, and the page handles it quietly", async ({ owner, page, context }) => {
   const tid = await owner.api.thread("مشغول", historyRows(2));
-  owner.shim.readAll();
+  await owner.b6.readAll();
   const m = mark(owner.engine);
   await openChat(page, owner.web, tid);
   await polling(owner.engine, m);
@@ -154,19 +155,19 @@ test("a second concurrent poll of one device gets 429 busy, and the page handles
 
 test("the capability off (sync_v1 and read_state absent): no poll, no dot — the screen is what it was", async ({ owner, page }) => {
   const tid = await owner.api.thread("بلا مزامنة", historyRows(2));
-  owner.shim.state.caps.sync_v1 = false; owner.shim.state.caps.read_state = false; owner.shim.state.caps.search_v2 = false;
-  owner.shim.markUnread(tid);
+  await owner.b6.setCaps({ sync_v1: false, read_state: false, search_v2: false });
+  await owner.b6.markUnread(tid);
   const eventRequests = [];
   page.on("request", (r) => { if (r.url().includes("/api/basht/events")) eventRequests.push(r.url()); });
   await tick(800); // (a page of an earlier test may still be closing its poll)
-  const e0 = owner.shim.state.eventCalls, r0 = owner.shim.state.readCalls.length;
+  const e0 = owner.b6.state.eventCalls, r0 = owner.b6.state.readCalls.length;
   await openChat(page, owner.web, tid);
   await tick(3000);
   expect(eventRequests).toEqual([]);
-  expect(owner.shim.state.eventCalls).toBe(e0);
+  expect(owner.b6.state.eventCalls).toBe(e0);
   await page.getByRole("button", { name: "المحادثات والأرشيف" }).click();
   await expect(page.locator("dialog[open] .thread-dot")).toHaveCount(0);
   await expect(page.locator("dialog[open] li.thread-item[data-unread]")).toHaveCount(0);
-  expect(owner.shim.state.readCalls.length).toBe(r0);
-  owner.shim.state.caps.sync_v1 = true; owner.shim.state.caps.read_state = true; owner.shim.state.caps.search_v2 = true;
+  expect(owner.b6.state.readCalls.length).toBe(r0);
+  await owner.b6.setCaps({});
 });

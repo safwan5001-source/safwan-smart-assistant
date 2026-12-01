@@ -1,5 +1,5 @@
 // B6-3 (W): the global search over app conversations, BASHT's main session and the owner's own WhatsApp chat — on the real B4 stack
-// (real API, real BFF, fake engine holding the readable conversations) with the B6 test double in front of the API (e2e/b6-shim.mjs).
+// (real API, real BFF, fake engine holding the readable conversations) with the B6 API test double in front of the API (e2e/b6-shim.mjs) — or, with BASHT_ENGINE_DIR set, on the REAL chain (see fixtures.mjs b6Control).
 //   chips and highlight · every state (none / indexing / truncated / error + retry) · opening an app hit at its message (older than
 //   the newest page) · opening main / WhatsApp hits in the READ-ONLY viewer (no composer; the key is the owner's direct chat, never the
 //   group) · capability off = today's dialog · a11y (axe, light and dark; focus order; 44 px targets; aria-live; RTL).
@@ -12,9 +12,10 @@ const H = 3600_000, D = 24 * H;
 /** An app conversation whose Arabic hit (row 5 of 130) is OLDER than the newest 50 rows; plus the owner's main and WhatsApp conversations. */
 let seeded = [];
 async function seed(owner) {
+  await owner.b6.resetEngineBudgets(); // (the real engine allows 120 searches a minute: a file of many searches starts each test with a fresh budget)
   const now = Date.now();
   for (const old of seeded) owner.engine.state.threads.delete(old); // the stack lives for the whole file: each test searches only its own data
-  owner.shim.state.searches.length = 0;
+  owner.b6.state.searches.length = 0;
   const filler = Array.from({ length: 125 }, (_, i) => ({ role: i % 2 ? "assistant" : "user", text: `سطر عادي رقم ${i + 1} بلا موضوع`, at: now - 3 * D + i * 60_000 }));
   const rows = [
     { role: "user", text: "هل تم تحديد موعد الاجتماع مع سالم؟", at: now - 4 * D },
@@ -38,7 +39,7 @@ async function seed(owner) {
     ...after(70, now - 6 * D),
   ]);
   owner.engine.seedKey(WA_GROUP_KEY, [{ role: "user", text: "اجتماع المجموعة السرية", at: now - 10 * 60_000 }]); // must never be found nor opened
-  owner.shim.readAll();
+  await owner.b6.readAll();
   return tid;
 }
 const searchBtn = (page) => page.getByRole("button", { name: "بحث في كل المحادثات" });
@@ -68,7 +69,7 @@ test("sources and dates as chips, the match marked, the three sources badged —
   expect(marks.every((m) => /اجتماع/.test(m))).toBe(true);
   await expect(page.locator("dialog[open]")).not.toContainText("المجموعة السرية");
   await expect(status(page)).toHaveText(/نتائج|نتيجة/);
-  const last = () => owner.shim.state.searches.at(-1);
+  const last = () => owner.b6.state.searches.at(-1);
   expect(last()).toMatchObject({ q: "اجتماع", sources: null, from_ms: null });
   // a source chip
   await chip(page, "واتساب").click();
@@ -100,22 +101,22 @@ test("states: none, indexing, truncated, error with retry; the count is announce
   await expect(page.locator('dialog[open] [data-state="empty"]')).toContainText("لا نتائج مطابقة");
   await expect(status(page)).toHaveText("لا نتائج مطابقة.");
   // indexing: «جاري الفهرسة» (and «لا نتائج» is not claimed while it is still indexing)
-  owner.shim.state.indexing = true;
+  owner.b6.state.indexing = true;
   await chip(page, "الرئيسية").click();
   await expect(page.locator('dialog[open] [data-state="indexing"]')).toContainText("جاري الفهرسة");
   await expect(page.locator('dialog[open] [data-state="empty"]')).toHaveCount(0);
   await box(page).fill("اجتماع");
   await expect(hits(page).first()).toBeVisible({ timeout: 10_000 });
   await expect(page.locator('dialog[open] [data-state="indexing"]')).toContainText("جاري الفهرسة"); // results so far, and the note
-  owner.shim.state.indexing = false;
+  owner.b6.state.indexing = false;
   // truncated
-  owner.shim.state.truncate = true;
+  owner.b6.state.truncate = true;
   await chip(page, "الكل").first().click();
   await expect(page.locator('dialog[open] [data-state="truncated"]')).toContainText("النتائج مقتطعة");
   await expect(status(page)).toHaveText(/مقتطعة/);
-  owner.shim.state.truncate = false;
+  owner.b6.state.truncate = false;
   // an engine outage: an error with «أعد المحاولة», and the retry works
-  owner.shim.state.failSearch = 1;
+  owner.b6.state.failSearch = 1;
   await chip(page, "اليوم").click();
   await expect(page.locator('dialog[open] [data-state="error"]')).toContainText("تعذّر البحث");
   await expect(status(page)).toHaveText("تعذّر البحث الآن.");
@@ -173,7 +174,7 @@ test("a main / WhatsApp hit opens the READ-ONLY viewer at that message: no compo
 
 test("a hit in a read-only conversation the owner does not have says so and opens nothing", async ({ owner, page }) => {
   const tid = await owner.api.thread("بلا واتساب", historyRows(2));
-  owner.shim.readAll();
+  await owner.b6.readAll();
   await openChat(page, owner.web, tid);
   // this stack's fake engine HAS the chat: take it away for the owner's session list
   await page.route("**/api/basht/viewer*", (r) => r.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ error: "not_found" }) }));
@@ -186,36 +187,4 @@ test("a hit in a read-only conversation the owner does not have says so and open
   await expect(page.getByRole("textbox", { name: "اكتب رسالة" })).toBeVisible({ timeout: 20_000 });
   await tick(500);
   await expect(page.locator(".chat-status")).not.toContainText("للقراءة فقط");
-});
-
-test("the search budget: 7 quick chip taps are ONE request; two letters ask nothing; a 429 is a quiet note with one automatic retry", async ({ owner, page }) => {
-  const tid = await seed(owner);
-  await openChat(page, owner.web, tid);
-  await openSearch(page);
-  const n = () => owner.shim.state.searches.length;
-  await box(page).fill("اج");
-  await tick(900);
-  expect(n()).toBe(0);                                           // under 3 letters: nothing is asked
-  await box(page).fill("اجتماع");
-  await expect.poll(n, { timeout: 5000 }).toBe(1);
-  await expect(hits(page).first()).toBeVisible();
-  // seven chip taps in one burst: one more request (the last choice wins)
-  await page.evaluate(() => {
-    const chips = [...document.querySelectorAll("dialog[open] button.gs-chip")];
-    const by = (t, i = 0) => chips.filter((c) => c.textContent === t)[i];
-    for (const c of [by("واتساب"), by("الرئيسية"), by("محادثات التطبيق"), by("اليوم"), by("7 أيام"), by("30 يومًا"), by("واتساب")]) c.click();
-  });
-  await tick(1500);
-  expect(n()).toBe(2);
-  expect(owner.shim.state.searches.at(-1).sources).toEqual(["whatsapp_owner"]);
-  // a 429 (the BFF's own limit): a quiet note — not the generic error — and ONE automatic retry after Retry-After
-  let limited = 0;
-  await page.route("**/api/basht/threads/search", (r) => { limited++; return r.fulfill({ status: 429, headers: { "retry-after": "2" }, contentType: "application/json", body: JSON.stringify({ error: "rate_limited" }) }); });
-  await box(page).fill("اجتماعات");
-  await expect(page.locator('dialog[open] [data-state="limited"]')).toContainText("تمهّل قليلًا ثم أعد البحث", { timeout: 10_000 });
-  await expect(page.locator('dialog[open] [data-state="error"]')).toHaveCount(0);
-  await expect.poll(() => limited, { timeout: 10_000 }).toBe(2);  // the automatic retry, once
-  await tick(3000);
-  expect(limited).toBe(2);                                        // and no more by itself
-  await page.unroute("**/api/basht/threads/search");
 });

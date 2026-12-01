@@ -17,7 +17,7 @@ async function seed(owner) {
   seeded = [tid];
   const ids = owner.engine.state.threads.get(tid).rows.map((r) => r.id);
   order = new Map(ids.map((id, i) => [id, i + 1]));
-  owner.shim.readAll();
+  await owner.b6.readAll();
   mark = owner.engine.state.calls.length;
   return { tid, ids };
 }
@@ -80,7 +80,7 @@ test("a hit in the middle: scrolling up continues with `earlier`, scrolling down
 
 test("the capability off (history_around absent): the old paging fallback still opens the hit — and `around` is never asked", async ({ owner, page }) => {
   const { tid, ids } = await seed(owner);
-  owner.shim.state.caps.history_around = false;
+  await owner.b6.setCaps({ history_around: false });
   try {
     await page.goto(`${owner.web}/chat?c=${tid}&m=${ids[N - 120]}`); // 120 rows back: inside the fallback's 8 pages
     const target = page.locator("article.bubble.focused");
@@ -88,12 +88,12 @@ test("the capability off (history_around absent): the old paging fallback still 
     await expect(target).toBeInViewport();
     expect(aroundCalls(owner).length).toBe(0);
     expect(beforeCalls(owner).length).toBeGreaterThan(0);
-  } finally { owner.shim.state.caps.history_around = true; }
+  } finally { await owner.b6.setCaps({}); }
 });
 
 test("the capability on but the engine refuses `around`: the same paging fallback opens the hit", async ({ owner, page }) => {
   const { tid, ids } = await seed(owner);
-  owner.engine.state.aroundFails = true;
+  owner.b6.setAroundFails(true);
   try {
     await page.goto(`${owner.web}/chat?c=${tid}&m=${ids[N - 120]}`);
     const target = page.locator("article.bubble.focused");
@@ -101,7 +101,7 @@ test("the capability on but the engine refuses `around`: the same paging fallbac
     await expect(target).toBeInViewport();
     expect(aroundCalls(owner).length).toBeGreaterThan(0);
     expect(beforeCalls(owner).length).toBeGreaterThan(0);
-  } finally { owner.engine.state.aroundFails = false; }
+  } finally { owner.b6.setAroundFails(false); }
 });
 
 test("a hit that is no longer in the conversation says so and changes nothing", async ({ owner, page }) => {

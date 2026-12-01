@@ -22,7 +22,7 @@ assumed, so the API (A) and engine (E) packages can confirm or correct it at mer
 4. **Which route classes the budget.** `POST events`, `POST threads/search`, `POST threads/read` and the POST form of the legacy `search` are
    counted in the door's READ budget (240/min), not the 30/min WRITE budget that guards sends; `events` has its own limits on top
    (one concurrent long poll per device = one session cookie → 429 `busy`; ≤ 6 polls/min/device → 429 `rate_limited`).
-5. **`unread` semantics the UI relies on.** `unread = last_activity_at > last_read_at`, where `last_activity_at` **must advance when the
+5. **`unread` semantics the UI relies on.** *(B6-4: confirmed WRONG on the real API and fixed there: `last_activity_at` did not advance when a reply landed with no page polling the run; it now advances from the `chat.final` / `chat.error` the feed carries — see BASHT-B6-API.md §2.)* `unread = last_activity_at > last_read_at`, where `last_activity_at` **must advance when the
    assistant's reply lands** (not only when the owner sends). If the API only bumps it on send, a reply that arrives on another device
    would not show as unread. (A: please confirm / test.) Observed on the current API (e2e): `last_activity_at` is also bumped when a
    device READS a finished run's result (a second or so after the reply, with no feed event). A device that already shows the
@@ -57,7 +57,7 @@ assumed, so the API (A) and engine (E) packages can confirm or correct it at mer
 10. **Read-only viewer key.** The browser never names an engine key. A hit's `source` (`main` | `whatsapp_owner`) is turned into a key by
     the web from the owner's own readable list (`GET /api/basht/sessions`): `main` = exactly `agent:main:main`; WhatsApp = the newest
     non-writable session whose channel is WhatsApp and whose key is not a group. If the list does not hold it, nothing opens.
-11. **Test double in the web e2e (until the API ships B6).** `apps/web/e2e/b6-shim.mjs` stands between the BFF and the REAL API in the
+11. **Test double in the web e2e (until the API ships B6).** *(B6-4: the API ships B6 now and `apps/web/e2e/chain-engine.mjs` runs the engine's REAL bridge behind it; the `b6-*` specs run on that chain whenever `BASHT_ENGINE_DIR` is set. The shim stays ONLY as the fallback of the repository's own CI, which has no checkout of the engine repository — see `docs/verification/b6/README.md`.)* `apps/web/e2e/b6-shim.mjs` stands between the BFF and the REAL API in the
     chat-ui stack and answers only the new contract routes (capabilities, `unread`/`last_read_at` on the list, `threads/read`,
     `threads/search` v2); everything else, including the `events` long poll, is the real API relaying the fake engine (whose `/events` is now
     a real long poll, with `eng.emit`, `eng.restartFeed(epoch)` and readable conversations incl. a WhatsApp GROUP that must never be found).

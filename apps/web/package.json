@@ -11,6 +11,8 @@
     "test": "vitest run",
     "test:e2e:notify": "node e2e/notifications.e2e.mjs",
     "test:e2e:chat-ui": "playwright test -c e2e/chat-ui/playwright.config.mjs",
+    "test:e2e:chain": "bash e2e/chain/run.sh",
+    "chain:resource": "node e2e/chain/resource.mjs all",
     "perf:chat-ui": "node e2e/chat-ui/perf.mjs"
   },
   "dependencies": {
