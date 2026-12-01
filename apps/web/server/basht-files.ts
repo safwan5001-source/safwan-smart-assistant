@@ -15,7 +15,6 @@ import "server-only";
  */
 import { createHash } from "node:crypto";
 import { downloadBackend as realDownload, uploadBackend as realUpload } from "./backend";
-import { fileBodyHash } from "./service-signature";
 import type { Deps } from "./basht-chat";
 import { b7Caps, parseEngineStatus } from "@/lib/engine-status";
 import { decodeFileName, FILE_DEFAULTS, isFileId, isFileKind, isUploadCode, KIND_MIME, LIST_CURSOR, parseExtractWire, parseLibraryPage, parseServerFile } from "@/lib/basht-files";
@@ -27,7 +26,12 @@ export const MAX_UPLOAD_BYTES = FILE_DEFAULTS.maxFileBytes;
 export const MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024;
 /** Uploads streaming through THIS process at once (memory/sockets bound, independent of the per-owner rate limit). */
 export const MAX_CONCURRENT_UPLOADS = 3;
-export const UPLOAD_TIMEOUT_MS = 120_000;
+/** The API waits up to 120 s for the body and then up to 140 s for the engine (an Office extraction): 280 s in all. */
+export const UPLOAD_TIMEOUT_MS = 280_000;
+/** How long an unwanted rest of a body is drained (read and dropped) before the early answer goes back. */
+const DRAIN_MS = 60_000;
+/** The header the BROWSER declares the file's sha256 in (WebCrypto); the BFF passes it to the API as the signed x-svc-content-sha256. */
+export const BROWSER_SHA_HEADER = "x-content-sha256";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const SHA = /^[0-9a-f]{64}$/;
 const TID = /^(?:legacy|[0-9a-f]{32})$/;
@@ -39,11 +43,14 @@ const obj = (v: unknown): Record<string, unknown> => (v && typeof v === "object"
 
 /** The status each upload refusal of the closed list (CONTRACT §2.2) reaches the browser with. */
 export const UPLOAD_STATUS: Record<string, number> = {
-  unsupported_type: 415, empty: 400, too_large: 413, macro_rejected: 422, encrypted: 422, corrupt: 422, unsafe: 422, busy: 503, quota: 429,
-  storage: 503, rate_limited: 429, engine_unavailable: 503, files_unavailable: 404, bad_request: 400, hash_mismatch: 400,
+  unsupported_type: 415, empty: 400, too_large: 413, macro_rejected: 422, encrypted: 422, corrupt: 422, unsafe: 422, busy: 429, quota: 429,
+  storage: 507, rate_limited: 429, engine_unavailable: 503, files_unavailable: 404, bad_request: 400, length_required: 411, digest_mismatch: 400,
+  length_mismatch: 400, bad_name: 400, ambiguous_length: 400, incomplete: 400, request_timeout: 408, conflict: 409, basht_unavailable: 503,
 };
+/** `reason`s of an upload refusal the browser may see (the API's closed list: unsupported_type's kind of content, conflict's deleted…). */
+const UPLOAD_REASONS = new Set(["image", "archive", "markup", "binary", "legacy_office", "mismatch", "deleted", "file_too_large", "bad_idempotency_key", "bad_name"]);
 /** List/delete/download refusals the browser may see as they are. */
-const OTHER_CODES: Record<string, number> = { not_found: 404, gone: 410, bad_request: 400, rate_limited: 429, owner_session_required: 403, files_unavailable: 404 };
+const OTHER_CODES: Record<string, number> = { not_found: 404, gone: 404, bad_request: 400, rate_limited: 429, owner_session_required: 403, files_unavailable: 404 };
 
 export type FilesDeps = Deps & { fetchImpl?: typeof fetch; uploadBackend?: typeof realUpload; downloadBackend?: typeof realDownload };
 export type FilesCtx = { deps: FilesDeps; account: string | null; readJsonCapped: (req: Request, max: number) => Promise<Record<string, unknown> | undefined>; signal?: AbortSignal };
@@ -71,8 +78,10 @@ const shut = (ctx: FilesCtx) => { cap = { on: false, at: ctx.deps.now() }; };
 
 // ── upload ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 let uploading = 0;
+/** Seconds to wait: the API's `retry_after_ms` (milliseconds), else `retry_after` / `retryAfter` (seconds). */
 const retryAfterOf = (d: Record<string, unknown>): number | null => {
-  const v = d.retry_after ?? d.retryAfter;
+  const ms = d.retry_after_ms;
+  const v = typeof ms === "number" ? ms / 1000 : d.retry_after ?? d.retryAfter;
   return typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.min(3600, Math.ceil(v)) : null;
 };
 
@@ -80,55 +89,73 @@ async function upload(req: Request, ctx: FilesCtx): Promise<Response> {
   const type = (req.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
   if (type !== "application/octet-stream") return err("bad_request", 400);
   const lenRaw = req.headers.get("content-length");
-  if (lenRaw === null || !/^\d{1,10}$/.test(lenRaw)) return err("bad_request", 411);
+  if (lenRaw === null || !/^\d{1,10}$/.test(lenRaw)) return err("length_required", 411);
   const size = Number(lenRaw);
   if (size === 0) return err("empty", 400);
   if (size > MAX_UPLOAD_BYTES) return err("too_large", 413);
   const idem = (req.headers.get("idempotency-key") ?? "").toLowerCase();
   const nameHeader = req.headers.get("x-file-name") ?? "";
-  const sha = (req.headers.get("x-content-sha256") ?? "").toLowerCase();
-  if (!UUID.test(idem) || !SHA.test(sha) || decodeFileName(nameHeader) === null) return err("bad_request", 400);
+  const sha = (req.headers.get(BROWSER_SHA_HEADER) ?? "").toLowerCase();
+  if (!UUID.test(idem) || !SHA.test(sha)) return err("bad_request", 400);
+  if (decodeFileName(nameHeader) === null) return err("bad_name", 400);
   if (!req.body) return err("empty", 400);
-  if (uploading >= MAX_CONCURRENT_UPLOADS) return err("rate_limited", 429, { retryAfter: 5 }, { "Retry-After": "5" });
+  if (uploading >= MAX_CONCURRENT_UPLOADS) return err("busy", 429, { retryAfter: 5 }, { "Retry-After": "5" });
 
   uploading++;
-  // the bytes pass through as they arrive: counted and hashed on the way. Too many bytes, too few, or another hash than the one the
-  // browser declared (and the signature binds) and the upstream body is ERRORED before it ends: the API never sees a complete file.
+  // The bytes pass through as they arrive, counted and hashed on the way (the API checks them against the signed sha256 again and holds
+  // its last chunk back from the engine). Too many bytes, too few, or another hash than the declared one and the upstream body is ERRORED
+  // before it ends: the API never sees a complete file. Our own reader is kept, so a body the API did not want (it may answer EARLY: a
+  // retry, a refusal, busy) is drained here — read and dropped, never kept — and the browser then gets that answer cleanly.
+  const reader = req.body.getReader();
   let total = 0;
-  let broken: "too_large" | "hash_mismatch" | null = null;
+  let broken: "length_mismatch" | "digest_mismatch" | null = null;
   const hash = createHash("sha256");
-  const meter = new TransformStream<Uint8Array, Uint8Array>({
-    transform(chunk, controller) {
-      total += chunk.byteLength;
-      if (total > size) { broken = "too_large"; controller.error(new Error("body longer than declared")); return; }
-      hash.update(chunk);
-      controller.enqueue(chunk);
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          if (total !== size) { broken = "length_mismatch"; controller.error(new Error("body shorter than declared")); return; }
+          if (hash.digest("hex") !== sha) { broken = "digest_mismatch"; controller.error(new Error("body does not match its declared hash")); return; }
+          controller.close(); return;
+        }
+        total += value.byteLength;
+        if (total > size) { broken = "length_mismatch"; controller.error(new Error("body longer than declared")); return; }
+        hash.update(value);
+        controller.enqueue(value);
+      } catch (e) { controller.error(e); }
     },
-    flush(controller) {
-      if (total !== size || hash.digest("hex") !== sha) { broken = "hash_mismatch"; controller.error(new Error("body does not match its declaration")); }
-    },
+    cancel() { /* the upstream call stopped reading (an early answer): the rest is drained below */ },
   });
+  const drain = async () => {
+    const until = Date.now() + DRAIN_MS;
+    try { for (let seen = total; seen <= size && Date.now() < until;) { const { done, value } = await reader.read(); if (done) break; seen += value.byteLength; } }
+    catch { /* the browser went away */ }
+    finally { await reader.cancel().catch(() => {}); }
+  };
   try {
     const r = await (ctx.deps.uploadBackend ?? realUpload)({
-      path: API, body: req.body.pipeThrough(meter), size, bodyHash: fileBodyHash({ sha256: sha, size, idem, name: nameHeader }),
-      headers: { "idempotency-key": idem, "x-file-name": nameHeader, "x-content-sha256": sha },
+      path: API, body, size, contentSha256: sha, headers: { "idempotency-key": idem, "x-file-name": nameHeader },
       account: ctx.account, timeoutMs: UPLOAD_TIMEOUT_MS, maxBytes: 16 * 1024, signal: ctx.signal, env: ctx.deps.env, fetchImpl: ctx.deps.fetchImpl, now: ctx.deps.now,
     });
-    if (broken) return err(broken, broken === "too_large" ? 413 : 400);
-    if (ctx.signal?.aborted) return err("bad_request", 400); // the browser went away: nobody reads this answer
+    if (ctx.signal?.aborted) return err("incomplete", 400); // the browser went away: nobody reads this answer
+    if (broken) { await drain(); return err(broken, broken === "length_mismatch" && total > size ? 413 : 400); }
     if (r.kind === "ok" && (r.status === 200 || r.status === 201)) {
+      await drain(); // (a retry of a stored file is answered before its body is read)
       const j = obj(r.json);
       const file = parseServerFile(j.file ?? j);
       if (!file) return err("unavailable", 502);
-      return json({ file, extract: parseExtractWire(j.extract ?? obj(j.file).extract) }, 201);
+      return json({ file, extract: parseExtractWire(j.extract ?? obj(j.file).extract), ...(j.existing === true ? { existing: true } : {}) }, r.status === 200 ? 200 : 201);
     }
+    await drain();
     if (r.kind === "ok") {
       const j = obj(r.json), d = obj(j.detail);
       const code = typeof d.code === "string" ? d.code : typeof j.error === "string" ? j.error : "";
       if (r.status === 404 && (!code || code === "not_found" || code === "files_unavailable")) { shut(ctx); return err("files_unavailable", 404); }
+      const reason = typeof d.reason === "string" && UPLOAD_REASONS.has(d.reason) ? d.reason : null;
       if (isUploadCode(code) && UPLOAD_STATUS[code]) {
         const ra = retryAfterOf(d);
-        return err(code, UPLOAD_STATUS[code], ra ? { retryAfter: ra } : {}, ra ? { "Retry-After": String(ra) } : {});
+        return err(code, UPLOAD_STATUS[code], { ...(ra ? { retryAfter: ra } : {}), ...(reason ? { reason } : {}) }, ra ? { "Retry-After": String(ra) } : {});
       }
       if (r.status === 413) return err("too_large", 413);
       if (r.status === 429) return err("rate_limited", 429);
@@ -171,7 +198,6 @@ async function download(id: string, ctx: FilesCtx): Promise<Response> {
     const s = OTHER_CODES[r.code];
     if (s) return err(r.code, s);
     if (r.status === 404) return err("not_found", 404);
-    if (r.status === 410) return err("gone", 410);
     if (r.status === 413) return err("too_large", 413);
     if (r.status === 429) return err("rate_limited", 429);
   }
@@ -217,12 +243,12 @@ export async function handleBashtFiles(req: Request, route: string, ctx: FilesCt
     const limit = d.limit === undefined ? 30 : d.limit;
     if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > 50) return err("bad_request", 400);
     body.limit = limit;
-    return relay(ctx, "list", body, (j) => parseLibraryPage(j));
+    return relay(ctx, "list", body, (j) => parseLibraryPage(j)); // (+ the API's quota on the first page, as usedBytes / dailyBytes)
   }
   if (rest === "delete") {
     const d = await ctx.readJsonCapped(req, 1024);
     if (!d || !isFileId(d.id)) return err("bad_request", 400);
-    return relay(ctx, "delete", { id: d.id }, (j) => ({ deleted: j.deleted !== false }));
+    return relay(ctx, "delete", { id: d.id }, (j) => ({ deleted: j.deleted !== false, ...(j.engine_deleted === false ? { engineDeleted: false } : {}) }));
   }
   return download(rest, ctx);
 }

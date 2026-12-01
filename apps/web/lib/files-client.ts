@@ -1,5 +1,5 @@
 /** B7: the files library through the BFF (POST bodies: a search text never travels in a URL). Answers re-validated (lib/basht-files). */
-import { parseLibraryPage, type Direction, type FileKind, type LibraryFile } from "./basht-files";
+import { parseLibraryPage, type Direction, type FileKind, type LibraryFile, type UploadQuota } from "./basht-files";
 
 export class FilesError extends Error {
   constructor(public code: string, public status: number) { super(code); }
@@ -14,7 +14,7 @@ async function post<T>(path: string, body: unknown, signal?: AbortSignal): Promi
   return j as T;
 }
 export type ListQuery = { q?: string; direction?: Direction; kind?: FileKind; before?: string | null; limit?: number };
-export async function listLibrary(query: ListQuery, signal?: AbortSignal): Promise<{ items: LibraryFile[]; next: string | null }> {
+export async function listLibrary(query: ListQuery, signal?: AbortSignal): Promise<{ items: LibraryFile[]; next: string | null; quota?: UploadQuota }> {
   const body = { limit: query.limit ?? 30, ...(query.q ? { q: query.q } : {}), ...(query.direction ? { direction: query.direction } : {}), ...(query.kind ? { kind: query.kind } : {}),
     ...(query.before ? { before: query.before } : {}) };
   return parseLibraryPage(await post("list", body, signal));

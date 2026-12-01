@@ -88,7 +88,7 @@ export const test = base.extend({
       stackPool.current = null;
       // B6 specs (`b6: true`) run on the REAL chain (real API with the B6 flags -> the real engine bridge -> a fake gateway) whenever BASHT_ENGINE_DIR names an
       // engine checkout; without it they run on the B6 API test double (e2e/b6-shim.mjs) as before. See docs/verification/b6/README.md.
-      const chain = !!stackOptions.b6 && !!engineDirFromEnv();
+      const chain = !!stackOptions.b6 && !stackOptions.b7 && !!engineDirFromEnv();
       stackPool.current = await startThreadsStack({ dsn, rich: true, ...stackOptions, ...(chain ? { chain: true, engineDir: engineDirFromEnv() } : {}) });
       stackPool.file = testInfo.file;
     }

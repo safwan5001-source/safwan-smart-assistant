@@ -25,7 +25,18 @@ export function watchFilesCap(onChange: (c: FilesCap) => void): () => void {
   return () => { dead = true; unsub(); };
 }
 
-/** The search dialog → /files «مع باشت» hand-off of a name to look for: in memory (never in a URL, which would reach access logs). */
+/** The search dialog → /files «مع باشت» hand-off of a name to look for: in memory, and in this tab's sessionStorage for the one
+ *  navigation (closing the dialog steps the history back, which may turn the next navigation into a full load); read ONCE and removed.
+ *  Never in a URL (it would reach access logs). */
 let pending: string | null = null;
-export const handOffFilesQuery = (q: string) => { pending = q.slice(0, 100); };
-export const takeFilesQuery = (): string | null => { const q = pending; pending = null; return q; };
+const KEY = "basht-files-handoff";
+export const handOffFilesQuery = (q: string) => {
+  pending = q.slice(0, 100);
+  try { sessionStorage.setItem(KEY, pending); } catch { /* memory only */ }
+};
+/** Read without removing (a render may be thrown away and done again: suspense); `clearFilesQuery` once the screen is mounted. */
+export const peekFilesQuery = (): string | null => {
+  if (pending !== null) return pending;
+  try { return sessionStorage.getItem(KEY); } catch { return null; }
+};
+export const clearFilesQuery = () => { pending = null; try { sessionStorage.removeItem(KEY); } catch { /* none */ } };

@@ -10,7 +10,7 @@ import { handleBashtChat, resetBashtLimits, type Deps } from "@/server/basht-cha
 import { resetOwnerSessionCache, SESSION_COOKIE, sessionCookieValue } from "@/server/owner-session";
 import { dispositionOf, MAX_UPLOAD_BYTES, resetFilesState } from "@/server/basht-files";
 import { downloadBackend, uploadBackend } from "@/server/backend";
-import { canonical, fileBodyHash } from "@/server/service-signature";
+import { canonical } from "@/server/service-signature";
 import { fileHits, historyRows } from "@/server/basht-threads";
 import { encodeFileName } from "@/lib/basht-files";
 
@@ -78,7 +78,7 @@ beforeEach(() => {
 });
 
 describe("POST /api/basht/files — streamed upload", () => {
-  it("streams the body to the API with the declared headers, signs over fileBodyHash, and answers 201 { file, extract } (codes filtered)", async () => {
+  it("streams the body to the API with the declared headers, signs over the declared sha256 (x-svc-content-sha256), and answers 201 { file, extract } (codes filtered)", async () => {
     const r = await send(upReq(PDF));
     expect(r.status).toBe(201);
     const j = await r.json();
@@ -90,18 +90,18 @@ describe("POST /api/basht/files — streamed upload", () => {
     expect(u.opts.path).toBe("/internal/v1/basht/files");
     expect(u.opts.size).toBe(PDF.byteLength);
     expect(u.opts.account).toBe(ACCOUNT);
-    expect(u.opts.headers).toEqual({ "idempotency-key": IDEM, "x-file-name": encodeFileName("تقرير المبيعات.pdf"), "x-content-sha256": sha(PDF) });
-    expect(u.opts.bodyHash).toBe(fileBodyHash({ sha256: sha(PDF), size: PDF.byteLength, idem: IDEM, name: encodeFileName("تقرير المبيعات.pdf") }));
-    expect(u.opts.timeoutMs).toBe(120_000);
+    expect(u.opts.headers).toEqual({ "idempotency-key": IDEM, "x-file-name": encodeFileName("تقرير المبيعات.pdf") });
+    expect(u.opts.contentSha256).toBe(sha(PDF));
+    expect(u.opts.timeoutMs).toBe(280_000); // 120 s body + 140 s engine on the API side
   });
   it("refuses before reading a byte: no length (411), too large (413), empty, wrong type, bad key / name / hash (400)", async () => {
     const cases: [Record<string, string | null>, number, string][] = [
       [{ "content-type": "application/pdf" }, 400, "bad_request"],
       [{ "content-length": String(MAX_UPLOAD_BYTES + 1) }, 413, "too_large"],
       [{ "idempotency-key": "not-a-uuid" }, 400, "bad_request"],
-      [{ "x-file-name": "%00%01" }, 400, "bad_request"],
-      [{ "x-file-name": "a b" }, 400, "bad_request"],
-      [{ "x-file-name": null }, 400, "bad_request"],
+      [{ "x-file-name": "%00%01" }, 400, "bad_name"],
+      [{ "x-file-name": "a b" }, 400, "bad_name"],
+      [{ "x-file-name": null }, 400, "bad_name"],
       [{ "x-content-sha256": "abc" }, 400, "bad_request"],
     ];
     for (const [over, status, code] of cases) {
@@ -115,15 +115,21 @@ describe("POST /api/basht/files — streamed upload", () => {
   });
   it("a body that does not match its declared hash, or is longer than declared, is ERRORED upstream (the API never gets a whole file)", async () => {
     const r = await send(upReq(PDF, { "x-content-sha256": "f".repeat(64) }));
-    expect([r.status, (await r.json()).error]).toEqual([400, "hash_mismatch"]);
+    expect([r.status, (await r.json()).error]).toEqual([400, "digest_mismatch"]);
     expect(uploads).toHaveLength(0); // the fake API saw the stream fail
   });
   it("maps the API's closed refusal list (with Retry-After) and never passes other text", async () => {
     const cases: [unknown, number, string, string | null][] = [
       [ok(422, { detail: { code: "macro_rejected" } }), 422, "macro_rejected", null],
       [ok(415, { detail: { code: "unsupported_type" } }), 415, "unsupported_type", null],
-      [ok(503, { detail: { code: "busy", retry_after: 7 } }), 503, "busy", "7"],
+      [ok(429, { detail: { code: "busy", retry_after_ms: 2000 } }), 429, "busy", "2"],
       [ok(429, { detail: { code: "quota" } }), 429, "quota", null],
+      [ok(415, { detail: { code: "unsupported_type", reason: "archive" } }), 415, "unsupported_type", null],
+      [ok(400, { detail: { code: "digest_mismatch" } }), 400, "digest_mismatch", null],
+      [ok(408, { detail: { code: "request_timeout" } }), 408, "request_timeout", null],
+      [ok(409, { detail: { code: "conflict", reason: "deleted" } }), 409, "conflict", null],
+      [ok(507, { detail: { code: "storage" } }), 507, "storage", null],
+      [ok(502, { detail: { code: "basht_unavailable" } }), 503, "basht_unavailable", null],
       [ok(400, { detail: { code: "something /etc/passwd" } }), 400, "bad_request", null],
       [ok(500, { detail: { code: "boom" } }), 503, "unavailable", null],
       [{ kind: "unreachable" }, 503, "unavailable", null],
@@ -137,6 +143,16 @@ describe("POST /api/basht/files — streamed upload", () => {
       expect([r.status, j.error, r.headers.get("retry-after")], JSON.stringify(a)).toEqual([status, code, ra]);
       expect(JSON.stringify(j)).not.toMatch(/passwd|boom/);
     }
+  });
+  it("an EARLY answer (a retry of a stored file: 200 existing, before the body is read) still reaches the browser; the rest of the body is drained", async () => {
+    upload.mockImplementationOnce(async () => ok(200, { ...staged, existing: true })); // the API answered without reading
+    const r = await send(upReq(PDF));
+    expect(r.status).toBe(200);
+    const j = await r.json();
+    expect([j.existing, j.file.id]).toEqual([true, FID]);
+    upload.mockImplementationOnce(async () => ok(415, { detail: { code: "unsupported_type", reason: "archive" } }));
+    const r2 = await send(upReq(PDF));
+    expect(await r2.json()).toEqual({ error: "unsupported_type", reason: "archive" });
   });
   it("a 404 from the API (its flag off) shuts the door until the next status read", async () => {
     upAnswer = () => ok(404, { detail: { code: "not_found" } });
@@ -166,7 +182,7 @@ describe("POST /api/basht/files — streamed upload", () => {
     const three = [send(upReq(PDF)), send(upReq(PDF)), send(upReq(PDF))];
     await new Promise((r) => setTimeout(r, 20));
     const fourth = await send(upReq(PDF));
-    expect([fourth.status, (await fourth.json()).error]).toEqual([429, "rate_limited"]);
+    expect([fourth.status, (await fourth.json()).error]).toEqual([429, "busy"]);
     gates.forEach((g) => g());
     expect((await Promise.all(three)).map((r) => r.status)).toEqual([201, 201, 201]);
     upload.mockImplementation(async (o: Up) => { const bytes = await drain(o.body); uploads.push({ opts: o, bytes }); return upAnswer(o, bytes); });
@@ -259,9 +275,19 @@ describe("thread send / history / search with files", () => {
     expect(calls.at(-1)?.body).toEqual({ tid: T1, client_msg_id: K, message: "مرحبا" });
   });
   it("a refusal reason about files reaches the browser (allow-listed)", async () => {
-    answer = () => ok(400, { detail: { code: "bad_request", reason: "file_expired" } });
-    const r = await post(`threads/${T1}/send`, { clientMsgId: K, message: "x", files: [FID] });
-    expect(await r.json()).toEqual({ error: "bad_request", reason: "file_expired" });
+    const cases: [number, Record<string, unknown>, number, Record<string, unknown>][] = [
+      [409, { code: "file_unavailable", reason: "expired" }, 409, { error: "file_unavailable", reason: "expired" }],
+      [409, { code: "file_unavailable", reason: "other_send" }, 409, { error: "file_unavailable", reason: "other_send" }],
+      [404, { code: "file_not_found" }, 404, { error: "file_not_found" }],
+      [400, { code: "bad_request", reason: "duplicate_file" }, 400, { error: "bad_request", reason: "duplicate_file" }],
+      [413, { code: "too_large", reason: "files_too_large" }, 413, { error: "too_large", reason: "files_too_large" }],
+      [409, { code: "file_unavailable", reason: "/etc/x" }, 409, { error: "file_unavailable" }],
+    ];
+    for (const [st, detail, want, body] of cases) {
+      answer = () => ok(st, { detail });
+      const r = await post(`threads/${T1}/send`, { clientMsgId: K, message: "x", files: [FID] });
+      expect([r.status, await r.json()], JSON.stringify(detail)).toEqual([want, body]);
+    }
   });
   it("history: a file row gets fileId + a validated extract; every other row is byte-for-byte what it was", () => {
     const plain = [{ role: "user", text: "x", at: 1, media: [{ kind: "file", name: "doc-1.pdf", ref: "a".repeat(32), mime: "application/pdf", size: 3, available: true }], runId: K },
@@ -305,14 +331,14 @@ describe("the streaming backend calls (real HTTP, a local server)", () => {
       req.on("end", () => { got = { headers: req.headers, bytes: Buffer.concat(body).length, chunks: body.length }; res.writeHead(201, { "content-type": "application/json" }); res.end(JSON.stringify({ id: FID })); });
     }, async (url) => {
       const stream = new ReadableStream<Uint8Array>({ start(c) { for (let i = 0; i < 3; i++) c.enqueue(data.subarray(i * 100_000, (i + 1) * 100_000)); c.close(); } });
-      const bodyHash = fileBodyHash({ sha256: s, size: data.length, idem: IDEM, name: "a.pdf" });
-      const r = await uploadBackend({ path: "/internal/v1/basht/files", body: stream, size: data.length, bodyHash, headers: { "idempotency-key": IDEM, "x-file-name": "a.pdf", "x-content-sha256": s },
+      const bodyHash = s;
+      const r = await uploadBackend({ path: "/internal/v1/basht/files", body: stream, size: data.length, contentSha256: s, headers: { "idempotency-key": IDEM, "x-file-name": "a.pdf" },
         account: ACCOUNT, env: { BACKEND_URL: url, SERVICE_AUTH_SECRET: "k".repeat(48) }, now: () => NOW });
       expect(r).toEqual({ kind: "ok", status: 201, json: { id: FID } });
       expect(got!.bytes).toBe(data.length);
       expect(got!.headers["content-length"]).toBe(String(data.length));
       expect(got!.headers["content-type"]).toBe("application/octet-stream");
-      expect(got!.headers["x-content-sha256"]).toBe(s);
+      expect(got!.headers["x-svc-content-sha256"]).toBe(s);
       const h = got!.headers;
       const expect64 = createHmac("sha256", "k".repeat(48)).update(canonical("POST", "/internal/v1/basht/files", Number(h["x-svc-ts"]), String(h["x-svc-nonce"]), bodyHash, ACCOUNT), "utf8").digest("hex");
       expect(h["x-svc-sig"]).toBe(expect64);
@@ -328,7 +354,7 @@ describe("the streaming backend calls (real HTTP, a local server)", () => {
     }, async (url) => {
       let pushed = 0;
       const stream = new ReadableStream<Uint8Array>({ async pull(c) { await new Promise((r) => setTimeout(r, 10)); if (pushed++ < 20) c.enqueue(new Uint8Array(64 * 1024)); } });
-      const r = await uploadBackend({ path: "/internal/v1/basht/files", body: stream, size: 20 * 64 * 1024, bodyHash: "0".repeat(64), headers: {}, signal: ctl.signal,
+      const r = await uploadBackend({ path: "/internal/v1/basht/files", body: stream, size: 20 * 64 * 1024, contentSha256: "0".repeat(64), headers: {}, signal: ctl.signal,
         env: { BACKEND_URL: url, SERVICE_AUTH_SECRET: "k".repeat(48) } });
       expect(r.kind).toBe("unreachable");
       await new Promise((res) => setTimeout(res, 100));
@@ -337,11 +363,20 @@ describe("the streaming backend calls (real HTTP, a local server)", () => {
     expect(received).toBeGreaterThan(0);
     expect(received).toBeLessThan(20 * 64 * 1024);
   });
+  it("uploadBackend: the API answering EARLY (before the body, then closing) is surfaced, not lost as a transport error", async () => {
+    await withServer((req, _b, res) => { res.writeHead(429, { "content-type": "application/json", connection: "close" }); res.end(JSON.stringify({ detail: { code: "busy", retry_after_ms: 2000 } })); setTimeout(() => req.socket.destroy(), 20); },
+      async (url) => {
+        let pushed = 0;
+        const stream = new ReadableStream<Uint8Array>({ async pull(c) { await new Promise((r) => setTimeout(r, 5)); if (pushed++ < 100) c.enqueue(new Uint8Array(65536)); else c.close(); } });
+        const r = await uploadBackend({ path: "/internal/v1/basht/files", body: stream, size: 100 * 65536, contentSha256: "0".repeat(64), headers: {}, env: { BACKEND_URL: url, SERVICE_AUTH_SECRET: "k".repeat(48) } });
+        expect(r).toEqual({ kind: "ok", status: 429, json: { detail: { code: "busy", retry_after_ms: 2000 } } });
+      });
+  });
   it("uploadBackend: fixed paths and headers only", async () => {
-    const base = { body: new ReadableStream<Uint8Array>(), size: 1, bodyHash: "0".repeat(64), env: { BACKEND_URL: "http://127.0.0.1:9", SERVICE_AUTH_SECRET: "k".repeat(48) } };
+    const base = { body: new ReadableStream<Uint8Array>(), size: 1, contentSha256: "0".repeat(64), env: { BACKEND_URL: "http://127.0.0.1:9", SERVICE_AUTH_SECRET: "k".repeat(48) } };
     await expect(uploadBackend({ ...base, path: "/internal/v1/basht/files?x=1", headers: {} })).rejects.toThrow();
     await expect(uploadBackend({ ...base, path: "/internal/v1/basht/files", headers: { authorization: "x" } })).rejects.toThrow();
-    await expect(uploadBackend({ ...base, path: "/internal/v1/basht/files", headers: {}, bodyHash: "nothex" })).rejects.toThrow();
+    await expect(uploadBackend({ ...base, path: "/internal/v1/basht/files", headers: {}, contentSha256: "nothex" })).rejects.toThrow();
     expect(await uploadBackend({ ...base, path: "/internal/v1/basht/files", headers: {}, env: {} })).toEqual({ kind: "unconfigured" });
   });
   it("downloadBackend: a 200 streams capped; a refusal is the API's fixed code; over the cap is refused", async () => {

@@ -172,17 +172,18 @@ export async function streamBackend(opts: { path: string; body: unknown; account
 
 // ── B7: streamed file bodies (documents to BASHT) ─────────────────────────────────────────────────────────────────────────────
 /** Headers a streamed upload may carry besides the signature (a fixed list; values are checked by the caller). */
-const UPLOAD_HEADERS = new Set(["idempotency-key", "x-file-name", "x-content-sha256"]);
+const UPLOAD_HEADERS = new Set(["idempotency-key", "x-file-name"]);
 
 /**
  * Streaming variant of callBackend for a RAW upload body (B7: one document, ≤ 15 MB). The body is a stream (a web ReadableStream or a
  * node Readable) that is passed through as it arrives — never read whole into memory. Signed over a body hash fixed before the first
- * byte (service-signature fileBodyHash: the declared sha256, length, idempotency key and name header). `Content-Length` is the declared
- * size (the API refuses a body that does not match it). Same fixed /internal/v1/* path, no redirects, a timeout, and the caller's abort
+ * byte: the body's sha256, declared by the browser and checked again here and by the API while the bytes stream, travels in the SIGNED
+ * header `x-svc-content-sha256` (the API's `require_service_call_stream`). `Content-Length` is the declared size. The API may answer
+ * EARLY (an idempotent retry, a refusal, busy) and close: that answer is read and returned like any other. Same fixed /internal/v1/* path, no redirects, a timeout, and the caller's abort
  * (a browser that went away mid-upload) tears the upstream request down at once. The answer is read capped (JSON), as callBackend does.
  */
 export async function uploadBackend(opts: {
-  path: string; body: ReadableStream<Uint8Array> | import("node:stream").Readable; size: number; bodyHash: string; headers: Record<string, string>;
+  path: string; body: ReadableStream<Uint8Array> | import("node:stream").Readable; size: number; contentSha256: string; headers: Record<string, string>;
   account?: string | null; timeoutMs?: number; maxBytes?: number; signal?: AbortSignal; env?: Env; fetchImpl?: typeof fetch; now?: () => number;
 }): Promise<BackendResult> {
   const cfg = readConfig(opts.env);
@@ -192,10 +193,11 @@ export async function uploadBackend(opts: {
   for (const k of Object.keys(opts.headers)) if (!UPLOAD_HEADERS.has(k)) throw new Error("upload header not allowed");
   const url = new URL(cfg.base.href.replace(/\/+$/, "") + opts.path);
   const headers = { accept: "application/json", "content-type": "application/octet-stream", "content-length": String(opts.size), ...opts.headers,
-    ...signedHeaders(cfg.secret, { method: "POST", target: url.pathname + url.search, bodyHash: opts.bodyHash, account: opts.account, now: opts.now }) };
+    "x-svc-content-sha256": opts.contentSha256,
+    ...signedHeaders(cfg.secret, { method: "POST", target: url.pathname + url.search, bodyHash: opts.contentSha256, account: opts.account, now: opts.now }) };
   const body = opts.body instanceof ReadableStream ? opts.body : ((await import("node:stream")).Readable.toWeb(opts.body) as ReadableStream<Uint8Array>);
   const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), opts.timeoutMs ?? 120_000);
+  const timer = setTimeout(() => ctl.abort(), opts.timeoutMs ?? 280_000);
   const onAbort = () => ctl.abort();
   if (opts.signal?.aborted) ctl.abort(); else opts.signal?.addEventListener("abort", onAbort, { once: true });
   try {
@@ -204,8 +206,7 @@ export async function uploadBackend(opts: {
       duplex: "half" } as RequestInit & { duplex: "half" });
     if (res.status >= 300 && res.status < 400) { await discard(res); return { kind: "rejected", status: res.status }; }
     if (res.status === 401 || res.status === 403) { await discard(res); return { kind: "rejected", status: res.status }; }
-    if (res.status >= 500 && res.status !== 503) { await discard(res); return { kind: "unavailable", status: res.status }; }
-    // 4xx, 429 and 503 carry the API's fixed refusal code (busy / quota / engine_unavailable…): read capped, like any JSON answer
+    // every other answer (4xx, 429, 503, 507…) carries the API's fixed refusal code: read capped, like any JSON answer
     const text = await readCapped(res, Math.min(Math.max(opts.maxBytes ?? MAX_RESPONSE_BYTES, 1), MAX_RESPONSE_BYTES_CEILING));
     if (text === null) return { kind: "invalid_response" };
     try { return { kind: "ok", status: res.status, json: text ? JSON.parse(text) : null }; }

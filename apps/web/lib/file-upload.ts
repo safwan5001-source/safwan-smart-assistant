@@ -6,7 +6,7 @@
  * stable Idempotency-Key per file: a retry, or «أكمل الرفع» after the phone slept, sends the same key, and the server answers the same
  * file (CONTRACT §2.2). The answer carries what the extractor read (`extract`), so the warnings are on the chip BEFORE the send.
  *
- * States: hashing → queued → uploading (progress) → processing (bytes sent; the server checks/extracts) → ready | failed | paused.
+ * States: hashing → queued → uploading (progress) → extracting (bytes sent; the server checks / the extractor reads) → ready | failed | paused.
  * `paused`: the connection dropped while the page was hidden or offline (iOS suspends a backgrounded page): the chip offers «أكمل الرفع».
  * Progress is coalesced (one emit per PROGRESS_MS); `summary()` changes only when a phase or the set of files changes, so the screen that
  * holds the composer is not re-rendered by progress (only the chips are).
@@ -14,7 +14,7 @@
 import { encodeFileName, FILE_DEFAULTS, isUploadCode, kindByName, parseUploadAnswer, precheckText, RETRYABLE, sniff, uploadErrorText,
   type Extract, type FileKind, type FileLimits, type PrecheckCode, type ServerFile, type UploadCode } from "./basht-files";
 
-export type UploadPhase = "hashing" | "queued" | "uploading" | "processing" | "ready" | "failed" | "paused";
+export type UploadPhase = "hashing" | "queued" | "uploading" | "extracting" | "ready" | "failed" | "paused";
 export type UploadItem = {
   key: string; name: string; size: number; kind: FileKind; idem: string; phase: UploadPhase; loaded: number;
   error: { code: UploadCode | PrecheckCode; text: string; retryable: boolean } | null;
@@ -46,11 +46,16 @@ export type UploadDeps = {
 export const PROGRESS_MS = 120;
 /** No progress at all for this long while the page is visible: the upload is stuck (a dead connection) and is given up as `paused`. */
 export const STALL_MS = 45_000;
-export const XHR_TIMEOUT_MS = 180_000;
+/** The BFF allows 280 s (the API: 120 s for the body + 140 s for the engine's extraction); the browser a little more. */
+export const XHR_TIMEOUT_MS = 300_000;
 
 export const browserUploadDeps = (): UploadDeps => ({
   xhr: () => new XMLHttpRequest() as unknown as XhrLike,
-  digest: async (b) => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", await b.arrayBuffer())), (x) => x.toString(16).padStart(2, "0")).join(""),
+  digest: async (b) => {
+    // WebCrypto (async: off the main thread in WebKit). Missing outside a secure context or in a very old browser: a clear error, never a guess
+    if (typeof crypto === "undefined" || !crypto.subtle) throw new CryptoUnavailable();
+    return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", await b.arrayBuffer())), (x) => x.toString(16).padStart(2, "0")).join("");
+  },
   head: async (b, n) => new Uint8Array(await b.slice(0, n).arrayBuffer()),
   online: () => typeof navigator === "undefined" || navigator.onLine !== false,
   hidden: () => typeof document !== "undefined" && document.visibilityState === "hidden",
@@ -58,7 +63,10 @@ export const browserUploadDeps = (): UploadDeps => ({
   discard: (id) => { void fetch("/api/basht/files/delete", { method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" }, body: JSON.stringify({ id }) }).catch(() => {}); },
 });
 
-type Entry = UploadItem & { blob: Blob; sha?: string; xhr?: XhrLike; cancelled?: boolean; sawHidden?: boolean; lastProgressAt?: number };
+export class CryptoUnavailable extends Error {}
+type Entry = UploadItem & { blob: Blob; sha?: string; xhr?: XhrLike; cancelled?: boolean; sawHidden?: boolean; lastProgressAt?: number;
+  /** cancelled after its last byte left: the server may well store it — the answer is awaited and that copy discarded */
+  discardOnAnswer?: boolean };
 export type AddResult = { accepted: number; refused: { name: string; text: string }[]; images: File[] };
 
 export function createUploadQueue(deps: UploadDeps) {
@@ -77,16 +85,16 @@ export function createUploadQueue(deps: UploadDeps) {
   const emit = (coarse = true) => {
     items = entries.map(view);
     if (coarse) {
-      const busy = entries.some((e) => e.phase === "hashing" || e.phase === "queued" || e.phase === "uploading" || e.phase === "processing");
+      const busy = entries.some((e) => e.phase === "hashing" || e.phase === "queued" || e.phase === "uploading" || e.phase === "extracting");
       const blocked = entries.some((e) => e.phase === "failed" || e.phase === "paused");
       summary = { count: entries.length, bytes: entries.reduce((n, e) => n + e.size, 0), busy, blocked, ready: entries.filter((e) => e.phase === "ready").length, version: summary.version + 1 };
     }
     subs.forEach((f) => f());
   };
   const progressSoon = () => { if (progressTimer === null) progressTimer = set(() => { progressTimer = null; emit(false); }, PROGRESS_MS); };
-  const fail = (e: Entry, code: UploadCode | PrecheckCode, retryAfter?: number | null) => {
+  const fail = (e: Entry, code: UploadCode | PrecheckCode, retryAfter?: number | null, reason?: string | null) => {
     e.phase = "failed";
-    e.error = { code, text: isUploadCode(code) ? uploadErrorText(code, retryAfter) : precheckText(code as PrecheckCode), retryable: isUploadCode(code) && RETRYABLE.has(code) };
+    e.error = { code, text: isUploadCode(code) ? uploadErrorText(code, retryAfter, reason) : precheckText(code as PrecheckCode), retryable: isUploadCode(code) && RETRYABLE.has(code) };
   };
   const pause = (e: Entry) => { e.phase = "paused"; e.error = { code: "network", text: "توقّف الرفع (انقطع الاتصال أو أُغلق التطبيق).", retryable: true }; };
 
@@ -110,8 +118,9 @@ export function createUploadQueue(deps: UploadDeps) {
 
   async function start(e: Entry): Promise<void> {
     if (!e.sha) {
+      e.phase = "hashing"; emit(); // «يجهّز…»: the sha256 the server checks the bytes against
       try { e.sha = await deps.digest(e.blob); }
-      catch { fail(e, "corrupt"); emit(); return; }
+      catch (x) { fail(e, x instanceof CryptoUnavailable ? "crypto_unavailable" : "corrupt"); emit(); return; }
       if (e.cancelled) return;
     }
     if (!deps.online()) { pause(e); emit(); return; }
@@ -128,11 +137,15 @@ export function createUploadQueue(deps: UploadDeps) {
       x.upload.onprogress = (p) => {
         e.loaded = Math.min(p.loaded, e.size); e.lastProgressAt = now();
         if (deps.hidden()) e.sawHidden = true;
-        if (e.loaded >= e.size && e.phase === "uploading") { e.phase = "processing"; emit(); } else progressSoon();
+        if (e.loaded >= e.size && e.phase === "uploading") { e.phase = "extracting"; emit(); } else progressSoon();
       };
-      x.upload.onload = () => { if (e.phase === "uploading") { e.loaded = e.size; e.phase = "processing"; emit(); } };
+      x.upload.onload = () => { if (e.phase === "uploading") { e.loaded = e.size; e.phase = "extracting"; emit(); } };
       const done = () => { e.xhr = undefined; resolve(); };
       x.onload = () => {
+        if (e.discardOnAnswer) { // «إلغاء» after the last byte: the server's copy (if it kept one) is deleted, nothing is shown
+          try { const a = parseUploadAnswer(JSON.parse(x.responseText)); if ((x.status === 201 || x.status === 200) && a && deps.discard) deps.discard(a.file.id); } catch { /* nothing kept */ }
+          done(); return;
+        }
         let body: unknown = null;
         try { body = x.responseText ? JSON.parse(x.responseText) : null; } catch { /* not JSON */ }
         if (x.status === 201 || x.status === 200) {
@@ -140,15 +153,15 @@ export function createUploadQueue(deps: UploadDeps) {
           if (a) { e.phase = "ready"; e.file = a.file; e.extract = a.extract; e.loaded = e.size; e.error = null; }
           else fail(e, "unavailable");
         } else {
-          const b = (body && typeof body === "object" ? body : {}) as { error?: unknown; retryAfter?: unknown };
+          const b = (body && typeof body === "object" ? body : {}) as { error?: unknown; retryAfter?: unknown; reason?: unknown };
           const code = isUploadCode(b.error) ? b.error : x.status === 401 ? "unauthorized" : x.status === 413 ? "too_large" : x.status === 429 ? "rate_limited" : "unavailable";
           const ra = typeof b.retryAfter === "number" ? b.retryAfter : Number(x.getResponseHeader("retry-after")) || null;
-          fail(e, code, ra);
+          fail(e, code, ra, typeof b.reason === "string" ? b.reason : null);
         }
         emit(); done();
       };
-      x.onerror = () => { if (!deps.online() || deps.hidden() || e.sawHidden) pause(e); else fail(e, "network"); emit(); done(); };
-      x.ontimeout = () => { fail(e, "timeout"); emit(); done(); };
+      x.onerror = () => { if (e.discardOnAnswer) { done(); return; } if (!deps.online() || deps.hidden() || e.sawHidden) pause(e); else fail(e, "network"); emit(); done(); };
+      x.ontimeout = () => { if (!e.discardOnAnswer) { fail(e, "timeout"); emit(); } done(); };
       x.onabort = () => { if (!e.cancelled) { pause(e); emit(); } done(); };
       watchStall();
       x.send(e.blob);
@@ -194,7 +207,9 @@ export function createUploadQueue(deps: UploadDeps) {
       const e = entries.find((x) => x.key === key);
       if (!e) return;
       e.cancelled = true;
-      e.xhr?.abort();
+      // every byte already left: aborting would not stop the server from keeping it (it cannot tell) — wait for its answer and discard
+      if (e.phase === "extracting" && e.xhr) e.discardOnAnswer = true;
+      else e.xhr?.abort();
       if (e.file && deps.discard) deps.discard(e.file.id);
       entries = entries.filter((x) => x !== e);
       emit(); pump();
@@ -208,6 +223,8 @@ export function createUploadQueue(deps: UploadDeps) {
     },
     /** Every paused upload again (coming back online / to the page with «أكمل الرفع»). */
     resumeAll() { let any = false; for (const e of entries) if (e.phase === "paused") { e.phase = "queued"; e.error = null; e.loaded = 0; any = true; } if (any) { emit(); pump(); } },
+    /** The device went offline: the upload under way is stopped gently and waits for «أكمل الرفع» (iOS would cut it anyway). */
+    pauseAll() { const e = running; if (e && (e.phase === "uploading" || e.phase === "extracting")) { e.sawHidden = true; e.xhr?.abort(); } },
     /** The page went to the background: an upload under way may be cut by the system; remember it (its error then reads as a pause). */
     noteHidden() { if (running) running.sawHidden = true; },
     /** The documents ready to go with the next message. */

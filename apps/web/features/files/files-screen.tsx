@@ -10,7 +10,7 @@ import { formatSize, formatTime } from "@/lib/format";
 import { useUrlQuery } from "@/lib/hooks";
 import { matches } from "@/lib/search";
 import { useAssistant } from "@/components/assistant-context";
-import { FILES_OFF, takeFilesQuery, watchFilesCap, type FilesCap } from "@/lib/files-cap";
+import { clearFilesQuery, FILES_OFF, peekFilesQuery, watchFilesCap, type FilesCap } from "@/lib/files-cap";
 import "./files-tabs.css";
 
 // B7: «مع باشت» (the server library) is its own chunk, loaded only when the files capability is on
@@ -47,7 +47,8 @@ export default function FilesScreen() {
   const cap = useFilesCap();
   const params = useSearchParams();
   const [tab, setTab] = useState<Tab>(() => (params.get("tab") === "basht" ? "basht" : "device"));
-  const [handoff] = useState(() => takeFilesQuery() ?? "");
+  const [handoff] = useState(() => peekFilesQuery() ?? "");
+  useEffect(() => { clearFilesQuery(); }, []); // read once (a render thrown away by suspense reads it again)
   useEffect(() => { if (params.get("tab") === "basht") setTab("basht"); }, [params]);
 
   const refreshUsage = useCallback(() => {

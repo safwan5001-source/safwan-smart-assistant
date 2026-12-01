@@ -5,4 +5,4 @@
 export { ComposerFiles } from "./composer-files";
 export { SentFiles } from "./message-file";
 export { uploadQueueFor } from "@/lib/file-upload";
-export { isOfficeKind, kindByName, SEND_FILE_REASONS } from "@/lib/basht-files";
+export { isOfficeKind, kindByName, sendFileRefusal } from "@/lib/basht-files";

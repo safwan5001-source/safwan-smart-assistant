@@ -7,7 +7,7 @@
 import { describe, expect, it } from "vitest";
 import {
   coverageText, decodeFileName, encodeFileName, extractNotes, FILE_DEFAULTS, kindByName, parseExtract, parseExtractWire, parseFileHit, parseLibraryPage,
-  parseUploadAnswer, precheckText, SEND_FILE_REASONS, sniff, UPLOAD_CODES, uploadErrorText, warningText, EXTRACT_CODES, previewOf, cleanName,
+  parseUploadAnswer, precheckText, SEND_FILE_REASONS, sendFileRefusal, sniff, UPLOAD_CODES, uploadErrorText, warningText, EXTRACT_CODES, previewOf, cleanName,
 } from "@/lib/basht-files";
 import { createUploadQueue, PROGRESS_MS, STALL_MS, type UploadDeps, type XhrLike } from "@/lib/file-upload";
 import { kindParam, nameMatches, usageLevel, viewLibrary } from "@/lib/files-library";
@@ -84,8 +84,16 @@ describe("Extract and its warnings (CONTRACT §2.3, §6)", () => {
   it("server error codes: each has its own Arabic text; send refusals about files say what to do", () => {
     for (const c of UPLOAD_CODES) expect(uploadErrorText(c)).toMatch(/[؀-ۿ]/);
     expect(uploadErrorText("busy", 12)).toContain("12");
-    expect(SEND_FILE_REASONS.file_expired.restage).toBe(true);
+    expect(SEND_FILE_REASONS.expired.restage).toBe(true);
     expect(SEND_FILE_REASONS.too_many_files.restage).toBe(false);
+    expect(sendFileRefusal("file_unavailable", "deleted")?.text).toContain("حُذف");
+    expect(sendFileRefusal("file_unavailable", "weird")?.restage).toBe(true);
+    expect(sendFileRefusal("file_not_found")?.restage).toBe(true);
+    expect(sendFileRefusal("bad_request", "duplicate_file")?.restage).toBe(false);
+    expect(sendFileRefusal("busy")).toBeUndefined();
+    expect(uploadErrorText("unsupported_type", null, "archive")).toContain("مضغوط");
+    expect(uploadErrorText("unsupported_type", null, "image")).toContain("الصور");
+    expect(uploadErrorText("conflict", null, "deleted")).toContain("حذفت");
   });
 });
 
@@ -97,6 +105,7 @@ describe("wire parsers and names", () => {
     expect(parseUploadAnswer({ file: { id: FID, name: "a", kind: "exe", size: 1 } })).toBeNull();
     const p = parseLibraryPage({ items: [{ id: FID, name: "a", kind: "csv", size: 1, createdAt: 5, direction: "out", thread: "legacy" }, { id: FID }], next: "bad cursor!" });
     expect(p).toEqual({ items: [{ id: FID, name: "a", kind: "csv", mime: "text/csv", size: 1, direction: "out", thread: "legacy", createdAt: 5, available: true }], next: null });
+    expect(parseLibraryPage({ items: [], next: null, quota: { used_bytes: 5, daily_bytes: 200 } }).quota).toEqual({ usedBytes: 5, dailyBytes: 200 });
     expect(parseFileHit({ fileId: FID, name: "x.pdf", kind: "pdf", tid: "nope", at: 3 })).toEqual({ type: "file", fileId: FID, name: "x.pdf", kind: "pdf", tid: null, at: 3 });
     expect(parseFileHit({ type: "message", file_id: FID, name: "x", kind: "pdf" })).toBeNull();
   });
@@ -106,7 +115,9 @@ describe("wire parsers and names", () => {
     const long = "ع".repeat(300) + ".pdf";
     const e = encodeFileName(long);
     expect(new TextEncoder().encode(decodeURIComponent(e)).length).toBeLessThanOrEqual(255);
+    expect(decodeURIComponent(e).endsWith(".pdf")).toBe(true); // shortened, the extension kept (as the API does)
     expect(decodeFileName(e)).not.toBeNull();
+    expect(decodeFileName("a".repeat(3073))).toBeNull();
     expect(decodeFileName(encodeFileName("a‮b\u0000.txt"))).toBe("ab.txt");
     expect(decodeFileName("..%2F..%2Fetc%2Fpasswd")).toBe("passwd");
     expect(decodeFileName("%E0%A4%A")).toBeNull();
@@ -170,7 +181,7 @@ describe("the upload queue (XMLHttpRequest, one at a time, stable Idempotency-Ke
     expect(h.q.getSnapshot()[0].loaded).toBe(2500);
     expect(h.q.summary()).toMatchObject({ count: 1, busy: true, blocked: false, ready: 0 });
     x.progress(5000, 5000);
-    expect(h.q.getSnapshot()[0].phase).toBe("processing");
+    expect(h.q.getSnapshot()[0].phase).toBe("extracting");
     x.answer(201, staged());
     const it0 = h.q.getSnapshot()[0];
     expect(it0.phase).toBe("ready");
@@ -202,6 +213,18 @@ describe("the upload queue (XMLHttpRequest, one at a time, stable Idempotency-Ke
     FakeXhr.all[1].answer(201, staged());
     h.q.remove(h.q.getSnapshot()[0].key);
     expect(h.discarded).toEqual([FID]);
+  });
+  it("cancel after the last byte left (extracting): the request is NOT aborted; the server's copy is discarded once it answers", async () => {
+    const h = harness();
+    await h.q.add([pdf()], { office: true }); await h.flush();
+    FakeXhr.all[0].progress(5000, 5000);
+    expect(h.q.getSnapshot()[0].phase).toBe("extracting");
+    h.q.remove(h.q.getSnapshot()[0].key);
+    expect(FakeXhr.all[0].aborted).toBe(false);
+    expect(h.q.getSnapshot()).toEqual([]);
+    FakeXhr.all[0].answer(201, staged());
+    expect(h.discarded).toEqual([FID]);
+    expect(h.q.getSnapshot()).toEqual([]);
   });
   it("a retryable refusal (busy + Retry-After) offers «إعادة المحاولة» with the SAME key; a final one does not", async () => {
     const h = harness();
@@ -280,6 +303,20 @@ describe("the upload queue (XMLHttpRequest, one at a time, stable Idempotency-Ke
     expect(FakeXhr.all[1].headers["Idempotency-Key"]).not.toBe(first);
     expect(h.q.ready()).toEqual([]);
   });
+  it("no WebCrypto: a clear error, nothing sent", async () => {
+    const { CryptoUnavailable } = await import("@/lib/file-upload");
+    const h = harness({ digest: async () => { throw new CryptoUnavailable(); } });
+    await h.q.add([pdf()], { office: true }); await h.flush(); await h.flush();
+    expect(FakeXhr.all).toHaveLength(0);
+    expect(h.q.getSnapshot()[0].error).toMatchObject({ code: "crypto_unavailable", retryable: false });
+  });
+  it("going offline pauses the upload under way («أكمل الرفع»)", async () => {
+    const h = harness();
+    await h.q.add([pdf()], { office: true }); await h.flush();
+    h.q.pauseAll();
+    expect(FakeXhr.all[0].aborted).toBe(true);
+    expect(h.q.getSnapshot()[0].phase).toBe("paused");
+  });
   it("dispose stops everything (sign-out)", async () => {
     const h = harness();
     await h.q.add([pdf()], { office: true }); await h.flush();
@@ -344,6 +381,10 @@ describe("capabilities, the composer, the search body — absent = as before", (
     const back = parseEngineStatus(engineStatusWire(on));
     expect([back.fileLimits, back.filesUsage, b7Caps(back)]).toEqual([on.fileLimits, on.filesUsage, b7Caps(on)]);
     expect(parseEngineStatus({ ok: true, attachments: { files: { maxFiles: 99 } } }).fileLimits).toBeUndefined(); // out of range: dropped
+    // the API's shape: a top-level `files` in snake_case (only with files_v1)
+    const api = parseEngineStatus({ ok: true, capabilities: { files_v1: true }, files: { max_files: 3, max_file_bytes: 15000000, max_total_bytes: 18874368, daily_bytes: 200000000, kinds: ["pdf"] } });
+    expect(api.fileLimits).toEqual({ maxFiles: 3, maxFileBytes: 15000000, maxTotalBytes: 18874368 });
+    expect(parseEngineStatus(engineStatusWire(api)).fileLimits).toEqual(api.fileLimits);
   });
   it("the main button: «انتظر اكتمال رفع الملفات» while documents travel; without `uploading` exactly as before", () => {
     expect(composerPrimary({ running: false, hasContent: true, uploading: true })).toEqual({ kind: "preparing", label: UPLOADING_LABEL, disabled: true });

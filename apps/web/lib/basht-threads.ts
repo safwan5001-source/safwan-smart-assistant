@@ -91,6 +91,8 @@ export const THREAD_ERROR_TEXT: Record<string, string> = {
   busy: "باشت يرد الآن في محادثة أخرى؛ انتظر حتى يكتمل.",
   conflict: "تعارض في هذه الرسالة؛ لم تُرسل.",
   command_not_allowed: "لا تُرسل إلى باشت من هنا رسالة تبدأ بـ «/» أو «!».",
+  file_not_found: "لم يعد أحد الملفات موجودًا؛ أزله واختره من جديد.",
+  file_unavailable: "أحد الملفات لم يعد متاحًا للإرسال (أُرسل أو حُذف أو انتهت صلاحيته)؛ اختره من جديد.",
   resend_not_allowed: "لا يمكن إعادة إرسال هذه الرسالة. انسخ النص إلى المسودة إن أردت إرسالها من جديد.",
   not_abandonable: "لم تعد هذه الرسالة بحاجة إلى قرار.",
   not_supported: "هذا الإصدار لا يفتح الرسالة مباشرة؛ تُقرأ الرسائل السابقة.",
@@ -281,7 +283,7 @@ export function modelStateOf(j: unknown): BashtModelState & { started: boolean; 
 /** HTTP refusals that mean "nothing was reserved, nothing was sent" (the API answers them BEFORE a row exists). */
 export const DEFINITE_SEND_REFUSALS = new Set(["bad_request", "command_not_allowed", "too_large", "too_many_images", "image_too_large", "images_too_large",
   "unsupported_image", "conflict", "busy", "thread_archived", "not_found", "rate_limited", "owner_session_required", "threads_unavailable",
-  "forbidden", "unauthorized", "disabled"]);
+  "forbidden", "unauthorized", "disabled", "file_not_found", "file_unavailable"]);
 export type SendOutcome =
   | { kind: "accepted"; send: SendView }
   | { kind: "interrupted"; send: SendView }

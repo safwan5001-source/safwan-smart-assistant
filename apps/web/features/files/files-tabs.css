@@ -7,7 +7,7 @@
 .file-main { flex: 1; min-inline-size: 0; display: grid; gap: 2px; }
 .file-acts { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0; }
 .file-acts .icon-btn.sm { inline-size: 44px; block-size: 44px; }
-.files-tools { align-items: center; }
+.files-tools { display: flex; justify-content: flex-start; }
 .files-sort { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
 .files-sort .select { min-block-size: 44px; inline-size: auto; padding-block: 6px; }
 .files-more { justify-self: center; margin-block-start: 10px; min-block-size: 44px; }

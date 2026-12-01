@@ -11,7 +11,7 @@ import { useRouter } from "next/navigation";
 import Icon from "@/components/icon";
 import { Empty, ListSkeleton } from "@/components/ui";
 import { useDialogs } from "@/components/dialogs";
-import { DIRECTION_LABEL, formatBytesAr, GROUP_LABEL, KIND_LABEL, LIBRARY_SOFT_BYTES, previewOf, type Direction, type KindGroup, type LibraryFile, fileHref } from "@/lib/basht-files";
+import { DIRECTION_LABEL, formatBytesAr, GROUP_LABEL, KIND_LABEL, LIBRARY_SOFT_BYTES, previewOf, type Direction, type KindGroup, type LibraryFile, type UploadQuota, fileHref } from "@/lib/basht-files";
 import { kindParam, SORT_LABEL, usageLevel, viewLibrary, type GroupChip, type SortKey } from "@/lib/files-library";
 import { deleteLibraryFile, FilesError, listLibrary } from "@/lib/files-client";
 import { formatTime } from "@/lib/format";
@@ -39,6 +39,7 @@ export default function BashtFilesTab({ usage, initialQuery }: { usage: FilesUsa
   const [busyId, setBusyId] = useState<string | null>(null);
   const [preview, setPreview] = useState<{ file: LibraryFile; as: "pdf" | "text" } | null>(null);
   const [nonce, setNonce] = useState(0);
+  const [quota, setQuota] = useState<UploadQuota | null>(null);
   const ctl = useRef<AbortController | null>(null);
 
   // typing waits for a short pause before asking the server (the rows already here are filtered at once)
@@ -48,7 +49,7 @@ export default function BashtFilesTab({ usage, initialQuery }: { usage: FilesUsa
     const c = new AbortController(); ctl.current = c;
     setLoad({ status: "loading" });
     listLibrary({ q: asked || undefined, direction: dir === "all" ? undefined : dir, kind: kindParam(group) }, c.signal).then(
-      (p) => { if (c.signal.aborted) return; setItems(p.items); setNext(p.next); setLoad({ status: "ready" }); },
+      (p) => { if (c.signal.aborted) return; setItems(p.items); setNext(p.next); if (p.quota) setQuota(p.quota); setLoad({ status: "ready" }); },
       (e: unknown) => { if (c.signal.aborted) return; setLoad({ status: "error", code: e instanceof FilesError ? e.code : "unavailable" }); });
     return () => c.abort();
   }, [asked, dir, group, nonce]);
@@ -74,6 +75,8 @@ export default function BashtFilesTab({ usage, initialQuery }: { usage: FilesUsa
     try { await run(); if (ok) toast(ok); } catch { toast(fail, "error"); } finally { setBusyId(null); }
   };
   const meter = usage ? usageLevel(usage.bytes) : null;
+  // the API's rolling 24 h upload quota (its first list page): a second meter, warned the same way
+  const daily = quota ? usageLevel(quota.usedBytes, quota.dailyBytes) : null;
 
   return (
     <div className="files-panel" role="tabpanel" id="files-panel-basht" aria-labelledby="files-tab-basht">
@@ -83,10 +86,10 @@ export default function BashtFilesTab({ usage, initialQuery }: { usage: FilesUsa
         <div className="chips" role="group" aria-label="نوع الملف">
           {GROUPS.map((g) => <button key={g} type="button" className="chip" aria-pressed={group === g} onClick={() => setGroup(g)}>{g === "all" ? "الكل" : GROUP_LABEL[g as KindGroup]}</button>)}
         </div>
-        <div className="row-wrap files-tools">
-          <div className="chips" role="group" aria-label="الاتجاه" style={{ flex: 1 }}>
-            {DIRS.map((d) => <button key={d.id} type="button" className="chip" aria-pressed={dir === d.id} onClick={() => setDir(d.id)}>{d.id === "all" ? "الكل" : DIRECTION_LABEL[d.id]}</button>)}
-          </div>
+        <div className="chips" role="group" aria-label="الاتجاه">
+          {DIRS.map((d) => <button key={d.id} type="button" className="chip" aria-pressed={dir === d.id} onClick={() => setDir(d.id)}>{d.id === "all" ? "الكل" : DIRECTION_LABEL[d.id]}</button>)}
+        </div>
+        <div className="files-tools">
           <label className="files-sort"><span className="muted">الترتيب</span>
             <select className="select" value={sort} onChange={(e) => setSort(e.target.value as SortKey)} aria-label="ترتيب الملفات">
               {(Object.keys(SORT_LABEL) as SortKey[]).map((k) => <option key={k} value={k}>{SORT_LABEL[k]}</option>)}
@@ -136,6 +139,14 @@ export default function BashtFilesTab({ usage, initialQuery }: { usage: FilesUsa
             <small className="muted num">{usage.count.toLocaleString("en-US")} ملف · {formatBytesAr(usage.bytes)} من {formatBytesAr(LIBRARY_SOFT_BYTES)}</small></div>
           <div className="meter" data-tone={meter.tone} role="progressbar" aria-valuenow={meter.pct} aria-valuemin={0} aria-valuemax={100} aria-label="نسبة المساحة المستخدمة على الخادم"><i style={{ width: meter.pct + "%" }} /></div>
           {meter.tone !== "ok" && <small className={meter.tone === "danger" ? "files-warn danger" : "files-warn"} role="note">{meter.tone === "danger" ? "اقتربت مكتبة باشت من حدّها: احذف ملفات لا تحتاجها." : "تجاوزت مكتبة باشت 70% من حدّها المقترح."}</small>}
+        </div>
+      )}
+      {quota && daily && (
+        <div className="card card-pad stack" aria-label="الرفع اليومي">
+          <div className="row"><strong style={{ flex: 1 }}>الرفع خلال 24 ساعة</strong>
+            <small className="muted num">{formatBytesAr(quota.usedBytes)} من {formatBytesAr(quota.dailyBytes)}</small></div>
+          <div className="meter" data-tone={daily.tone} role="progressbar" aria-valuenow={daily.pct} aria-valuemin={0} aria-valuemax={100} aria-label="نسبة الرفع اليومي المستخدمة"><i style={{ width: daily.pct + "%" }} /></div>
+          {daily.tone !== "ok" && <small className={daily.tone === "danger" ? "files-warn danger" : "files-warn"} role="note">{daily.tone === "danger" ? "اقتربت من حد الرفع اليومي." : "استخدمت أكثر من 70% من حد الرفع اليومي."}</small>}
         </div>
       )}
       {preview && <FilePreviews text={preview.as === "text" ? { id: preview.file.id, name: preview.file.name, kind: preview.file.kind } : null}

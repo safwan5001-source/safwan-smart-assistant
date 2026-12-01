@@ -154,7 +154,10 @@ export function parseEngineStatus(j: unknown): EngineStatus {
     for (const k of CAPABILITY_KEYS) if (cap[k] === true) c[k] = true; // only an explicit `true` turns a capability on
     if (Object.keys(c).length) out.capabilities = c;
   }
-  const fl = obj(att?.files);
+  // the API's top-level `files: {max_files, max_file_bytes, max_total_bytes, …}` (only with files_v1), or the engine's / the BFF's
+  // `attachments.files` (camelCase)
+  const top = obj(o.files);
+  const fl = top && top.max_files !== undefined ? { maxFiles: top.max_files, maxFileBytes: top.max_file_bytes, maxTotalBytes: top.max_total_bytes } : obj(att?.files);
   if (fl) {
     const l: FileLimitsWire = {};
     const mf = boundedInt(fl.maxFiles, 10), mb = boundedInt(fl.maxFileBytes, MAX_BYTES), mt = boundedInt(fl.maxTotalBytes, MAX_BYTES);

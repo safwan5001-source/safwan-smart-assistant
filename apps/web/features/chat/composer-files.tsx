@@ -17,16 +17,16 @@ import "./composer-files.css";
 const NO_ITEMS: UploadItem[] = [];
 
 const PHASE_TEXT: Record<UploadItem["phase"], string> = {
-  hashing: "يجهّز…", queued: "في الانتظار…", uploading: "يرفع", processing: "يقرأ باشت الملف…", ready: "جاهز للإرسال", failed: "تعذّر الرفع", paused: "توقّف الرفع",
+  hashing: "يجهّز…", queued: "في الانتظار…", uploading: "يرفع", extracting: "يقرأ باشت الملف…", ready: "جاهز للإرسال", failed: "تعذّر الرفع", paused: "توقّف الرفع",
 };
 
 export function FileNotes({ extract, compact = false }: { extract: Extract | null | undefined; compact?: boolean }) {
   const notes = extractNotes(extract);
   if (!notes.length) return null;
   return (
-    <ul className={"file-notes" + (compact ? " compact" : "")} role="note" aria-label="ملاحظات القراءة">
-      {notes.map((n) => <li key={n.code} data-tone={n.tone}><Icon name={n.tone === "warn" ? "alert" : "info"} size={14} /><span>{n.text}</span></li>)}
-    </ul>
+    <div role="note" aria-label="ملاحظات القراءة" className={"file-notes" + (compact ? " compact" : "")}>
+      <ul>{notes.map((n) => <li key={n.code} data-tone={n.tone}><Icon name={n.tone === "warn" ? "alert" : "info"} size={14} /><span>{n.text}</span></li>)}</ul>
+    </div>
   );
 }
 
@@ -36,11 +36,12 @@ export function KindTile({ kind }: { kind: FileKind }) {
 
 function Chip({ it, queue }: { it: UploadItem; queue: UploadQueue }) {
   const pct = it.size ? Math.round((it.loaded / it.size) * 100) : 0;
-  const working = it.phase === "uploading" || it.phase === "processing" || it.phase === "queued" || it.phase === "hashing";
+  const working = it.phase === "uploading" || it.phase === "extracting" || it.phase === "queued" || it.phase === "hashing";
   const cov = it.phase === "ready" ? coverageText(it.extract) : null;
   const warned = it.phase === "ready" && extractNotes(it.extract).some((n) => n.tone === "warn");
   return (
-    <li className="fchip" data-phase={it.phase} data-warn={warned ? "true" : undefined} role="group" aria-label={`${it.name}، ${KIND_LABEL[it.kind]}`}>
+    <li className="fchip" data-phase={it.phase} data-warn={warned ? "true" : undefined}>
+     <div className="fchip-in" role="group" aria-label={`${it.name}، ${KIND_LABEL[it.kind]}`}>
       <div className="fchip-row">
         <KindTile kind={it.kind} />
         <span className="fchip-body">
@@ -59,12 +60,13 @@ function Chip({ it, queue }: { it: UploadItem; queue: UploadQueue }) {
         <button type="button" className="icon-btn fchip-x" onClick={() => queue.remove(it.key)}
           aria-label={(working ? "إلغاء رفع " : "إزالة ") + it.name}><Icon name="close" size={16} /></button>
       </div>
-      {(it.phase === "uploading" || it.phase === "processing") && (
-        <span className="fchip-bar" role="progressbar" aria-label={"تقدّم رفع " + it.name} aria-valuemin={0} aria-valuemax={100} aria-valuenow={it.phase === "processing" ? 100 : pct}
-          data-indeterminate={it.phase === "processing" ? "true" : undefined}><i style={{ inlineSize: (it.phase === "processing" ? 100 : pct) + "%" }} /></span>
+      {(it.phase === "uploading" || it.phase === "extracting") && (
+        <span className="fchip-bar" role="progressbar" aria-label={"تقدّم رفع " + it.name} aria-valuemin={0} aria-valuemax={100} aria-valuenow={it.phase === "extracting" ? 100 : pct}
+          data-indeterminate={it.phase === "extracting" ? "true" : undefined}><i style={{ inlineSize: (it.phase === "extracting" ? 100 : pct) + "%" }} /></span>
       )}
       {it.error && (it.phase === "failed" || it.phase === "paused") && <small className="fchip-err" role={it.phase === "failed" ? "alert" : undefined}>{it.error.text}</small>}
       {it.phase === "ready" && <FileNotes extract={it.extract} compact />}
+     </div>
     </li>
   );
 }

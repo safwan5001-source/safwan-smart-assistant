@@ -41,6 +41,8 @@ export const THREAD_CODES: Record<string, number> = {
   link_down: 409, archived: 409, too_large: 413, rate_limited: 429, not_supported: 409,
   unknown_model: 400, model_unavailable: 400, model_not_selectable: 400, unsupported_level: 400, fast_mode_unsupported: 400, rejected: 400,
   model_control_unavailable: 400,
+  // B7: documents on a send (docs/BASHT-B7-API.md §2): all refused before anything is reserved
+  file_not_found: 404, file_unavailable: 409,
 };
 /** Allow-listed `reason`s (bad_request reasons, resend refusals, send reasons). Anything else is dropped. */
 const REASONS = new Set(["bad_tid", "bad_client_msg_id", "bad_message", "too_many_images", "unsupported_image", "bad_image", "image_too_large",
@@ -52,7 +54,7 @@ const REASONS = new Set(["bad_tid", "bad_client_msg_id", "bad_message", "too_man
   // B4-sec I-1: a refused TCP connection to the engine (nothing written): a definite not_written
   "connect_refused",
   // B7: documents on a send (the API's closed list: an id that is not the account's, not staged, expired, or too many / too large together)
-  "too_many_files", "file_not_found", "file_expired", "file_not_staged", "files_too_large", "files_unavailable", "files_not_here"]);
+  "too_many_files", "duplicate_file", "bad_file_id", "files_too_large", "files_unavailable", "deleted", "sent", "expired", "failed", "other_send"]);
 const SEND_STATES = new Set(["reserved", "accepted", "rejected", "unknown", "superseded", "done", "failed", "stopped", "interrupted", "abandoned"]);
 
 const HEADERS = { "Cache-Control": "no-store", "Content-Type": "application/json; charset=utf-8", "X-Content-Type-Options": "nosniff" } as const;

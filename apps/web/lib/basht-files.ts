@@ -176,15 +176,28 @@ export function coverageText(e: Extract | null | undefined): string | null {
 
 // ── server errors (closed lists: CONTRACT §2.2 + the BFF's own) ─────────────────────────────────────────────────────────────────
 export const UPLOAD_CODES = ["unsupported_type", "empty", "too_large", "macro_rejected", "encrypted", "corrupt", "unsafe", "busy", "quota", "storage",
-  "rate_limited", "engine_unavailable", "files_unavailable", "bad_request", "hash_mismatch", "unauthorized", "unavailable", "network", "timeout", "office_unavailable"] as const;
+  "rate_limited", "engine_unavailable", "files_unavailable", "bad_request", "unauthorized", "unavailable", "network", "timeout", "office_unavailable",
+  // the API's own (docs/BASHT-B7-API.md §2)
+  "length_required", "digest_mismatch", "length_mismatch", "bad_name", "ambiguous_length", "incomplete", "request_timeout", "conflict", "basht_unavailable",
+  "crypto_unavailable"] as const;
 export type UploadCode = (typeof UPLOAD_CODES)[number];
 export const isUploadCode = (v: unknown): v is UploadCode => (UPLOAD_CODES as readonly unknown[]).includes(v);
 /** Codes worth another try as they are (the same file, the same key): the others need the owner to change something. */
-export const RETRYABLE = new Set<UploadCode>(["busy", "rate_limited", "engine_unavailable", "storage", "unavailable", "network", "timeout"]);
-export function uploadErrorText(code: UploadCode, retryAfterS?: number | null): string {
+export const RETRYABLE = new Set<UploadCode>(["busy", "rate_limited", "engine_unavailable", "storage", "unavailable", "network", "timeout",
+  "request_timeout", "incomplete", "basht_unavailable", "digest_mismatch", "length_mismatch"]);
+/** What kind of content an `unsupported_type` was (the API's `reason`). */
+const UNSUPPORTED_REASON: Record<string, string> = {
+  image: "هذه صورة: أرسلها من «الصور» في «+».",
+  archive: "ملف مضغوط (zip أو ما يشبهه): لا يُرسل. أرسل الملفات التي داخله.",
+  markup: "صفحة HTML أو SVG أو XML: لا تُرسل لسلامتك. احفظها PDF أو نصًا.",
+  binary: "ليس نصًا قابلًا للقراءة (ملف ثنائي أو ترميز غير UTF-8).",
+  legacy_office: precheckText("legacy_office"),
+  mismatch: "امتداد الملف لا يطابق محتواه.",
+};
+export function uploadErrorText(code: UploadCode, retryAfterS?: number | null, reason?: string | null): string {
   const later = retryAfterS && retryAfterS > 0 ? ` بعد ${Math.ceil(retryAfterS)} ثانية` : " بعد قليل";
   switch (code) {
-    case "unsupported_type": return precheckText("unsupported_type");
+    case "unsupported_type": return (reason && UNSUPPORTED_REASON[reason]) || precheckText("unsupported_type");
     case "macro_rejected": return precheckText("macro_rejected");
     case "encrypted": return precheckText("encrypted");
     case "corrupt": return precheckText("corrupt");
@@ -194,11 +207,18 @@ export function uploadErrorText(code: UploadCode, retryAfterS?: number | null): 
     case "busy": return `باشت يقرأ ملفًا آخر الآن: أعد المحاولة${later}.`;
     case "rate_limited": return `رفعات كثيرة متتالية: أعد المحاولة${later}.`;
     case "quota": return "بلغت حد الرفع اليومي (200 ميجابايت). حاول غدًا أو احذف ملفات.";
-    case "storage": return "تعذّر حفظ الملف على الخادم الآن. أعد المحاولة.";
+    case "storage": return "مساحة التخزين على الخادم لا تكفي الآن. أعد المحاولة لاحقًا.";
     case "engine_unavailable": return "محرك باشت غير متاح الآن. أعد المحاولة بعد قليل.";
     case "files_unavailable": return "إرسال الملفات إلى باشت غير متاح الآن.";
     case "office_unavailable": return "قراءة ملفات Office غير متاحة الآن: حُفظ على جهازك فقط.";
-    case "hash_mismatch": return "تغيّر الملف أثناء الرفع. أعد المحاولة.";
+    case "digest_mismatch": case "length_mismatch": return "وصل الملف ناقصًا أو تغيّر أثناء الرفع. أعد المحاولة.";
+    case "length_required": case "ambiguous_length": return "تعذّر رفع الملف (طول غير معروف). أعد المحاولة.";
+    case "bad_name": return "اسم الملف غير صالح: أعد تسميته ثم أعد المحاولة.";
+    case "incomplete": return "انقطع الرفع قبل اكتماله. أعد المحاولة.";
+    case "request_timeout": return "استغرق الرفع وقتًا طويلًا (الاتصال بطيء). أعد المحاولة.";
+    case "conflict": return reason === "deleted" ? "حذفتَ هذا الملف من «مع باشت»: اختره من جديد." : "تعارض مع رفع سابق لهذا الملف: أزله واختره من جديد.";
+    case "basht_unavailable": return "باشت غير متاح الآن. أعد المحاولة بعد قليل.";
+    case "crypto_unavailable": return "هذا المتصفح لا يستطيع تجهيز الملف للرفع الآمن. حدّث المتصفح أو استخدم Safari.";
     case "unauthorized": return "انتهت جلستك. سجّل الدخول ثم أعد المحاولة.";
     case "network": return "انقطع الاتصال أثناء الرفع.";
     case "timeout": return "استغرق الرفع وقتًا طويلًا. أعد المحاولة.";
@@ -241,10 +261,13 @@ export function parseLibraryFile(v: unknown): LibraryFile | null {
   return { id, name, kind, mime, size, direction: o.direction === "out" ? "out" : "in", thread: typeof o.thread === "string" && TID.test(o.thread) ? o.thread : null, createdAt: at, available: o.available !== false };
 }
 export const LIST_CURSOR = /^[A-Za-z0-9_.:-]{1,200}$/;
-export function parseLibraryPage(v: unknown): { items: LibraryFile[]; next: string | null } {
-  const o = obj(v);
+/** The rolling 24 h upload quota (the API's first list page). */
+export type UploadQuota = { usedBytes: number; dailyBytes: number };
+export function parseLibraryPage(v: unknown): { items: LibraryFile[]; next: string | null; quota?: UploadQuota } {
+  const o = obj(v), q = obj(o.quota);
+  const used = nonNeg(q.usedBytes ?? q.used_bytes), daily = nonNeg(q.dailyBytes ?? q.daily_bytes);
   return { items: (Array.isArray(o.items) ? o.items : []).map(parseLibraryFile).filter((x): x is LibraryFile => !!x).slice(0, 50),
-    next: typeof o.next === "string" && LIST_CURSOR.test(o.next) ? o.next : null };
+    next: typeof o.next === "string" && LIST_CURSOR.test(o.next) ? o.next : null, ...(used !== null && daily ? { quota: { usedBytes: used, dailyBytes: daily } } : {}) };
 }
 /** A file hit of the global search (`types` includes "files"): the name only, never the content. */
 export type FileHit = { type: "file"; fileId: string; name: string; kind: FileKind; tid: string | null; at: number };
@@ -265,26 +288,37 @@ export const formatBytesAr = (b: number | null | undefined) =>
 /** A header-safe file name for X-File-Name: percent-encoded UTF-8, at most 255 BYTES of the name (cut on a character boundary). */
 export function encodeFileName(name: string): string {
   let s = name.replace(/[\p{Cc}\p{Cf}]/gu, "").trim() || "file";
-  while (new TextEncoder().encode(s).length > 255) s = Array.from(s).slice(0, -1).join("");
+  const ext = /(\.[A-Za-z0-9]{1,10})$/.exec(s)?.[1] ?? "";
+  let stem = ext ? s.slice(0, -ext.length) : s;
+  const bytes = (x: string) => new TextEncoder().encode(x).length;
+  while (stem && bytes(stem + ext) > 255) stem = Array.from(stem).slice(0, -1).join(""); // the extension is kept (the API does the same)
+  s = (stem + ext) || "file";
   return encodeURIComponent(s);
 }
+/** The BFF's check of X-File-Name (the API cleans it again and shortens a long one, extension kept): ≤ 3072 encoded characters. */
 export function decodeFileName(header: string | null): string | null {
-  if (!header || header.length > 255 * 3 || !/^[A-Za-z0-9%._~!*'()-]+$/.test(header)) return null;
+  if (!header || header.length > 3072 || !/^[A-Za-z0-9%._~!*'()-]+$/.test(header)) return null;
   let s: string;
   try { s = decodeURIComponent(header); } catch { return null; }
-  if (new TextEncoder().encode(s).length > 255) return null;
   return cleanName(s.split(/[\\/]/).pop() ?? ""); // a display name: never a path (the API takes the basename again)
 }
 
 /** B7: why a send with documents was refused (the API's reasons); `restage`: the ids are no longer usable, upload them again. */
 export const SEND_FILE_REASONS: Record<string, { text: string; restage: boolean }> = {
   too_many_files: { text: "حتى 3 ملفات في الرسالة الواحدة.", restage: false },
+  duplicate_file: { text: "الملف نفسه مرفق مرتين: أزل أحدهما.", restage: false },
+  bad_file_id: { text: "تعذّر إرسال أحد الملفات: أزله واختره من جديد.", restage: false },
   files_too_large: { text: "مجموع الملفات أكبر من 18 ميجابايت للرسالة الواحدة.", restage: false },
-  file_not_found: { text: "لم يعد أحد الملفات موجودًا على الخادم؛ يُرفع من جديد، ثم أرسل.", restage: true },
-  file_expired: { text: "انتهت صلاحية أحد الملفات المرفوعة (24 ساعة)؛ يُرفع من جديد، ثم أرسل.", restage: true },
-  file_not_staged: { text: "أُرسل أحد الملفات من قبل؛ يُرفع من جديد، ثم أرسل.", restage: true },
   files_unavailable: { text: "إرسال الملفات إلى باشت غير متاح الآن؛ لم تُرسل رسالتك.", restage: false },
-  files_not_here: { text: "لا تُرسل الملفات في هذه المحادثة؛ افتح محادثة مستقلة.", restage: false },
+  file_not_found: { text: "لم يعد أحد الملفات موجودًا على الخادم؛ يُرفع من جديد، ثم أرسل.", restage: true },
+  deleted: { text: "حُذف أحد الملفات من «مع باشت»؛ يُرفع من جديد، ثم أرسل.", restage: true },
+  expired: { text: "انتهت صلاحية أحد الملفات المرفوعة (24 ساعة)؛ يُرفع من جديد، ثم أرسل.", restage: true },
+  sent: { text: "أُرسل أحد الملفات مع رسالة أخرى؛ يُرفع من جديد، ثم أرسل.", restage: true },
+  other_send: { text: "أُرسل أحد الملفات مع رسالة أخرى؛ يُرفع من جديد، ثم أرسل.", restage: true },
+  failed: { text: "تعذّر تجهيز أحد الملفات؛ يُرفع من جديد، ثم أرسل.", restage: true },
+  file_unavailable: { text: "أحد الملفات لم يعد متاحًا؛ يُرفع من جديد، ثم أرسل.", restage: true },
 };
+/** The send refusal about documents: by its reason first (file_unavailable's deleted / sent / expired …), else by its code. */
+export const sendFileRefusal = (code: string, reason?: string | null) => (reason && SEND_FILE_REASONS[reason]) || SEND_FILE_REASONS[code];
 /** Which way a file went, for people. */
 export const DIRECTION_LABEL: Record<Direction, string> = { in: "أرسلتَه إلى باشت", out: "من باشت" };

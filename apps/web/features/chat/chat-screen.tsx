@@ -539,7 +539,7 @@ export default function ChatScreen() {
             if (docFiles.length) docs.queue?.handOff(docFiles.map((f) => f.id)); } // the documents now belong to the message
           catch (e) { pics.unlock(photos.map((p) => p.id)); if (stillHere() && !(e instanceof ThreadError && e.code === "busy")) setAgentPhase("reply_failed");
             // B7: a staged document the API can no longer use (expired, already sent) is uploaded again; the reason is said in clear Arabic
-            const fileReason = docFiles.length && kit && e instanceof ThreadError && e.extra.reason ? kit.SEND_FILE_REASONS[e.extra.reason] : undefined;
+            const fileReason = docFiles.length && kit && e instanceof ThreadError ? kit.sendFileRefusal(e.code, e.extra.reason) : undefined;
             if (fileReason) { if (fileReason.restage) docs.queue?.restage(docFiles.map((f) => f.id)); if (stillHere()) setNotice(fileReason.text); return; }
             // B4: the busy line names the other conversation itself (BusyElsewhere); an engine archive shows its banner
             if (e instanceof ThreadError && e.code === "archived") void threadList.reload("active");
