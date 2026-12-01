@@ -9,7 +9,7 @@ import { createContext, useCallback, useContext, useEffect, useState, type React
 import { authClient } from "@/lib/owner-auth";
 import { LOGIN_PATH, safeNext } from "@/lib/login-path";
 import { isLeaving } from "@/lib/sign-out";
-import { setOwnerScope } from "@/lib/owner-scope";
+import { confirmOwnerScope, setOwnerCheck, setOwnerScope } from "@/lib/owner-scope";
 
 type Gate = { on: boolean; signInAgain: () => void };
 const GateContext = createContext<Gate>({ on: false, signInAgain: () => {} });
@@ -31,16 +31,18 @@ export function OwnerGateProvider({ children }: { children: ReactNode }) {
       const s = await authClient.status();
       if (!alive) return;
       if (s.unavailable) return; // the server could not be asked: keep everything as it is (the doors show "offline")
-      setOwnerScope(s.authenticated ? s.owner_scope : null); // which owner's device-local data this browser may touch (null = none)
+      // which owner's device-local data this browser may touch (null = none); an authenticated answer also CONFIRMS the owner
+      if (s.authenticated) confirmOwnerScope(s.owner_scope); else setOwnerScope(null);
       setOn(s.gate && s.owner_auth);
       if (s.gate && s.owner_auth && !s.authenticated) signInAgain(); // only when the server SAID the session is gone
     };
     const onVisible = () => { if (document.visibilityState === "visible") void check(); };
+    const offCheck = setOwnerCheck(() => void check()); // asked for after a wipe of the drafts in another tab
     void check();
     const t = window.setInterval(() => void check(), 60_000);
     document.addEventListener("visibilitychange", onVisible);
     window.addEventListener("focus", onVisible);
-    return () => { alive = false; window.clearInterval(t); document.removeEventListener("visibilitychange", onVisible); window.removeEventListener("focus", onVisible); };
+    return () => { alive = false; offCheck(); window.clearInterval(t); document.removeEventListener("visibilitychange", onVisible); window.removeEventListener("focus", onVisible); };
   }, [signInAgain]);
 
   return <GateContext.Provider value={{ on, signInAgain }}>{children}</GateContext.Provider>;

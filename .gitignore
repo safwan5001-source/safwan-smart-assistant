@@ -12,3 +12,5 @@ __pycache__/
 coverage/
 *.tsbuildinfo
 *.egg-info/
+e2e-output/
+test-results/

@@ -26,7 +26,8 @@ async function waitHttp(url, label, ms = 60_000) {
   throw new Error(`${label} did not start`);
 }
 
-export async function startThreadsStack({ dsn, threads = true, apiThreads = true }) {
+/** `rich` (B5): the fake engine's rich mode (fake-engine.mjs). `webEnv`: extra environment for `next start` (non-secret). */
+export async function startThreadsStack({ dsn, threads = true, apiThreads = true, rich = false, webEnv: extraWebEnv = {} }) {
   if (!existsSync(join(here, "..", ".next", "BUILD_ID"))) throw new Error("run `pnpm build:web` first");
   const py = process.env.PYTHON ?? join(root, "services", "api", ".venv", "bin", "python");
   const children = [], cleanups = [];
@@ -50,7 +51,7 @@ export async function startThreadsStack({ dsn, threads = true, apiThreads = true
 
   // ── the fake engine ──
   const TOKEN = secret(), SERVICE_SECRET = secret(), OWNER_CODE = secret() + "-Owner-Code-0123456789";
-  const engine = await startFakeEngine({ certDir: tmp, token: TOKEN, threads });
+  const engine = await startFakeEngine({ certDir: tmp, token: TOKEN, threads, rich });
   cleanups.push(() => engine.stop());
 
   // ── API: development mode (memory nonce store), runtime role, owner login, flag on; no proxy variables at all ──
@@ -73,7 +74,7 @@ export async function startThreadsStack({ dsn, threads = true, apiThreads = true
 
   // ── web (BFF): next start, unified owner login on ──
   const webPort = await freePort();
-  const webEnv = { PATH: process.env.PATH, HOME: process.env.HOME, BACKEND_URL: api, SERVICE_AUTH_SECRET: SERVICE_SECRET, OWNER_AUTH: "on", HEALTH_CACHE_MS: "0" };
+  const webEnv = { PATH: process.env.PATH, HOME: process.env.HOME, BACKEND_URL: api, SERVICE_AUTH_SECRET: SERVICE_SECRET, OWNER_AUTH: "on", HEALTH_CACHE_MS: "0", ...extraWebEnv };
   start("web", join(root, "apps", "web", "node_modules", ".bin", "next"), ["start", "-p", String(webPort), "-H", "127.0.0.1"], { cwd: join(root, "apps", "web"), env: webEnv });
   const web = `http://127.0.0.1:${webPort}`;
   await waitHttp(`${web}/api/health`, "web");

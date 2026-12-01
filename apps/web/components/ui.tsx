@@ -53,6 +53,18 @@ export function ListSkeleton({ rows = 3, h = 64 }: { rows?: number; h?: number }
   );
 }
 
+/** B5: a conversation loading — message-shaped placeholders (an owner bubble, reply lines) of fixed heights: nothing jumps (CLS 0). */
+export function ChatSkeleton() {
+  return (
+    <div className="chat-skel" role="status" aria-label="جارٍ تحميل المحادثة">
+      <span className="skel own" aria-hidden="true" />
+      <span className="skel line" aria-hidden="true" /><span className="skel line" aria-hidden="true" /><span className="skel line short" aria-hidden="true" />
+      <span className="skel own short" aria-hidden="true" />
+      <span className="skel line" aria-hidden="true" /><span className="skel line short" aria-hidden="true" />
+    </div>
+  );
+}
+
 export const Badge = ({ tone, children }: { tone?: "ok" | "warn" | "danger" | "info" | "accent" | "gold"; children: ReactNode }) =>
   <span className={"badge " + (tone ?? "")}>{children}</span>;
 

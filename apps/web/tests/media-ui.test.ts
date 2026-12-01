@@ -167,6 +167,6 @@ describe("viewer safety and robustness (source contract)", () => {
     expect(chat).toContain("localFailed={view.localFailed}"); // the failed-photo tile is passed independently of the caption
     expect(chat).toMatch(/const retryMedia = useCallback\(\(messageId\?: string \| null\) => \{ localMedia\.retry\(\); void basht\.refreshMedia\(messageId\); \}/); // the tile's retry re-reads failed device photos too
     expect(chat).not.toContain("onRetry={basht.reload}"); expect(chat).not.toContain("basht.reload");
-    expect(chat).toMatch(/live && \(/);
+    expect(chat).toMatch(/\.\.\.\(live \? \[/); // B5 perf: the live turn is part of the one keyed list
   });
 });

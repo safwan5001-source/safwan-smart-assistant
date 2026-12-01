@@ -1,7 +1,7 @@
 /**
  * Signing out of the app also clears what this device keeps for the owner (security review L8): local tasks, local chats, activity,
  * reminders, notices and their delivery log, notification preferences, the push-device credentials (after deleting the device at the
- * push server) the files kept in this browser and the device copies of photos sent to BASHT. Only non-private display preferences stay: theme, compact mode, the default task
+ * push server) the files kept in this browser, the device copies of photos sent to BASHT and (B5) the composer's drafts. Only non-private display preferences stay: theme, compact mode, the default task
  * mode, voice sound effects and HQ display prefs.
  */
 import { activityStore, firedStore, noticesStore, prefsStore, pushDeviceStore, remindersStore, tasksStore, threadsStore, tombstonesStore } from "./stores";
@@ -10,6 +10,7 @@ import { clearFiles } from "./files-db";
 import { localAttachments } from "./local-attachments";
 import { setOwnerScope } from "./owner-scope";
 import { authClient } from "./owner-auth";
+import { wipeDrafts } from "./drafts";
 
 /** `attachmentsCleared`: the device-local copies of the photos sent to BASHT (lib/attachment-store). */
 /** IndexedDB can hang (a blocked connection, storage pressure): signing out must not wait for it forever. A wipe that did not finish
@@ -19,12 +20,13 @@ const withTimeout = (p: Promise<boolean>, ms: number): Promise<boolean> => new P
   const t = setTimeout(() => resolve(false), ms);
   p.then((v) => { clearTimeout(t); resolve(v); }, () => { clearTimeout(t); resolve(false); });
 });
-export type WipeResult = { filesCleared: boolean; serverErased: boolean; attachmentsCleared?: boolean };
+/** `draftsCleared` (B5): the composer's drafts on this device (lib/drafts). */
+export type WipeResult = { filesCleared: boolean; serverErased: boolean; attachmentsCleared?: boolean; draftsCleared?: boolean };
 /** «مسح كل البيانات المحلية» (settings): what to tell the owner. Never "done" while anything stayed: the same leftover list as sign-out. */
 export function eraseSummary(r: WipeResult): { ok: boolean; text: string } {
   const left = wipeLeftovers(r);
   if (!left.length) return { ok: true, text: "تم مسح البيانات المحلية وبيانات الإشعارات على الخادم" };
-  const serverOnly = r.filesCleared && r.attachmentsCleared !== false && !r.serverErased;
+  const serverOnly = r.filesCleared && r.attachmentsCleared !== false && r.draftsCleared !== false && !r.serverErased;
   if (serverOnly) return { ok: false, text: "تم مسح البيانات المحلية، لكن تعذر الوصول إلى خادم الإشعارات لحذف نسخته. أعد المحاولة لاحقاً." };
   return { ok: false, text: `مُسحت المهام والمحادثات، لكن تعذّر حذف: ${left.join("، ")}. يمكنك مسح بيانات الموقع من إعدادات المتصفح.` };
 }
@@ -33,6 +35,7 @@ export function wipeLeftovers(r: WipeResult): string[] {
   const left: string[] = [];
   if (!r.filesCleared) left.push("الملفات المحفوظة في هذا المتصفح");
   if (r.attachmentsCleared === false) left.push("نسخ الصور المرسلة إلى باشت على هذا الجهاز");
+  if (r.draftsCleared === false) left.push("مسودات الرسائل على هذا الجهاز");
   if (!r.serverErased) left.push("تسجيل هذا الجهاز لدى خادم الإشعارات (يُعاد حذفه تلقائيًا عند الاتصال)");
   return left;
 }
@@ -46,13 +49,14 @@ async function wipe(): Promise<WipeResult> {
   // local stores first and synchronously: nothing (a slow network, a closed tab) can leave them behind
   tasksStore.reset(); threadsStore.reset(); activityStore.reset();
   remindersStore.reset(); noticesStore.reset(); firedStore.reset(); prefsStore.reset(); tombstonesStore.reset();
+  const draftsCleared = wipeDrafts(); // B5: every owner's drafts (memory and the device)
   const filesCleared = await clearFiles().then(() => true, () => false);
   // the photos sent to BASHT are kept on this device too, per owner (a cache only the owner clears: this is that explicit moment): every scope goes
   const attachmentsCleared = await withTimeout(localAttachments().clearAll(), ATTACHMENT_WIPE_MS);
   // then the push server (it needs the device credentials, so they go last); an unreachable server is reported, never hidden
   const serverErased = await eraseRemoteDevice().catch(() => false);
   if (serverErased) pushDeviceStore.reset(); // otherwise eraseRemoteDevice() kept the credentials (marked erasePending) so the deletion can be retried
-  return { filesCleared, serverErased, attachmentsCleared };
+  return { filesCleared, serverErased, attachmentsCleared, draftsCleared };
 }
 
 /**

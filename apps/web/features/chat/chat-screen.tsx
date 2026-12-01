@@ -14,10 +14,10 @@
  *   owner's message), and the live voice session in the voice panel. Without it: browser dictation, one mic button either way.
  */
 import { useRouter, useSearchParams } from "next/navigation";
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { startTransition, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import Icon from "@/components/icon";
 import Modal from "@/components/modal";
-import { AgentOrb, BrandMark, Empty, ListSkeleton, Notice } from "@/components/ui";
+import { BrandMark, ChatSkeleton, Empty, ListSkeleton, Notice } from "@/components/ui";
 import { useDialogs } from "@/components/dialogs";
 import { aiReady, useAssistant } from "@/components/assistant-context";
 import { useHydrated, useMediaQuery, useStore, useStoreError } from "@/lib/hooks";
@@ -31,7 +31,9 @@ import ModelPanel from "./model-panel";
 import MessageBody from "./message-body";
 import ListenButton from "./listen-button";
 import { useBashtModel } from "./use-basht-model";
-import { replyModelName, summary as modelSummary, reasonLabel, headerModel } from "@/lib/basht-model";
+import { chipModel, replyModelName, reasonLabel, headerModel } from "@/lib/basht-model";
+import ModelChip from "./model-chip";
+import BottomSheet from "@/components/bottom-sheet";
 import { APP_SESSION_KEY, useBashtConversation, useBashtThread } from "./use-basht";
 import ThreadList, { ArchivedBanner, BusyElsewhere, PendingSendBubble, ResumedTag, THREAD_TEXT } from "./thread-list";
 import { useThreadList } from "./use-thread-list";
@@ -44,9 +46,14 @@ import MediaViewer from "@/components/media-viewer";
 import { localRowKey, useLocalAttachments, type PendingLocal } from "./use-local-attachments";
 import { viewerItems, type ViewerItem } from "@/lib/viewer-items";
 import { engineRowView } from "@/lib/engine-row";
+import { rowKeys } from "@/lib/row-keys";
 import { buildTimeline, type TimelineItem } from "@/lib/timeline-items";
 import { ComposerImages, useComposerImages } from "./composer-images";
-import { BashtSearchResults, EarlierButton, ResetDivider, RetryBar, RunSteps, WindowBanner } from "./chat-extras";
+import Composer from "./composer";
+import PlusSheet from "./plus-sheet";
+import { useDraftLifecycle } from "./use-draft";
+import { drafts } from "@/lib/drafts";
+import { BashtSearchResults, ResetDivider, RetryBar, RunSteps, WindowBanner } from "./chat-extras";
 import { modelReadsImages } from "@/lib/image-prep";
 import { AssistantRequestError, assistantService } from "@/lib/assistant";
 import { ensureClaudeSession } from "@/lib/claude-session";
@@ -58,25 +65,38 @@ import { formatTime } from "@/lib/format";
 import { matches } from "@/lib/search";
 import type { Attachment, Message, Thread } from "@/lib/domain";
 import { bashtClient, BashtError, type BashtMessage } from "@/lib/basht-client";
-import { clock, createVoiceNotes, MAX_NOTE_MS, parseVoiceNote, usePlayer, useVoiceAvailability, useVoiceRecorder, voiceAvailability, voicePlayer } from "@/lib/basht-voice";
+import { createVoiceNotes, MAX_NOTE_MS, parseVoiceNote, usePlayer, useVoiceAvailability, useVoiceRecorder, voiceAvailability, voicePlayer } from "@/lib/basht-voice";
 import { isDurableVoiceFailure, useVoiceStatus } from "@/lib/voice-status";
 import { stripMediaMarkers } from "@/lib/speakable";
 import { OPEN_VOICE_EVENT, primeVoiceFromGesture } from "@/lib/voice-launch";
 import { overlayHistory } from "@/lib/overlay-history";
 import { AGENT_STATE_TEXT, agentState, phaseForBrowser, phaseForQuick, setAgentPhase, useAgentActivity } from "@/lib/agent-activity";
 import type { BrowserRef } from "@/lib/domain";
-import { focusKey, focusTarget, newFocusScroll, nextScroll } from "@/lib/chat-scroll";
+import MessageList, { type MessageListHandle } from "./message-list";
+import { pickBanner } from "@/lib/chat-banner";
+import { useNavHeight, useVisualViewport } from "@/lib/visual-viewport";
+import ChatHeader from "./chat-header";
+import BannerSlot from "./banner-slot";
+import ThreadActions from "./thread-actions";
+import "./chat.css";
 
 /** Tap-to-fill starters: they only put text in the composer; nothing is sent until the user presses send. */
-const STARTERS: { label: string; text: string }[] = [
-  { label: "أضف مهمة", text: "/مهمة " },
-  { label: "ذكّرني غدًا", text: "ذكرني بكرة الساعة 9 " },
-  { label: "تصفح تجريبي", text: "/متصفح" },
+const STARTERS: { label: string; hint: string; text: string; icon: "spark" | "tasks" | "clock" | "integrations" }[] = [
+  { label: "رتّب أولويات اليوم", hint: "من مهامك وتذكيراتك", text: "رتّب أولويات اليوم من مهامي وتذكيراتي", icon: "spark" },
+  { label: "أضف مهمة", hint: "«/مهمة» ثم النص", text: "/مهمة ", icon: "tasks" },
+  { label: "ذكّرني غدًا", hint: "تذكير على جهازك", text: "ذكرني بكرة الساعة 9 ", icon: "clock" },
+  { label: "تصفح تجريبي", hint: "قراءة فقط، بموافقتك", text: "/متصفح", icon: "integrations" },
 ];
 
 type Preview = { name: string; url: string; kind: "image" | "pdf" };
 type View = { kind: "main" } | { kind: "engine"; key: string } | { kind: "archive"; id: string };
 type Item = TimelineItem<Message, BashtMessage, PendingLocal>;
+
+/** B5: a hidden heading per message («باشت، 10:42» / «أنت، 10:41») so VoiceOver's headings rotor walks the conversation message by
+ *  message (h2 under the conversation's h1). */
+function MsgHeading({ who, at }: { who: string; at: number }) {
+  return <h2 className="sr-only">{who}{at > 0 ? `، ${formatTime(at)}` : ""}</h2>;
+}
 
 export default function ChatScreen() {
   const hydrated = useHydrated();
@@ -85,34 +105,56 @@ export default function ChatScreen() {
   const { confirm, prompt, toast } = useDialogs();
   const { status, refresh: refreshHealth } = useAssistant();
   const desktop = useMediaQuery("(min-width: 900px)");
+  const root = useRef<HTMLDivElement>(null);
+  // B5: on a phone the conversation follows the visual viewport (the iOS keyboard); nothing changes without visualViewport
+  useVisualViewport(root, { enabled: hydrated && !desktop });
+  useNavHeight(root, hydrated && !desktop);
   const params = useSearchParams();
   const router = useRouter();
 
   const [view, setView] = useState<View>({ kind: "main" });
   const [sheet, setSheet] = useState(false);
+  const [actionsOpen, setActionsOpen] = useState(false); // B5: «إجراءات هذه المحادثة» (the header's title)
   const [voice, setVoice] = useState(false);
   const [voiceAuto, setVoiceAuto] = useState(false); // opened by a press that may start listening at once (lib/voice-launch)
   const [modelOpen, setModelOpen] = useState(false);
   const [offer, setOffer] = useState<ReminderOffer | null>(null);
   const [search, setSearch] = useState("");
   const [showArchived, setShowArchived] = useState(false);
-  const [draft, setDraft] = useState("");
   const [code, setCode] = useState("");
   // one sign-in for the whole app (A1) when the server has it on; otherwise the legacy per-door code form
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   useEffect(() => { let alive = true; void authClient.status().then((s) => { if (alive) setAuth(s); }); return () => { alive = false; }; }, []);
   // login gate: a lapsed owner session goes back to the login page (and returns to this conversation), never to a form in the chat
   const ownerGate = useOwnerGate();
+  useDraftLifecycle(useCallback((m: string) => toast(m, "error"), [toast])); // B5: drafts on this device (written on hide/leave; another tab)
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   // B4 (review I2): «يُرسل…» belongs to the conversation the send was made from; another conversation stays usable meanwhile
   const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set());
   const setBusyFor = (k: string, on: boolean) => setBusyKeys((s) => { const n = new Set(s); if (on) n.add(k); else n.delete(k); return n; });
   const [streaming, setStreaming] = useState<{ threadId: string; text: string } | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  /** B5: «يوقف…» from the tap until the run has really ended (F1: the button answers at once). */
+  const [stopping, setStopping] = useState(false);
+  const stopTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  /** «إيقاف الرد»: a refused stop request (review I-2: a 503) gives the button back at once, with the hook's error shown; a stop the
+   *  engine took but that does not end the run within STOP_WAIT_MS gives it back too, so the owner can try again. */
+  const STOP_WAIT_MS = 8000;
+  const stopReply = async () => {
+    setStopping(true);
+    clearTimeout(stopTimer.current);
+    stopTimer.current = setTimeout(() => setStopping(false), STOP_WAIT_MS);
+    if (!basht.live) { abortRef.current?.abort(); return; }
+    if (!(await basht.stop())) { clearTimeout(stopTimer.current); setStopping(false); }
+  };
+  useEffect(() => () => clearTimeout(stopTimer.current), []);
   const [notice, setNotice] = useState("");
   const [preview, setPreview] = useState<Preview | null>(null);
   const picker = useRef<HTMLInputElement>(null);
-  const log = useRef<HTMLDivElement>(null);
+  const photoPicker = useRef<HTMLInputElement>(null); // B5 «+»: the photo library (images only)
+  const cameraPicker = useRef<HTMLInputElement>(null); // B5 «+»: the camera
+  const filePicker = useRef<HTMLInputElement>(null); // B5 «+»: «ملف» — kept on this device only, pictures included
+  const [plusOpen, setPlusOpen] = useState(false);
   const dictation = useDictation();
   const recorder = useVoiceRecorder();
   const voiceAvail = useVoiceAvailability();
@@ -146,8 +188,10 @@ export default function ChatScreen() {
   const threadEngine = threadsOn ? threadList.engine[tid] : undefined;
   const autoArchived = threadsOn && !!threadEngine && !threadEngine.unknown && threadEngine.archived;
   const ownerArchived = threadsOn && !!openThread?.archived;
-  /** The conversation the composer belongs to right now (one key, "main", for the legacy app). */
-  const convKey = threadsOn ? tid : "main";
+  /** The conversation the composer belongs to right now. The legacy conversation has ONE key in both modes (review I-1): before the
+   *  engine's capability is known the screen cannot tell the modes apart, and a draft (?draft=, early typing) must not land under a
+   *  key the composer stops reading once it is. */
+  const convKey = threadsOn ? tid : LEGACY_TID;
   const convKeyRef = useRef(convKey);
   convKeyRef.current = convKey;
   const busy = busyKeys.has(convKey);
@@ -208,7 +252,8 @@ export default function ChatScreen() {
   const draftParam = params.get("draft");
   useEffect(() => {
     if (draftParam === null) return;
-    setView({ kind: "main" }); setDraft(draftParam.slice(0, 2000)); router.replace("/chat", { scroll: false });
+    // B5: added after the draft that is there, never replacing it (A8)
+    setView({ kind: "main" }); drafts().append(convKeyRef.current, draftParam.slice(0, 2000)); router.replace("/chat", { scroll: false });
     requestAnimationFrame(() => input.current?.focus());
   }, [draftParam]); // eslint-disable-line react-hooks/exhaustive-deps
   // «?voice=1» (the old /calls address, the voice entry points): the voice panel opens inside the conversation.
@@ -257,28 +302,37 @@ export default function ChatScreen() {
     setViewer(i >= 0 ? { items: g, index: i } : { items: [item], index: 0 });
   }, []);
 
-  // Follow new messages only while the owner is at the bottom: reading older messages is never yanked away by a poll; opening a
-  // conversation or sending jumps to the end (instantly — a smooth scroll over a long conversation lags on a phone).
-  const stick = useRef(true);
-  const [away, setAway] = useState(false);
-  const toBottom = () => { stick.current = true; log.current?.scrollTo({ top: log.current.scrollHeight, behavior: "instant" }); };
-  const onLogScroll = () => {
-    const el = log.current; if (!el) return;
-    const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
-    stick.current = gap < 80; setAway(gap > 400);
-  };
-  useEffect(() => { stick.current = true; }, [view]);
-  const focusScroll = useRef(newFocusScroll());
+  // B5 (P2-B5-6): following, the reading position, the search-hit scroll and «أحدث الرسائل» live in features/chat/message-list
+  const listApi = useRef<MessageListHandle>(null);
+  const loadRef = useRef(basht.loadEarlier);
+  loadRef.current = basht.loadEarlier;
+  const loadEarlier = useCallback(() => { void loadRef.current(); }, []);
+  // one hidden status region (message-list): «باشت يكتب الرد» once when a reply starts, how it ended — never the streaming text (A15)
+  const [announce, setAnnounce] = useState("");
+  /** Says `text` in the status region; the same words again are said again (an invisible mark toggles, so the region changes). */
+  const say = useCallback((text: string) => setAnnounce((a) => (a.replace(/\u200b$/, "") === text && !a.endsWith("\u200b") ? text + "\u200b" : text)), []);
+  const liveRun = view.kind === "main" ? basht.live?.runId ?? null : null;
+  // Codex P2: the direct-Claude fallback (no BASHT engine) streams through `streaming`, not basht.live: its replies are announced the
+  // same way (start once, then how it ended), the streaming text itself never
+  const claudeRun = !bashtOn && streaming ? "claude:" + streaming.threadId : null;
+  const replyRun = liveRun ?? claudeRun;
+  const lastRun = useRef<{ id: string; conv: string } | null>(null);
   useEffect(() => {
-    // B1: a search hit / the first earlier row is scrolled to once (and stops following); picking the same hit again is a new
-    // request. Otherwise follow the newest message while the owner is at the bottom. A streaming reply never pulls the owner
-    // back to the focused row (lib/chat-scroll).
-    const next = nextScroll(focusScroll.current, focusKey(basht.focusId ?? null, basht.focusReq), (k) => !!document.getElementById("m-" + focusTarget(k)), stick.current);
-    if (next?.to === "focus") { stick.current = false; document.getElementById("m-" + focusTarget(next.id))?.scrollIntoView({ block: "center" }); }
-    else if (next?.to === "bottom") toBottom();
-  }, [items.length, archived?.messages.length, basht.messages, basht.live?.text, streaming?.text, view, basht.focusId, basht.focusReq]);
-  // B4: an «غير مؤكدة» bubble that appears (or goes) follows the same rule: seen when the owner is at the bottom
-  useEffect(() => { if (threadsOn && stick.current) toBottom(); }, [threadsOn, threadHook.pending.length]);
+    const conv = view.kind === "main" ? convKey : "";
+    if (replyRun && replyRun !== lastRun.current?.id) say("باشت يكتب الرد");
+    // only a reply that ended HERE is announced; leaving the conversation is not «اكتمل» (review M-3)
+    else if (!replyRun && lastRun.current && lastRun.current.conv === conv) say(activity.phase === "stopped" ? "أُوقف الرد" : activity.phase === "reply_failed" ? "تعذّر رد باشت" : "اكتمل رد باشت");
+    lastRun.current = replyRun ? { id: replyRun, conv } : null;
+  }, [replyRun, activity.phase]); // eslint-disable-line react-hooks/exhaustive-deps -- conv is read with the run, not a trigger
+  // review I-6: the log is silent, so a new approval request is announced here (the resume-guard card included)
+  // m-2: by REQUEST id (ids are unique across conversations): a request is said once on this page, so returning to a conversation
+  // whose request still waits says nothing again; a new one there (or anywhere) is said
+  const announcedApprovals = useRef(new Set<string>());
+  const onApprovals = useCallback((ids: string[]) => {
+    const fresh = ids.filter((id) => !announcedApprovals.current.has(id));
+    fresh.forEach((id) => announcedApprovals.current.add(id));
+    if (fresh.length) say("طلب ينتظر موافقتك");
+  }, [say]);
   // B1: a picked search hit opens once its conversation is on screen
   useEffect(() => {
     if (!jump || basht.messages === null || engineKey !== jump.key) return;
@@ -295,10 +349,11 @@ export default function ChatScreen() {
 
   /** The voice panel takes the microphone: a composer voice note still recording is cancelled (never kept running behind it). */
   /** The conversation a voice session was opened in: its turns go there even if another one is opened meanwhile (review I3, §3.6). */
-  const voiceKey = useRef<string>("main");
+  const voiceKey = useRef<string>(LEGACY_TID);
   const openVoice = (autostart = false) => { recorder.cancel(); voiceKey.current = convKeyRef.current; setVoiceAuto(autostart); setVoice(true); };
   const closeVoice = () => { setVoice(false); setVoiceAuto(false); };
-  const resetComposer = () => { dictation.abort(); recorder.cancel(); notes.current?.cancel(); setDraft(""); setAttachments([]); setNotice(""); };
+  // B5: the draft stays with its conversation (lib/drafts); a switch writes it to the device at once
+  const resetComposer = () => { dictation.abort(); recorder.cancel(); notes.current?.cancel(); drafts().flush(); setAttachments([]); setNotice(""); };
   /** B4: open one of the owner's conversations in the writable view. */
   const goThread = (t: string) => {
     resetComposer(); setListNotice("");
@@ -311,22 +366,36 @@ export default function ChatScreen() {
     if ((params.get("t") ?? null) !== t) router.replace(t ? `/chat?t=${t}` : "/chat", { scroll: false });
   };
 
+  /** A suggestion or quick command fills the composer only (never sends): into an empty draft as is, after an existing one. */
+  const fillDraft = (t: string) => { const d = drafts(); if (d.get(convKeyRef.current).trim()) d.append(convKeyRef.current, t); else d.set(convKeyRef.current, t); };
   /** Records a local event in the conversation's own on-device thread (created on first use). */
   const local = async (text: string, extra: { role?: Message["role"]; attachments?: Attachment[]; browser?: BrowserRef } = {}) => {
     const r = await runCommand("chat.send", { threadId: null, main: true, text, ...extra, ...(threadsOn && tid !== LEGACY_TID ? { tid } : {}) });
     return r.status === "executed" ? r.data : null;
   };
 
+  /** Conversations with a send in flight — set at the tap itself, before the screen re-renders (a second tap never sends twice). */
+  const sendingIn = useRef(new Set<string>());
   const send = async () => {
-    const text = draft.trim();
+    const raw = drafts().get(convKey); // B5: the conversation's own draft (lib/drafts)
+    const text = raw.trim();
     const photos = bashtOn ? pics.images : [];
     // same barrier as the send button (Enter submits here too): never send while photos are still being prepared
     if (bashtOn && pics.preparing) { setNotice("انتظر حتى تُجهَّز الصور، ثم أرسل."); return; }
     if ((!text && !attachments.length && !photos.length) || busy || view.kind !== "main") return;
     // review I2: this send belongs to the conversation it was made from, whatever is open when its answer comes back
     const sendKey = convKey;
+    if (sendingIn.current.has(sendKey)) return;
+    sendingIn.current.add(sendKey);
+    // perf (verifier round 2): the tap's own task ends here — the send's work and the screen's re-render run in the next task, so a
+    // phone never shows one long task at the tap (the text sent is the draft as it was at the tap: `raw`)
+    await new Promise<void>((r) => setTimeout(r, 0));
     const stillHere = () => convKeyRef.current === sendKey;
-    setBusyFor(sendKey, true); dictation.abort(); stick.current = true;
+    /** The text became a send record (or a quick command ran): it leaves THIS conversation's draft at once, whatever is open now —
+     *  it lives in the sent bubble (or the «غير مؤكدة» one) from here, so it can never go a second time with a new id. */
+    const clearSent = () => drafts().consume(sendKey, raw);
+    // the busy look is a transition: React renders it in slices, never as one long task (the ref above already blocks a second send)
+    startTransition(() => setBusyFor(sendKey, true)); dictation.abort(); listApi.current?.toBottom(); // a send goes to the end at once
     try {
       const quick: QuickReply = text ? await runQuickCommand(text) : { handled: false };
       // Free text needs a brain that is really reachable: otherwise nothing is recorded as sent and the draft stays.
@@ -346,7 +415,7 @@ export default function ChatScreen() {
       const id = keepLocally ? await local(text, { attachments }) : attachments.length ? await local("", { attachments }) : mainThread?.id ?? null;
       if (keepLocally && !id) {
         // a quick command has ALREADY run: clear it so a retry can never repeat its effect (no duplicate task/reminder)
-        if (quick.handled) { setDraft(""); setAttachments([]); setNotice("نُفّذ الأمر، لكن تعذر حفظه في المحادثة على هذا الجهاز."); }
+        if (quick.handled) { clearSent(); setAttachments([]); setNotice("نُفّذ الأمر، لكن تعذر حفظه في المحادثة على هذا الجهاز."); }
         else setNotice("تعذر حفظ الرسالة على هذا الجهاز.");
         return;
       }
@@ -364,14 +433,14 @@ export default function ChatScreen() {
         else await local("لا توجد جلسة متصفح تفاعلية نشطة. ابدأ واحدة بالأمر: /متصفح تفاعلي", { role: "system" });
       }
       // a handled quick command (incl. the browser card) is final: it is never forwarded to a model (review F4)
-      if (quick.handled) { if (quick.reply) await local(quick.reply, { role: "system" }); setDraft(""); }
+      if (quick.handled) { if (quick.reply) await local(quick.reply, { role: "system" }); clearSent(); }
       else if (ready && (text || photos.length)) {
         if (bashtOn) {
           // B2: a model that does not read images would never see them — say so before sending
           if (photos.length && modelReadsImages(model.state?.model.id, model.models) === false
             && !(await confirm({ title: "النموذج الحالي لا يقرأ الصور", message: "لن يرى باشت الصور مع هذا النموذج. يمكنك اختيار نموذج يقرأ الصور من زر النموذج، أو الإرسال على أي حال.", confirmLabel: "إرسال على أي حال" }))) return;
           pics.lock(photos.map((p) => p.id)); // until accepted, the sent photos cannot be removed or revoked (ownership in transit)
-          try { await basht.send(text, photos, threadsOn ? { tid: sendKey } : {}); if (stillHere()) setDraft(""); pics.clear(photos.map((p) => p.id)); } // the draft is cleared only once BASHT accepted the turn
+          try { await basht.send(text, photos, threadsOn ? { tid: sendKey } : {}); clearSent(); pics.clear(photos.map((p) => p.id)); } // the draft is cleared only once BASHT accepted the turn (B4: or recorded it as unknown/interrupted)
           catch (e) { pics.unlock(photos.map((p) => p.id)); if (stillHere() && !(e instanceof ThreadError && e.code === "busy")) setAgentPhase("reply_failed");
             // B4: the busy line names the other conversation itself (BusyElsewhere); an engine archive shows its banner
             if (e instanceof ThreadError && e.code === "archived") void threadList.reload("active");
@@ -379,7 +448,7 @@ export default function ChatScreen() {
           }
         } else if (id) {
           // Direct Claude (CHAT-AI-1) backing the same conversation: the server owns its context, keyed by this thread's id.
-          setDraft("");
+          clearSent();
           const ctl = new AbortController();
           abortRef.current = ctl;
           const keep = async (reply: string) => { if (reply.trim()) await runCommand("chat.send", { threadId: id, text: reply, role: "assistant" }, { origin: "assistant", mode: "execute" }); };
@@ -408,8 +477,8 @@ export default function ChatScreen() {
             await runCommand("chat.send", { threadId: id, text: e instanceof AssistantRequestError ? e.message : e instanceof Error ? e.message : "تعذر الحصول على رد.", role: "system" });
           } finally { setStreaming(null); abortRef.current = null; }
         }
-      } else setDraft("");
-    } finally { setBusyFor(sendKey, false); }
+      } else clearSent();
+    } finally { setBusyFor(sendKey, false); sendingIn.current.delete(sendKey); }
   };
 
   /** A voice note: recorded here, transcribed by the engine, then sent to BASHT as the owner's message (marked as a voice note).
@@ -427,7 +496,8 @@ export default function ChatScreen() {
     },
     canSend: () => sendable.current,
     send: async (text) => { try { await noteDeps.current.basht.send(text); } catch (e) { setAgentPhase("reply_failed"); throw e; } },
-    setDraft, setNotice, setBusy: setNoteBusy,
+    setDraft: (t) => drafts().append(convKeyRef.current, t), // B5: a transcript that could not go is added to the draft, never replacing it
+    setNotice, setBusy: setNoteBusy,
     onError: (e) => noteDeps.current.lapsed(e),
     onLimit: () => noteDeps.current.toast("بلغ التسجيل حده (3 دقائق)، فأُرسل حتى هنا."),
   });
@@ -457,20 +527,22 @@ export default function ChatScreen() {
     if (await basht.unlock(code.trim())) { setCode(""); setNotice(""); } else setNotice("رمز الوصول غير صحيح أو تجاوزت عدد المحاولات.");
   };
 
-  const addFiles = async (list: FileList | null) => {
+  /** `localOnly` (review I-3): the «+» sheet's «ملف · يُحفظ على جهازك فقط» — whatever is picked, a picture included, is kept on this
+   *  device (Files library) and never goes to BASHT. */
+  const addFiles = async (list: FileList | null, { localOnly = false }: { localOnly?: boolean } = {}) => {
     if (!list?.length) return;
     let files = Array.from(list);
     // B2: with BASHT on, photos go to BASHT (prepared on this device); other files stay on the device as before
     const docsSoon = bashtOn && files.some((f) => !f.type.startsWith("image/"));
-    if (bashtOn) { files = await pics.take(files); if (!files.length) { if (picker.current) picker.current.value = ""; return; } }
+    if (bashtOn && !localOnly) { files = await pics.take(files); if (!files.length) { for (const r of [picker, photoPicker, cameraPicker, filePicker]) if (r.current) r.current.value = ""; return; } }
     if (tooLarge(files)) { setNotice("الحد الأقصى لكل ملف 25 ميجابايت."); return; }
     try {
       const items = toLocalFiles(files);
       await putFiles(items);
       setAttachments((old) => [...old, ...items.map(({ id, name }) => ({ id, name }))]);
-      setNotice(docsSoon ? "إرسال المستندات إلى باشت قريبًا؛ حُفظ الملف على جهازك فقط (ملفاتي). الصور تُرسل." : "");
+      setNotice(localOnly ? "حُفظ على جهازك فقط (ملفاتي)؛ لا يُرسل إلى باشت." : docsSoon ? "إرسال المستندات إلى باشت قريبًا؛ حُفظ الملف على جهازك فقط (ملفاتي). الصور تُرسل." : "");
     } catch { setNotice("تعذر حفظ المرفق محلياً. قد تكون مساحة المتصفح ممتلئة."); }
-    finally { if (picker.current) picker.current.value = ""; }
+    finally { for (const r of [picker, photoPicker, cameraPicker, filePicker]) if (r.current) r.current.value = ""; }
   };
   const openAttachment = async (a: Attachment) => {
     try {
@@ -482,6 +554,11 @@ export default function ChatScreen() {
     } catch { setNotice("تعذر فتح المرفق. حاول إعادة فتح الصفحة."); }
   };
 
+  /** B5 the header's «محادثة جديدة»: with independent conversations (B4) a new conversation (never a reset); otherwise B1's reset. */
+  const newThread = async () => {
+    if (!threadsOn) { await startNew(); return; }
+    try { const t = await threadList.create(); goThread(t.tid); toast("بدأت محادثة جديدة"); } catch (e) { toast(e instanceof Error ? e.message : "تعذّر إنشاء المحادثة", "error"); }
+  };
   /** B1 «محادثة جديدة»: a fresh context for the app conversation; nothing is deleted and earlier messages stay readable above the divider. */
   const startNew = async () => {
     if (!(await confirm({ title: "بدء محادثة جديدة؟", message: "يبدأ باشت سياقًا جديدًا لمحادثة التطبيق. لا يُحذف شيء: الرسائل السابقة تبقى قابلة للقراءة أعلى الخط الفاصل.", confirmLabel: "محادثة جديدة" }))) return;
@@ -519,7 +596,10 @@ export default function ChatScreen() {
 
   /** A message kept on this device (the conversation's local events, or an archived thread). */
   const localBubble = (threadId: string, m: Message) => (
-    <article key={m.id} className={"bubble " + (m.role ?? "user")}>
+    // Codex P2: an id, so the reading-position anchor (message-list: article[id]) covers the device-local conversations too (the
+    // direct-Claude fallback, the archive); «l-» never meets an engine row's «m-»
+    <article key={m.id} id={m.id ? "l-" + m.id : undefined} className={"bubble " + (m.role ?? "user")}>
+      <MsgHeading who={(m.role ?? "user") === "user" ? "أنت" : m.role === "system" ? "النظام" : "باشت"} at={m.created} />
       {m.role && m.role !== "user" && <span className="who">{m.role === "system" ? <><Icon name="info" size={14} />النظام</> : <><BrandMark size="xs" />باشت</>}</span>}
       {m.browser
         ? (m.browser.mode === "interactive"
@@ -545,6 +625,7 @@ export default function ChatScreen() {
     const parsed = parseVoiceNote(p.text);
     return (
       <article key={"p-" + p.clientMsgId} className="bubble user">
+        <MsgHeading who="أنت" at={p.sentAt} />
         {parsed.text}
         {p.status === "loading" && <span className="media-thumb loading" aria-busy="true" aria-label="جارٍ تحميل الصورة" />}
         <MessageMedia sessionKey={null} messageId={null} media={[]} local={p.images} localFailed={p.status === "failed"} onOpen={openViewer} onRetry={retryMedia} localOnly />
@@ -563,6 +644,7 @@ export default function ChatScreen() {
     const localImgs = idx >= 0 ? localMedia.byRow.get(localRowKey(m, idx)) : undefined;
     return (
     <article key={key} id={m.id ? "m-" + m.id : undefined} className={"bubble " + m.role + (m.id && m.id === basht.focusId ? " focused" : "")}>
+      <MsgHeading who={m.role === "assistant" ? "باشت" : m.role === "system" ? "النظام" : "أنت"} at={m.at} />
       {m.role === "assistant" && <span className="who"><BrandMark size="xs" />باشت</span>}
       {m.role === "assistant" && m.resumed && <ResumedTag />}
       {note.voice && <span className="voice-tag"><Icon name="mic" size={13} />رسالة صوتية</span>}
@@ -583,19 +665,31 @@ export default function ChatScreen() {
 
   // M: the app conversation's model, read from the engine (refreshed after each reply and each change; never polled)
   const model = useBashtModel(bashtOn && basht.gate === "open", !!basht.live, threadsOn ? tid : undefined);
-  const modelLine = model.supported ? modelSummary(model.state, model.models) : "";
   // B04: the model that really executed the last reply, next to the selected one. Unknown stays unknown (nothing is claimed).
   const lastReplyRow = useMemo(() => [...(basht.messages ?? [])].reverse().find((m) => m.role === "assistant" && m.model && m.provider !== "openclaw") ?? null, [basht.messages]);
   const head = useMemo(() => headerModel(model.supported ? model.state : null, model.models, lastReplyRow), [model.supported, model.state, model.models, lastReplyRow]);
+  // B5 (D-B5-1): the header's chip — this conversation's model as the engine reports it; the fallback shows here as a warning
+  // (it replaced the «آخر رد نفّذه» strip), under the reply («↪ نموذج احتياطي») and in the sheet
+  const chip = view.kind === "main" && bashtOn && basht.gate === "open" ? chipModel(model.state, model.models, head, { supported: model.supported, offline: !engineUp,
+    fellBack: !!(lastReplyRow?.fallback?.to || model.state?.fallback?.to || model.state?.model.source === "fallback") }) : null;
   // Perf: the timeline's bubbles are rebuilt only when the messages (or the model names they show) change. A keystroke, a poll of
   // the live reply or a status update reuses the same elements, so React skips every existing bubble (measured, iPhone emulation:
   // 90 → 15 component renders per keystroke with a 50-message page, 465 → 15 with 300). A bubble that reads other state must add it here.
   // engine rows are keyed by their engine id (stable when earlier rows load above them: a reply being played keeps its «إيقاف»);
   // index + time only for a row without an id
-  const timeline = useMemo(() => items.map((it) => (it.kind === "local" ? localBubble(mainThread!.id, it.m)
-    : it.kind === "pending" ? pendingBubble(it.p) : engineBubble(it.m, it.m.id ? `e-${it.m.id}` : `e-${it.i}-${it.at}`, engineKey, it.i))),
+  /** The rows' React keys (lib/row-keys): BASHT's reply by its RUN — only the run's LAST assistant row, and not while that run is
+   *  live — so the live bubble (`r-<run>`) and the row that replaces it share one key and the finished reply keeps its DOM (perf, B5);
+   *  a tool-use preamble of the same run keeps its engine id (verifier B-1: no duplicate keys). Stable when earlier rows load above. */
+  const liveRunKey = view.kind === "main" ? basht.live?.runId ?? null : null;
+  const timeline = useMemo(() => {
+    const engineRows = items.flatMap((it) => (it.kind === "engine" ? [it] : []));
+    const ks = rowKeys(engineRows, liveRunKey);
+    const keys = new Map(engineRows.map((it, n) => [it, ks[n]] as const));
+    return items.map((it) => (it.kind === "local" ? localBubble(mainThread!.id, it.m)
+      : it.kind === "pending" ? pendingBubble(it.p) : engineBubble(it.m, keys.get(it)!, engineKey, it.i)));
+  },
     // engineBubble also reads basht.focusId (the focused search hit), engineKey (whose media it fetches) and the local photo copies
-    [items, model.models, basht.focusId, engineKey, localMedia.byRow, localMedia.loadingRows]); // eslint-disable-line react-hooks/exhaustive-deps -- the bubble builders only read stable callbacks besides these
+    [items, liveRunKey, model.models, basht.focusId, engineKey, localMedia.byRow, localMedia.loadingRows]); // eslint-disable-line react-hooks/exhaustive-deps -- the bubble builders only read stable callbacks besides these
 
   const others = (threadsOn ? threadHook : basht).sessions.filter((s) => s.key !== APP_SESSION_KEY);
   // B4: a turn ended: the list order (last activity) and the engine's view of the conversation may have changed
@@ -665,90 +759,100 @@ export default function ChatScreen() {
   if (!hydrated) return <div className="page"><h1 className="sr-only">باشت</h1><ListSkeleton rows={4} h={56} /></div>;
 
   const live = view.kind === "main" ? basht.live : null;
+  if (stopping && !live && !(streaming && mainThread && streaming.threadId === mainThread.id)) setStopping(false); // the run ended: the button is itself again
   const liveText = live ? stripMediaMarkers(live.text, { streaming: true }) : ""; // no «MEDIA: /path» marker while it streams
   const claudeLive = streaming && mainThread && streaming.threadId === mainThread.id ? streaming : null;
   const title = view.kind === "main" ? (threadsOn ? openThread?.title ?? (tid === LEGACY_TID ? LEGACY_TITLE : "محادثة") : "باشت") : view.kind === "engine" ? others.find((s) => s.key === view.key)?.label ?? "محادثة" : archived?.title ?? "الأرشيف";
   const busyTitle = threadsOn && threadHook.busyIn && threadHook.busyIn !== "other" ? threadList.byTid(threadHook.busyIn)?.title ?? (threadHook.busyIn === LEGACY_TID ? LEGACY_TITLE : null) : null;
-  const sub = live ? (live.text ? "يكتب الرد…" : "يفكّر…") : view.kind === "main" ? AGENT_STATE_TEXT[agent].label + (modelLine && agent !== "offline" ? " · " + modelLine : "") : view.kind === "engine" ? "للقراءة فقط" : "أرشيف محلي · للقراءة";
+  const sub = live ? (live.text ? "يكتب الرد…" : "يفكّر…") : view.kind === "main" ? AGENT_STATE_TEXT[agent].label : view.kind === "engine" ? "للقراءة فقط" : "أرشيف محلي · للقراءة";
+
+  // B5: ONE banner under the header, by a fixed priority (lib/chat-banner)
+  const lockedForm = view.kind === "main" && bashtOn && basht.gate === "locked" && auth && !auth.owner_auth;
+  const banner = view.kind === "main" ? pickBanner({
+    locked: !!lockedForm,
+    offline: bashtOn && basht.gate !== "locked" && !engineUp && status.server !== "checking",
+    notConfigured: !bashtOn && !claudeOn && status.server !== "checking",
+    autoArchived, ownerArchived,
+    busyElsewhere: threadsOn && !!threadHook.busyIn,
+    searchWindow: bashtOn && basht.windowed,
+    // review M-5 / I-C: the conversation's HISTORY could not be read (nothing on screen): one retry. Only the history load sets
+    // loadError — a refused stop, send or poll in an empty conversation is the composer's error line, not this banner
+    loadFailed: bashtOn && basht.gate === "open" && basht.messages !== null && basht.messages.length === 0 && basht.loadError,
+  }) : view.kind === "engine" && bashtOn && basht.windowed ? "searchWindow" : null;
+  const bannerNode = banner === "locked" ? (
+    <form className="card card-pad stack" onSubmit={unlock} style={{ gap: 10 }}>
+      <div className="row"><BrandMark size="sm" /><strong>افتح جلسة باشت</strong></div>
+      <small className="muted">محادثة باشت بصلاحيات المالك: أدخل رمز وصول المالك مرة واحدة على هذا الجهاز.</small>
+      <div className="row"><input className="input" type="password" autoComplete="current-password" aria-label="رمز وصول المالك" placeholder="رمز وصول المالك" value={code} onChange={(e) => setCode(e.target.value)} style={{ flex: 1 }} />
+        <button className="btn btn-primary" type="submit">فتح</button></div>
+    </form>
+  ) : banner === "offline" ? <Notice tone="warn" role="status">باشت غير متصل الآن. لن تُرسل الرسائل حتى يعود الاتصال؛ الأوامر السريعة تعمل على جهازك.</Notice>
+    : banner === "notConfigured" ? <Notice tone="info" role="status">لم يُفعَّل محرك باشت على الخادم بعد. الأوامر السريعة تعمل على جهازك، ولن تُرسل الرسائل الأخرى.</Notice>
+    : banner === "autoArchived" || banner === "ownerArchived" ? (
+      <ArchivedBanner kind={autoArchived ? "auto" : "owner"} busy={threadList.busy} onRestore={() => {
+        const t = openThread;
+        const p = autoArchived ? threadList.restoreEngine(tid) : t ? threadList.archive(t, false) : Promise.resolve(null);
+        void p.then(() => { setNotice(""); toast("استُعيدت المحادثة"); }, (e: unknown) => toast(e instanceof Error ? e.message : "تعذّرت الاستعادة", "error"));
+      }} />
+    ) : banner === "busyElsewhere" ? <BusyElsewhere title={busyTitle} onOpen={threadHook.busyIn !== "other" && threadHook.busyIn !== tid ? () => goThread(threadHook.busyIn!) : undefined} onDismiss={threadHook.clearBusy} />
+    : banner === "searchWindow" ? <WindowBanner onBack={basht.backToLatest} />
+    : banner === "loadFailed" ? (
+      <div className="load-failed" role="alert"><span>تعذّر تحميل المحادثة.</span>
+        <button type="button" className="btn btn-sm" onClick={() => { refreshHealth(); basht.refresh(); }}>أعد المحاولة</button></div>
+    ) : null;
 
   return (
-    <div className="page">
-      <h1 className="sr-only">باشت</h1>
+    <div className="page chat-page" ref={root}>
       {storageError && <Notice tone="warn" role="alert">{storageError}</Notice>}
       <div className="chat">
         <aside className="chat-side" aria-label="المحادثات">{desktop && list}</aside>
         <section className="chat-main" aria-label="المحادثة الحالية">
-          <div className="chat-head">
-            {!desktop && <button className="icon-btn mobile-only" onClick={() => setSheet(true)} aria-label="المحادثات والأرشيف" aria-haspopup="dialog"><Icon name="menu" size={21} /></button>}
-            <div className="chat-agent">
-              <AgentOrb state={agent} size="sm" />
-              <span className="grow"><span className="who-name">{title}</span><small role="status">{sub}</small>
-</span>
-            </div>
-            {view.kind !== "archive" && bashtOn && <button className="icon-btn" onClick={() => { refreshHealth(); basht.refresh(); }} aria-label="تحديث المحادثة"><Icon name="repeat" size={20} /></button>}
-            {view.kind === "main" && model.supported && <button className="icon-btn" onClick={() => { setModelOpen(true); void model.reload(); }} aria-label="النموذج والقدرات" aria-haspopup="dialog"><Icon name="spark" size={20} /></button>}
-            {view.kind === "main" && <button className="icon-btn" onClick={() => { primeVoiceFromGesture(); openVoice(true); }} aria-label="محادثة صوتية بالتناوب مع باشت — يبدأ الاستماع فورًا" title="محادثة صوتية: يبدأ الاستماع فورًا (أو اضغط مطولًا على زر باشت في الأسفل)"><Icon name="wave" size={21} /></button>}
-          </div>
+          <ChatHeader title={title} status={sub} tone={live ? "live" : view.kind === "main" ? AGENT_STATE_TEXT[agent].tone : "muted"}
+            onOpenThreads={desktop ? undefined : () => setSheet(true)}
+            onOpenActions={view.kind !== "archive" && bashtOn ? () => setActionsOpen(true) : undefined}
+            chip={chip && <ModelChip chip={chip} onOpen={() => { setModelOpen(true); void model.reload(); }} />}
+            onNewThread={view.kind === "main" && bashtOn && basht.gate === "open" ? () => void newThread() : undefined} newDisabled={threadsOn ? threadList.busy : basht.resetting || !!basht.live} />
+          <BannerSlot kind={banner}>{bannerNode}</BannerSlot>
 
-          {view.kind === "main" && !live && head.executed && (
-            <div className="model-exec" role="note" data-differs={head.differs ? "true" : undefined}
-              title={head.differs ? `نُفّذ آخر رد بنموذج ${head.executed} بدلًا من المحدَّد ${head.selected}${head.reason ? ` (${head.reason})` : ""}` : `نفّذ آخر رد: ${head.executed}`}>
-              {head.differs ? <><span aria-hidden="true">↪ </span>نُفّذ بنموذج آخر: <bdi>{head.executed}</bdi>{head.selected ? <> بدلًا من <bdi>{head.selected}</bdi></> : null}{head.reason ? ` · ${head.reason}` : ""}</> : <>آخر رد نفّذه: <bdi>{head.executed}</bdi></>}
-            </div>
-          )}
-          {view.kind === "main" && bashtOn && basht.gate === "locked" && auth && !auth.owner_auth && (
-            <form className="card card-pad stack" onSubmit={unlock} style={{ marginBlockEnd: 8, gap: 10 }}>
-              <div className="row"><BrandMark size="sm" /><strong>افتح جلسة باشت</strong></div>
-              <small className="muted">محادثة باشت بصلاحيات المالك: أدخل رمز وصول المالك مرة واحدة على هذا الجهاز.</small>
-              <div className="row"><input className="input" type="password" autoComplete="current-password" aria-label="رمز وصول المالك" placeholder="رمز وصول المالك" value={code} onChange={(e) => setCode(e.target.value)} style={{ flex: 1 }} />
-                <button className="btn btn-primary" type="submit">فتح</button></div>
-            </form>
-          )}
-          {view.kind === "main" && bashtOn && basht.gate !== "locked" && !engineUp && status.server !== "checking" && (
-            <Notice tone="warn" role="status">باشت غير متصل الآن. لن تُرسل الرسائل حتى يعود الاتصال؛ الأوامر السريعة تعمل على جهازك.</Notice>
-          )}
-          {view.kind === "main" && !bashtOn && !claudeOn && status.server !== "checking" && (
-            <Notice tone="info" role="status">لم يُفعَّل محرك باشت على الخادم بعد. الأوامر السريعة تعمل على جهازك، ولن تُرسل الرسائل الأخرى.</Notice>
-          )}
-
-          {view.kind === "main" && (autoArchived || ownerArchived) && (
-            <ArchivedBanner kind={autoArchived ? "auto" : "owner"} busy={threadList.busy} onRestore={() => {
-              const t = openThread;
-              const p = autoArchived ? threadList.restoreEngine(tid) : t ? threadList.archive(t, false) : Promise.resolve(null);
-              void p.then(() => { setNotice(""); toast("استُعيدت المحادثة"); }, (e: unknown) => toast(e instanceof Error ? e.message : "تعذّرت الاستعادة", "error"));
-            }} />
-          )}
-          <div className="chat-log" ref={log} onScroll={onLogScroll} role="log" aria-live="polite" aria-label="رسائل المحادثة">
-            {view.kind !== "archive" && bashtOn && basht.windowed && <WindowBanner onBack={basht.backToLatest} />}
-            {view.kind !== "archive" && bashtOn && basht.hasEarlier && basht.messages !== null && <EarlierButton onClick={() => void basht.loadEarlier()} busy={basht.loadingOlder} />}
+          <MessageList ref={listApi} listKey={view.kind === "main" ? "c:" + convKey : view.kind === "engine" ? "e:" + view.key : "a:" + view.id}
+            rows={view.kind === "main" ? items.length + (threadsOn ? threadHook.pending.length : 0) + (live || claudeLive ? 1 : 0) /* the reply counts once it lands */ : view.kind === "engine" ? basht.messages?.length ?? 0 : archived?.messages.length ?? 0}
+            ready={view.kind === "archive" || !bashtOn || basht.messages !== null} focusId={view.kind === "archive" ? null : basht.focusId ?? null} focusReq={basht.focusReq}
+            hasEarlier={view.kind !== "archive" && bashtOn && basht.hasEarlier && basht.messages !== null} loadingOlder={basht.loadingOlder} onLoadEarlier={loadEarlier}
+            announce={announce}>
             {view.kind === "main" && (
               <>
-                {bashtOn && basht.gate === "open" && basht.messages === null && <ListSkeleton rows={3} h={48} />}
+                {bashtOn && basht.gate === "open" && basht.messages === null && <ChatSkeleton />}
                 {!items.length && !live && !claudeLive && (bashtOn ? basht.messages !== null || basht.gate !== "open" : true) && (
-                  <Empty icon="spark" brand title="أهلًا، أنا باشت. بماذا أبدأ؟"
-                    action={<div className="suggest" aria-label="اقتراحات للبدء">{STARTERS.map((s) => (
-                      <button key={s.label} type="button" onClick={() => { setDraft(s.text); input.current?.focus(); }}><Icon name="spark" size={15} />{s.label}</button>))}</div>}>
-                    اكتب ما تريد إنجازه؛ ينفّذه باشت بصلاحياتك وذاكرته المشتركة، وتبقى الموافقات الحساسة في مساراتها.
-                    <span style={{ display: "block", marginBlockStart: 8 }}>أوامر سريعة على جهازك: <span className="kbd">/مهمة</span> · <span className="kbd">/متصفح</span> (قراءة فقط) · <span className="kbd">/متصفح تفاعلي</span> (بموافقتك لكل خطوة)</span>
-                  </Empty>
+                  <div className="chat-empty">
+                    <BrandMark size="lg" className="chat-empty-mark" />
+                    <h2 className="chat-empty-title">مرحبًا، بماذا نبدأ؟</h2>
+                    <p className="muted">{threadsOn && tid !== LEGACY_TID ? "محادثة جديدة بسياقها الخاص. شخصية باشت وذاكرته المعتمدة مشتركة."
+                      : "اكتب ما تريد إنجازه؛ ينفّذه باشت بصلاحياتك وذاكرته المشتركة، وتبقى الموافقات الحساسة في مساراتها."}</p>
+                    {/* tap-to-fill: a suggestion only puts text in the composer; nothing is sent until «إرسال» */}
+                    <div className="suggest-grid" role="group" aria-label="اقتراحات للبدء">{STARTERS.map((s) => (
+                      <button key={s.label} type="button" className="suggest-card" onClick={() => { fillDraft(s.text); input.current?.focus(); }}>
+                        <span><Icon name={s.icon} size={16} />{s.label}</span><small>{s.hint}</small></button>))}</div>
+                  </div>
                 )}
-                {timeline}
-                {threadsOn && threadHook.pending.map((p) => (
+                {/* ONE keyed list: the history, the unsettled sends and the live turn. The live reply is keyed by its run like the reply row
+                    that replaces it, with its body in the same slot, so the finished reply keeps its DOM (no second layout of the text) */}
+                {[...timeline,
+                  ...(threadsOn ? threadHook.pending.map((p) => (
                   <PendingSendBubble key={"s-" + p.clientMsgId} p={p} now={Date.now()} busy={busy || !!live} acting={threadHook.acting.has(p.clientMsgId)}
                     onView={() => threadHook.refresh()} onSendNow={() => void threadHook.sendNow(p.clientMsgId)} onIgnore={() => void threadHook.ignore(p.clientMsgId)}
-                    onCopy={() => { setDraft(p.text); requestAnimationFrame(() => input.current?.focus()); }} />
-                ))}
-                {live && (
-                  <>
-                    <article className="bubble user">{parseVoiceNote(live.prompt).voice && <span className="voice-tag"><Icon name="mic" size={13} />رسالة صوتية</span>}{parseVoiceNote(live.prompt).text}<LiveImages images={live.images} onOpen={(its, i) => setViewer({ items: its, index: i })} /></article>
-                    <article className="bubble assistant streaming" aria-busy="true">
+                    onCopy={() => { drafts().append(convKey, p.text); toast("أُضيف النص إلى المسودة"); requestAnimationFrame(() => input.current?.focus()); }} />
+                  )) : []),
+                  ...(live ? [
+                    <article key={"lu-" + live.runId} className="bubble user"><MsgHeading who="أنت" at={live.at} />{parseVoiceNote(live.prompt).voice && <span className="voice-tag"><Icon name="mic" size={13} />رسالة صوتية</span>}{parseVoiceNote(live.prompt).text}<LiveImages images={live.images} onOpen={(its, i) => setViewer({ items: its, index: i })} /></article>,
+                    <article key={"r-" + live.runId} className="bubble assistant streaming" aria-busy="true">
+                      <MsgHeading who="باشت" at={0} />
                       <span className="who"><BrandMark size="xs" />باشت</span>
+                      {false}{false /* the reply row's «resumed» and voice slots: the body stays in the same place */}
                       {liveText ? <MessageBody text={liveText} /> : <span className="muted"><span className="typing" aria-hidden="true"><i /><i /><i /></span> باشت يفكّر…</span>}
                       <RunSteps steps={live.steps} />
-                    </article>
-                  </>
-                )}
-                {bashtOn && basht.gate === "open" && <ApprovalInlineCard active={!!live} thread={threadsOn ? tid : undefined} />}
+                    </article>,
+                  ] : [])]}
+                {bashtOn && basht.gate === "open" && <ApprovalInlineCard active={!!live} thread={threadsOn ? tid : undefined} onPending={onApprovals} />}
                 {claudeLive && (
                   <article className="bubble assistant streaming" aria-busy="true">
                     <span className="who"><BrandMark size="xs" />باشت</span>
@@ -760,52 +864,35 @@ export default function ChatScreen() {
             {view.kind === "engine" && (basht.messages === null ? <ListSkeleton rows={3} h={48} />
               : basht.messages.length ? basht.messages.map((m, i) => engineBubble(m, `r-${i}-${m.at}`, view.key)) : <Empty icon="chat" title="لا رسائل في هذه المحادثة" />)}
             {view.kind === "archive" && (archived ? archived.messages.map((m) => localBubble(archived.id, m)) : <Empty icon="archive" title="المحادثة غير موجودة" />)}
-            {away && <button type="button" className="chat-jump" aria-live="off" onClick={toBottom}><span aria-hidden="true">↓</span>أحدث الرسائل</button>}
-          </div>
+          </MessageList>
 
           {view.kind === "main" ? (
-            <div className="composer">
+            <>
               <input ref={picker} type="file" multiple hidden aria-label="إضافة مرفقات من الجهاز" onChange={(e) => void addFiles(e.target.files)} />
-              {threadsOn && threadHook.busyIn && <BusyElsewhere title={busyTitle} onOpen={threadHook.busyIn !== "other" && threadHook.busyIn !== tid ? () => goThread(threadHook.busyIn!) : undefined} onDismiss={threadHook.clearBusy} />}
-              {bashtOn && basht.failedTurn && !live && <RetryBar text={basht.failedTurn.text} images={basht.failedTurn.images} disabled={busy || !ready} onRetry={() => void basht.retry()} />}
-              <ComposerImages images={pics.images} preparing={pics.preparing} onRemove={pics.remove} submitting={pics.submitting}
-                modelReads={modelReadsImages(model.state?.model.id, model.models)} modelName={model.state?.model.id ? replyModelName(null, model.state.model.id, model.models) : ""} />
-              {attachments.length > 0 && (
-                <div className="row-wrap">
-                  {attachments.map((a) => (
-                    <span key={a.id} className="attach-chip"><Icon name="clip" size={16} /><span>{a.name}</span>
-                      <button className="icon-btn sm" style={{ width: 28, height: 28 }} aria-label={"إزالة المرفق " + a.name} onClick={() => setAttachments((o) => o.filter((x) => x.id !== a.id))}><Icon name="close" size={15} /></button></span>
-                  ))}
-                </div>
-              )}
-              <div className="composer-row">
-                <button className="icon-btn bordered" onClick={() => picker.current?.click()} aria-label="إرفاق ملف" title="إرفاق ملف"><Icon name="clip" size={20} /></button>
-                <textarea ref={input} className="textarea" rows={1} aria-label="اكتب رسالة" placeholder="اكتب لباشت…" value={draft} maxLength={8000}
-                  onChange={(e) => setDraft(e.target.value)} enterKeyHint="send"
-                  onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && desktop) { e.preventDefault(); void send(); } }} />
-                {noteMode
-                  ? <button className={"icon-btn bordered mic-btn " + (recorder.recording ? "recording" : "")} data-kind="engine" disabled={noteBusy || recorder.phase === "starting" || (!recorder.recording && !!live)} aria-pressed={recorder.recording}
-                      aria-label={recorder.recording ? "إنهاء التسجيل وإرسال الرسالة الصوتية" : "تسجيل رسالة صوتية لباشت (يُفرَّغ في محرك باشت)"} title="رسالة صوتية لباشت — تفريغ في محرك باشت"
-                      onClick={() => (recorder.recording ? recorder.stop() : void recordNote())}><Icon name={recorder.recording ? "stop" : "mic"} size={20} /><span className="mic-kind" aria-hidden="true">باشت</span></button>
-                  : <button className={"icon-btn bordered mic-btn " + (dictation.listening ? "recording" : "")} data-kind="dictation" disabled={!dictation.supported} aria-pressed={dictation.listening}
-                      aria-label={dictation.listening ? "إيقاف إملاء المتصفح" : "بدء إملاء المتصفح (ليس تفريغ باشت)"} title={dictation.supported ? "إملاء المتصفح — يكتب كلامك في المربع لتراجعه" : "التعرف الصوتي غير مدعوم في هذا المتصفح"}
-                      onClick={() => (dictation.listening ? dictation.stop() : dictation.start(draft, setDraft))}><Icon name={dictation.listening ? "stop" : "mic"} size={20} /><span className="mic-kind" aria-hidden="true">إملاء</span></button>}
-                {live || claudeLive
-                  ? <button className="icon-btn send-btn stop-btn" onClick={() => (live ? void basht.stop() : abortRef.current?.abort())} aria-label="إيقاف الرد" title="إيقاف الرد"><Icon name="stop" size={20} /></button>
-                  : <button className="icon-btn send-btn" onClick={() => void send()} disabled={busy || pics.preparing || autoArchived || ownerArchived || (!draft.trim() && !attachments.length && !pics.images.length)} aria-label="إرسال"><Icon name="send" size={20} style={{ transform: "scaleX(-1)" }} /></button>}
-              </div>
-              {(recorder.phase !== "idle" || noteBusy) && (
-                <div className="voice-note-bar" role="status">
-                  <span className="rec-dot" data-busy={noteBusy || recorder.starting ? "true" : undefined} aria-hidden="true" />
-                  <span className="grow">{noteBusy ? "يُفرَّغ تسجيلك في محرك باشت ثم يُرسل…" : recorder.starting ? "يفتح الميكروفون… (لم يبدأ التسجيل بعد)"
-                    : <>يسجّل رسالة صوتية لباشت <bdi className="num">{clock(recorder.elapsed)}</bdi> / 3:00 · أوقف التسجيل ليُفرَّغ في محرك باشت ويُرسل</>}</span>
-                  {recorder.phase !== "idle" && <button type="button" className="btn btn-sm" onClick={recorder.cancel} aria-label="إلغاء التسجيل">إلغاء</button>}
-                </div>
-              )}
-              {dictation.listening && <small role="status" style={{ color: "var(--ai-ink)" }}>إملاء المتصفح يستمع الآن (ليس تفريغ باشت)… تحدّث بالعربية ثم راجع النص قبل الإرسال.</small>}
-              {(notice || pics.error || basht.error || dictation.error || recorder.error) && <small role="alert" style={{ color: "var(--danger)" }}>{notice || pics.error || basht.error || dictation.error || recorder.error}</small>}
-              <small className="composer-note">محادثتك مع باشت: منفصلة عن واتساب، بذاكرة باشت المشتركة وصلاحيات المالك، والموافقات الحساسة في مساراتها. الصور تُرسل إلى باشت مضغوطة وبلا بيانات الموقع؛ المستندات تبقى على هذا الجهاز (إرسالها قريبًا).</small>
-            </div>
+              <input ref={photoPicker} type="file" accept="image/*" multiple hidden aria-label="اختيار صور" onChange={(e) => void addFiles(e.target.files)} />
+              <input ref={cameraPicker} type="file" accept="image/*" capture="environment" hidden aria-label="التقاط صورة" onChange={(e) => void addFiles(e.target.files)} />
+              <input ref={filePicker} type="file" multiple hidden aria-label="ملف يُحفظ على جهازك فقط" onChange={(e) => void addFiles(e.target.files, { localOnly: true })} />
+              <Composer conv={convKey} inputRef={input} onSend={() => void send()}
+                onStop={() => void stopReply()}
+                running={!!(live || claudeLive)} stopping={stopping} blocked={busy || autoArchived || ownerArchived}
+                hasAttachments={attachments.length > 0 || pics.images.length > 0} preparing={pics.preparing}
+                voice onVoice={() => { primeVoiceFromGesture(); openVoice(true); }}
+                attach={<button type="button" className="icon-btn bordered plus-btn" onClick={() => setPlusOpen(true)} aria-label="إضافة إلى الرسالة" aria-haspopup="dialog" title="إضافة إلى الرسالة"><Icon name="plus" size={22} /></button>}
+                mic={{ noteMode, recorder, dictation, noteBusy, live: !!live, recordNote: () => void recordNote() }}
+                error={notice || pics.error || basht.error || dictation.error || recorder.error}>
+                {bashtOn && basht.failedTurn && !live && <RetryBar text={basht.failedTurn.text} images={basht.failedTurn.images} disabled={busy || !ready} onRetry={() => void basht.retry()} />}
+                <ComposerImages images={pics.images} preparing={pics.preparing} onRemove={pics.remove} submitting={pics.submitting}
+                  modelReads={modelReadsImages(model.state?.model.id, model.models)} modelName={model.state?.model.id ? replyModelName(null, model.state.model.id, model.models) : ""} />
+                {attachments.length > 0 && (
+                  <div className="row-wrap">
+                    {attachments.map((a) => (
+                      <span key={a.id} className="attach-chip"><Icon name="clip" size={16} /><span>{a.name}</span>
+                        <button className="icon-btn sm" style={{ width: 28, height: 28 }} aria-label={"إزالة المرفق " + a.name} onClick={() => setAttachments((o) => o.filter((x) => x.id !== a.id))}><Icon name="close" size={15} /></button></span>
+                    ))}
+                  </div>
+                )}
+              </Composer>
+            </>
           ) : (
             <Notice tone="info">{view.kind === "engine" ? "هذه المحادثة للقراءة فقط من التطبيق." : "أرشيف محلي على هذا الجهاز للقراءة؛ الرسائل الجديدة تُكتب في محادثة باشت."}
               {" "}<button className="btn-link" onClick={() => go({ kind: "main" })}>العودة إلى باشت</button></Notice>
@@ -820,14 +907,21 @@ export default function ChatScreen() {
         </div>
       </Modal>
 
-      <Modal open={modelOpen} onClose={() => setModelOpen(false)} label="النموذج والقدرات" variant="sheet">
-        <ModelPanel models={model.models} state={model.state} busy={model.busy} error={model.error}
-          onApply={(c) => { void model.apply(c).then((e) => { if (!e) toast(threadsOn ? "تم التطبيق على هذه المحادثة" : "تم التطبيق على محادثة باشت"); }); }} onClose={() => setModelOpen(false)} />
-      </Modal>
+      <PlusSheet open={plusOpen && view.kind === "main"} onClose={() => setPlusOpen(false)} photos={photoPicker} camera={cameraPicker} file={filePicker}
+        photoCount={pics.images.length} modelReadsImages={bashtOn ? modelReadsImages(model.state?.model.id, model.models) : null}
+        onFill={(t) => { fillDraft(t); requestAnimationFrame(() => input.current?.focus()); }} />
+      <ThreadActions open={actionsOpen} onClose={() => setActionsOpen(false)} title={title} refresh={() => { refreshHealth(); basht.refresh(); }}
+        thread={threadsOn && view.kind === "main" ? openThread ?? null : null} list={threadsOn ? threadList : null} onOpen={goThread} onResetLegacy={threadHook.resetLegacy} />
+
+      <BottomSheet open={modelOpen && view.kind === "main"} onClose={() => setModelOpen(false)} label="النموذج والقدرات" title="النموذج" size="large"
+        subtitle={threadsOn ? <>لهذه المحادثة فقط · <bdi>{title}</bdi></> : "لمحادثة التطبيق"}>
+        <ModelPanel models={model.models} state={model.state} busy={model.busy} error={model.error} conversation={threadsOn ? title : null} replying={!!basht.live}
+          onApply={(c) => { void model.apply(c).then((e) => { if (!e) toast(threadsOn ? "تم التطبيق على هذه المحادثة" : "تم التطبيق على محادثة باشت"); }); }} />
+      </BottomSheet>
 
       <Modal open={voice} onClose={closeVoice} label="محادثة صوتية مع باشت" variant="voice">
         <VoicePanel live={liveVoice} autostart={voiceAuto} onClose={closeVoice}
-          onUse={(t) => { closeVoice(); setView({ kind: "main" }); setDraft(t); requestAnimationFrame(() => input.current?.focus()); }} />
+          onUse={(t) => { closeVoice(); setView({ kind: "main" }); drafts().append(convKeyRef.current, t); requestAnimationFrame(() => input.current?.focus()); }} />
       </Modal>
 
       <Modal open={!!preview} onClose={() => setPreview(null)} label={preview ? "معاينة " + preview.name : "معاينة"}>

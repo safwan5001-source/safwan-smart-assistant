@@ -1,0 +1,286 @@
+/* ── BASHT conversation screen (B5) ─────────────────────────────────────────────────────────────────────────────────────────────
+   Loaded with the screen only (features/chat/chat-screen imports it). Logical properties only (RTL), the official palette only:
+   the tokens below are derived ROLES (docs/brand/BASHT-UI.md, B5 section), never new colours. Glass on four fixed surfaces only:
+   the header, the banner, «أحدث الرسائل» and the bottom bar — nothing inside the scrolling log. */
+:root {
+  --glass-strong: rgba(255, 255, 255, .86);
+  --glass-edge: inset 0 -1px 0 rgba(23, 19, 43, .06), inset 0 1px 0 rgba(255, 255, 255, .7);
+  --hairline: rgba(23, 19, 43, .07);
+  --own-bubble: var(--grad-brand); --own-text: #fff; --own-shadow: 0 10px 22px -16px rgba(76, 29, 149, .9);
+  --field: #fff; --field-border: #e3ddf3;
+  --elev-float: 0 12px 32px -12px rgba(76, 29, 149, .28);
+  --code-bg: #f6f4fc;
+  --table-head: #f4f2fb; --table-row: rgba(76, 29, 149, .03); --sticky-col: #fff;
+  --skel-a: #eeebf7; --skel-b: #f8f6fd;
+  --chat-header-h: 56px; --composer-h: 54px; --measure: 720px;
+  --z-header: 20; --z-banner: 19; --z-jump: 18; --z-composer: 21;
+}
+:root[data-theme="dark"] {
+  --glass-strong: rgba(20, 14, 38, .84);
+  --glass-edge: inset 0 -1px 0 rgba(0, 0, 0, .06), inset 0 1px 0 rgba(255, 255, 255, .04);
+  --hairline: rgba(255, 255, 255, .07);
+  --own-shadow: 0 10px 22px -16px rgba(0, 0, 0, .9);
+  --field: #1d1536; --field-border: #3a2d5c;
+  --elev-float: 0 12px 32px -12px rgba(0, 0, 0, .7);
+  --code-bg: #140e27;
+  --table-head: #221a3d; --table-row: rgba(255, 255, 255, .04); --sticky-col: #191230;
+  --skel-a: #221a3d; --skel-b: #2b2149;
+}
+
+/* ── the page: on a phone the conversation is the whole screen above the bottom bar, sized to the VISUAL viewport (lib/visual-viewport:
+   --vvh / --vv-top; without JS: 100dvh, as before). The keyboard hides the bottom bar (globals.css) and the root follows the keyboard. */
+.chat-page { gap: 10px; }
+.chat { display: grid; grid-template-columns: minmax(0, 1fr); height: calc(100dvh - var(--topbar-h) - env(safe-area-inset-top) - var(--bottom-nav-h) - env(safe-area-inset-bottom) - 2 * var(--space)); min-height: 420px; border: 1px solid var(--border); border-radius: var(--radius-xl); overflow: hidden; background: var(--surface); box-shadow: var(--shadow); }
+.chat-side { display: none; }
+@media (max-width: 899px) {
+  .chat-page { position: fixed; inset-inline: 0; inset-block-start: var(--vv-top, 0px); block-size: var(--vvh, 100dvh); z-index: 1; display: flex; flex-direction: column;
+    padding: 0 env(safe-area-inset-right) var(--nav-h, calc(var(--bottom-nav-h) + env(safe-area-inset-bottom))) env(safe-area-inset-left); max-width: none; animation: none; gap: 0; }
+  .chat-page[data-kb="open"] { padding-block-end: 0; } /* without a visual viewport, data-kb follows the composer's focus (lib/visual-viewport) */
+  .chat-page > .notice { margin: 8px 12px 0; }
+  .chat { flex: 1 1 0; min-height: 0; height: auto; border: 0; border-radius: 0; background: transparent; box-shadow: none; }
+}
+/* A flex column, not a three-row grid: the log is THE flexible child however many optional strips (the banner, the locked form) sit above
+   it, and everything else keeps its own height, so the composer can never be pushed out of the box. */
+.chat-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; position: relative; }
+.chat-main > * { flex: none; }
+.chat-main > .chat-log { flex: 1 1 0; min-height: 0; }
+
+/* ── the header (features/chat/chat-header) ── */
+.chat-head { position: relative; z-index: var(--z-header); display: flex; align-items: center; gap: 2px; padding: 6px 6px; min-block-size: var(--chat-header-h);
+  background: var(--glass-strong); -webkit-backdrop-filter: saturate(180%) blur(20px); backdrop-filter: saturate(180%) blur(20px); box-shadow: var(--glass-edge); border-block-end: 1px solid var(--hairline); }
+/* Codex P2: the phone's safe-area inset AFTER the base rule (its `padding` shorthand would otherwise reset it): on an iPhone with a notch,
+   above all as an installed PWA, the header's controls sit below the status bar */
+@media (max-width: 899px) {
+  .chat-head { padding-block-start: calc(6px + env(safe-area-inset-top)); min-block-size: calc(var(--chat-header-h) + env(safe-area-inset-top)); }
+}
+.chat-title { flex: 1; min-width: 0; display: grid; padding-inline: 4px; }
+.chat-h1 { font-size: 16px; line-height: 1.35; font-weight: 700; min-width: 0; }
+.chat-title-btn { position: relative; display: flex; align-items: center; max-inline-size: 100%; min-block-size: 24px; border-radius: 8px; text-align: start; }
+.chat-title-btn::after { content: ""; position: absolute; inset: -10px -6px -16px; } /* a 44 px target over the title and its status */
+.chat-head .who-name { display: block; font-weight: 700; font-size: 16px; line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chat-status { display: flex; align-items: center; min-width: 0; font-size: 12px; line-height: 1.45; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chat-status .state-dot { flex-shrink: 0; }
+/* the model chip (features/chat/model-chip, D-B5-1): 34 px to the eye, a 44 px target; the fallback reads as a warning */
+.model-chip { position: relative; display: inline-flex; align-items: center; gap: 4px; flex-shrink: 1; min-width: 0; max-inline-size: 148px; block-size: 34px; padding-inline: 12px 8px;
+  border-radius: 99px; background: var(--surface-2); color: var(--text); border: 1px solid var(--border); font-size: 13px; font-weight: 600; }
+@media (min-width: 390px) { .model-chip { max-inline-size: 164px; } }
+.model-chip::after { content: ""; position: absolute; inset: -5px -2px; }
+.model-chip-text { display: flex; align-items: center; min-width: 0; overflow-x: clip; overflow-y: visible; white-space: nowrap; } /* never clip the Arabic glyphs' height; centred (a box with overflow:hidden has its baseline at its bottom edge in WebKit) */
+/* the name gives way first (cut with «…»); a detail never shrinks: it is whole or hidden (verifier m-4) */
+.model-chip-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.model-chip-detail { flex-shrink: 0; }
+.model-chip svg { flex-shrink: 0; color: var(--muted); }
+.model-chip[data-tone="accent"] { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border); }
+.model-chip[data-tone="accent"] svg { color: var(--accent); }
+.model-chip[data-tone="warn"] { background: var(--warn-soft); color: var(--warn); border-color: var(--warn); }
+.model-chip[data-tone="warn"] svg { color: var(--warn); }
+.model-chip[data-loading="true"] { color: var(--muted); }
+.model-chip:disabled { opacity: .6; }
+.model-panel { display: grid; gap: 12px; }
+@media (max-width: 380px) { .model-chip { max-inline-size: 124px; } .model-chip-detail { display: none; } }
+/* 390 px: the level (the first detail) is readable; «سريع»/«احتياطي» are in the name read out and in the sheet. 430 px: all of them */
+@media (max-width: 429px) { .model-chip-detail:not([data-n="0"]) { display: none; } }
+@media (min-width: 430px) { .model-chip { max-inline-size: 200px; } }
+@media (min-width: 900px) {
+  .chat { grid-template-columns: 300px minmax(0, 1fr); height: calc(100dvh - var(--topbar-h) - 120px); }
+  .chat-side { display: grid; grid-template-rows: auto auto 1fr; gap: 10px; padding: 12px; border-inline-end: 1px solid var(--border); min-height: 0; background: var(--surface-2); }
+  .chat-side .threads { overflow-y: auto; }
+  .chat-head .mobile-only { display: none; }
+  .chat-head { padding: 8px 12px; }
+}
+
+/* ── the one banner under the header (features/chat/banner-slot) ── */
+.chat-banner { position: relative; z-index: var(--z-banner); padding: 8px 10px; background: var(--glass-strong); -webkit-backdrop-filter: saturate(180%) blur(20px); backdrop-filter: saturate(180%) blur(20px); border-block-end: 1px solid var(--hairline); }
+.chat-banner > .notice, .chat-banner > .thread-banner, .chat-banner > .thread-busy, .chat-banner > .window-banner, .chat-banner > form { margin: 0; }
+.chat-banner .btn, .chat-banner .btn-link { min-block-size: 44px; }
+
+/* ── the log ── */
+.chat-log { overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 12px; overscroll-behavior: contain; overflow-anchor: none; /* the list anchors itself (message-list): never two corrections */
+  background: radial-gradient(600px 300px at 0% 0%, var(--glow-1), transparent 70%); }
+.bubble { position: relative; max-width: min(86%, 620px); padding: 10px 14px; border-radius: 20px; overflow-wrap: anywhere; white-space: pre-wrap; align-self: flex-start; border-start-start-radius: 6px;
+  background: var(--own-bubble); color: var(--own-text); border: 1px solid transparent; box-shadow: var(--own-shadow); animation: msg-in var(--t) var(--ease); }
+@keyframes msg-in { from { opacity: 0; transform: translateY(6px); } }
+.bubble .meta time { color: rgba(255, 255, 255, .78); }
+.bubble.user .icon-btn, .bubble:not(.system):not(.assistant) .icon-btn { color: rgba(255, 255, 255, .85); }
+.bubble:not(.system):not(.assistant) .icon-btn:hover { background: rgba(255, 255, 255, .14); }
+.bubble:not(.system):not(.assistant) .attach-chip { background: rgba(255, 255, 255, .14); border-color: rgba(255, 255, 255, .25); color: #fff; }
+.bubble.system, .bubble.assistant { align-self: flex-end; background: var(--surface-2); color: var(--text); border-color: var(--border); border-start-start-radius: 20px; border-start-end-radius: 6px; box-shadow: none; }
+.bubble.system { background: var(--surface-2); font-size: 14.5px; }
+/* B5: the owner's bubble stays on the start side (right in RTL, as before); BASHT's reply is the full width — no bubble, read first */
+.bubble.user { max-width: min(82%, 560px); font-size: 15.5px; line-height: 1.65; }
+.bubble.assistant { align-self: stretch; max-width: var(--measure); padding: 0 2px; border: 0; border-radius: 0; background: transparent; box-shadow: none; font-size: 16px; line-height: 1.8; }
+.bubble.assistant .who { margin-block-end: 6px; }
+.bubble.assistant .meta { margin-block-start: 2px; color: var(--muted); }
+.bubble.assistant .meta .icon-btn { color: var(--muted); }
+.bubble.focused { outline-offset: 6px; border-radius: 12px; }
+.bubble .who { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 700; color: var(--muted); margin-block-end: 4px; }
+.bubble.assistant .who { color: var(--accent); }
+.bubble .who .brand-mark { width: 20px; height: 20px; }
+.bubble .meta { display: flex; gap: 8px; align-items: center; margin-block-start: 6px; flex-wrap: wrap; }
+.bubble .meta time { font-size: 12px; margin-inline-end: auto; }
+.bubble.system .meta time, .bubble.assistant .meta time { color: var(--muted); }
+/* 44px touch targets without growing the bubble: the small message actions get an invisible hit area */
+.bubble .meta .icon-btn.sm::after { content: ""; position: absolute; inset: -4px; }
+.bubble .meta .icon-btn.sm { position: relative; }
+.bubble .model-tag { font-size: 12px; color: var(--muted); padding: 1px 8px; border-radius: 99px; border: 1px solid var(--border); max-inline-size: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bubble .model-fallback { display: block; margin-block-start: 6px; font-size: 12px; color: var(--warn); }
+.voice-tag { display: flex; align-items: center; gap: 4px; font-size: 11.5px; font-weight: 700; opacity: .85; margin-block-end: 2px; }
+.attach-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; min-height: 36px; padding: 4px 10px; border-radius: 10px; border: 1px solid var(--border-strong); background: var(--surface); font-size: 13px; }
+.attach-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* the log's content column (features/chat/message-list): the bubbles align inside it; the top sentinel loads older messages */
+.log-inner { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.log-top { block-size: 1px; flex-shrink: 0; }
+.chat-log .earlier-row { min-block-size: 44px; align-items: center; }
+/* «أحدث الرسائل»: a 44 px glass circle at the END side (left in RTL — the owner's bubbles are on the right, review M-4), above the
+   composer, with the count of new rows */
+.jump-dock { position: relative; block-size: 0; z-index: var(--z-jump); }
+.chat-jump { position: absolute; inset-block-end: 10px; inset-inline-end: 12px; display: grid; place-items: center; inline-size: 44px; block-size: 44px; border-radius: 50%;
+  background: var(--glass-strong); -webkit-backdrop-filter: saturate(180%) blur(16px); backdrop-filter: saturate(180%) blur(16px); color: var(--accent);
+  border: 1px solid var(--accent-border); box-shadow: var(--elev-float); animation: msg-in var(--t) var(--ease); }
+.jump-count { position: absolute; inset-block-start: -6px; inset-inline-start: -4px; min-inline-size: 20px; block-size: 20px; padding-inline: 5px; border-radius: 99px;
+  background: var(--primary); color: var(--on-primary); font-size: 11.5px; font-weight: 700; line-height: 20px; text-align: center; }
+@media (prefers-reduced-motion: reduce) { .chat-jump, .bubble { animation: none; } }
+
+/* ── the composer (features/chat/composer): one floating pill — [attach/«+»] [draft] [mic] [main button] — strips above it ── */
+.composer { position: relative; z-index: var(--z-composer); padding: 6px 10px 10px; display: grid; gap: 6px; background: transparent; }
+.composer-row { display: flex; gap: 2px; align-items: flex-end; padding: 4px; min-block-size: var(--composer-h); border-radius: 27px; background: var(--field); border: 1px solid var(--field-border);
+  box-shadow: var(--elev-float); transition: border-color var(--t-fast), box-shadow var(--t-fast); }
+.composer-row:focus-within { border-color: var(--accent-border); box-shadow: var(--elev-float), 0 0 0 3px rgba(124, 58, 237, .14); }
+.composer-row .icon-btn.bordered { border-color: transparent; background: transparent; box-shadow: none; border-radius: 50%; }
+.composer-row .icon-btn.bordered:hover:not(:disabled) { background: var(--surface-2); }
+/* the draft: 16 px (no iOS zoom), one line at rest; grows to 6 lines or 35% of the visible screen, then scrolls (lib/autosize) */
+.composer .textarea { resize: none; flex: 1; min-width: 0; min-height: 44px; max-height: min(164px, calc(var(--vvh, 100dvh) * .35)); border: 0; background: transparent; border-radius: 18px;
+  padding: 10px 6px; font-size: 16px; line-height: 24px; box-shadow: none; overflow-y: auto; field-sizing: content; }
+.composer .textarea:focus-visible { box-shadow: none; outline: none; }
+.composer-line { display: block; padding-inline: 10px; font-size: 13px; line-height: 1.5; }
+.composer-error { color: var(--danger); }
+.primary-btn { flex-shrink: 0; }
+.primary-btn[data-kind="voice"], .primary-btn[data-kind="voice"]:hover:not(:disabled) { background: var(--accent-soft); color: var(--accent); box-shadow: none; filter: none; }
+.primary-btn.stop-btn, .primary-btn.stop-btn:hover:not(:disabled) { background: var(--text); color: var(--bg); box-shadow: none; }
+.primary-btn[data-kind="stopping"]:disabled { opacity: .7; }
+.primary-btn .spinner { width: 18px; height: 18px; border-color: currentColor; border-top-color: transparent; }
+@media (min-width: 900px) { .composer { padding: 8px 14px 14px; } }
+/* the composer mic says which transcription it is: BASHT's engine (voice note) or the browser's dictation */
+.mic-btn { position: relative; }
+.mic-kind { position: absolute; inset-block-end: -7px; inset-inline: 0; margin-inline: auto; inline-size: max-content; padding: 0 5px; border-radius: 99px; font-size: 9.5px; font-weight: 700; line-height: 14px; background: var(--surface); border: 1px solid var(--border); color: var(--muted); pointer-events: none; }
+.mic-btn[data-kind="engine"] .mic-kind { color: var(--accent); border-color: var(--accent-border); }
+.voice-note-bar { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-radius: 14px; background: var(--danger-soft); color: var(--text); font-size: 13px; }
+.voice-note-bar .grow { flex: 1; }
+.rec-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--danger); animation: pulse 1.4s ease-in-out infinite; flex-shrink: 0; }
+.rec-dot[data-busy] { background: transparent; color: var(--accent); }
+
+/* ── rich replies (Markdown, features/chat/message-body): logical properties; every block picks its own direction, code is LTR ── */
+.bubble .md-body { white-space: normal; display: grid; gap: 8px; min-width: 0; }
+.bubble.system:has(.md-table, .md-code) { max-width: min(96%, 680px); }
+.md-body :is(p, ul, ol, blockquote, pre, hr, h3, h4, h5, h6) { margin: 0; }
+.md-body :is(p, td) { white-space: pre-line; } /* a single line break in a reply stays a line break, as in plain text */
+.md-body :is(h3, h4, h5, h6) { line-height: 1.45; font-weight: 700; margin-block-start: 4px; }
+.md-body .md-h1 { font-size: 18px; } .md-body .md-h2 { font-size: 16.5px; } .md-body .md-h3 { font-size: 15.5px; } .md-body .md-h4 { font-size: 15px; color: var(--muted); }
+.md-body :is(ul, ol) { padding-inline-start: 1.4em; display: grid; gap: 2px; }
+.md-body ul { list-style: disc; } .md-body ol { list-style: decimal; } .md-body ul ul { list-style: circle; }
+.md-body li::marker { color: var(--muted); }
+.md-body :is(ul, ol).contains-task-list { list-style: none; padding-inline-start: .2em; }
+.md-body input[type="checkbox"] { margin-block: 0; margin-inline: 0 6px; vertical-align: middle; accent-color: var(--primary); }
+.md-body blockquote { padding: 2px 12px; border-inline-start: 3px solid var(--accent-border); color: var(--muted); }
+.md-body hr { width: 100%; border: 0; border-block-start: 1px solid var(--border-strong); }
+.md-body a { color: var(--accent); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px; }
+.md-body code { font-size: .88em; padding: .08em .4em; border-radius: 6px; background: var(--surface-2); border: 1px solid var(--border); unicode-bidi: isolate; overflow-wrap: anywhere; }
+.md-body .md-code { min-width: 0; border: 1px solid var(--border); border-radius: var(--radius); background: var(--code-bg); overflow: hidden; }
+.md-body .md-code-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-inline: 12px 2px; border-block-end: 1px solid var(--border); color: var(--muted); }
+.md-body .md-code-lang { font-family: var(--font-mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.md-body .md-code-copy { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding-inline: 12px; border-radius: 10px; color: var(--text); font-size: 13px; font-weight: 600; flex-shrink: 0; }
+.md-body .md-code-copy:hover { background: var(--surface-3); }
+.md-body pre { --cover: var(--code-bg); padding: 12px 14px; overflow-x: auto; font-size: 13px; line-height: 1.6; white-space: pre; tab-size: 2; overscroll-behavior-x: contain; }
+.md-body pre code { padding: 0; border: 0; border-radius: 0; background: none; font-size: inherit; white-space: inherit; overflow-wrap: normal; }
+/* B5 tables: SIDEWAYS scrolling inside the table only — no vertical scroll inside the log (A16) */
+.md-body .md-table { overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; --cover: var(--surface); }
+/* scroll shadows: a soft edge appears on the side that has more columns / code to scroll to (CSS only; works in both directions) */
+.md-body :is(.md-table, pre) {
+  background: linear-gradient(to right, var(--cover) 40%, transparent) left / 32px 100% no-repeat local, linear-gradient(to left, var(--cover) 40%, transparent) right / 32px 100% no-repeat local,
+    radial-gradient(farthest-side at 0 50%, var(--scroll-shade), transparent) left / 12px 100% no-repeat scroll, radial-gradient(farthest-side at 100% 50%, var(--scroll-shade), transparent) right / 12px 100% no-repeat scroll;
+  --scroll-shade: rgba(23, 19, 43, .18); }
+:root[data-theme="dark"] .md-body :is(.md-table, pre) { --scroll-shade: rgba(0, 0, 0, .6); }
+.md-body table { width: max-content; min-width: 100%; font-size: 14px; border-collapse: separate; border-spacing: 0; }
+.md-body :is(th, td) { padding: 8px 12px; border-block-end: 1px solid var(--border); line-height: 1.6; }
+.md-body td { white-space: normal; min-inline-size: 5em; max-inline-size: 18em; font-variant-numeric: tabular-nums; background: var(--surface); }
+.md-body tbody tr:nth-child(even) td { background-image: linear-gradient(var(--table-row), var(--table-row)); }
+.md-body thead th { position: sticky; inset-block-start: 0; z-index: 1; background: var(--table-head); color: var(--text); font-size: 12.5px; font-weight: 600; }
+/* the first column stays at the start side while the rest scrolls */
+.md-body :is(td, th).first { position: sticky; inset-inline-start: 0; z-index: 1; background-color: var(--sticky-col); border-inline-end: 1px solid var(--border); }
+.md-body thead th.first { z-index: 2; background: var(--table-head); }
+/* numeric columns: left-to-right, aligned on the units, tabular digits — never reversed by the paragraph's direction */
+.md-body :is(td, th).num { direction: ltr; text-align: end; font-variant-numeric: tabular-nums; white-space: nowrap; min-inline-size: 0; }
+.md-tablebox { margin: 0; min-width: 0; display: grid; border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; background: var(--surface); }
+.md-table-bar { display: flex; align-items: center; gap: 2px; padding-inline: 12px 2px; font-size: 12.5px; color: var(--muted); border-block-end: 1px solid var(--border); background: var(--surface); }
+.md-table-bar .grow { flex: 1; }
+.md-tool { display: inline-flex; align-items: center; gap: 4px; min-block-size: 44px; padding: 0 10px; border-radius: 10px; font-size: 13px; font-weight: 600; color: var(--text); }
+.md-tool:hover { background: var(--surface-2); }
+.md-body .md-table[data-folded="true"] tbody tr:nth-child(n+26) { display: none; }
+.md-more { justify-self: start; min-block-size: 44px; padding: 0 12px; font-size: 13.5px; font-weight: 600; color: var(--accent); }
+.md-body pre[data-folded="true"] { max-block-size: calc(30 * 1.6em + 24px); overflow-x: auto; overflow-y: hidden; /* Codex P2: still scrolls sideways */ -webkit-mask-image: linear-gradient(to bottom, #000 82%, transparent); mask-image: linear-gradient(to bottom, #000 82%, transparent); }
+.md-table-sheet .md-table-big { overflow: auto; max-block-size: calc(92dvh - 120px); border: 1px solid var(--border); border-radius: var(--radius); }
+.md-body tbody tr:last-child td { border-block-end: 0; }
+.md-body :is(pre, .md-table):focus-visible { outline-offset: -3px; }
+.md-body .md-img { max-width: 100%; height: auto; border-radius: var(--radius); }
+.md-body .md-img-link { display: inline-flex; align-items: center; gap: 6px; }
+@media (forced-colors: active) { .md-body .md-code, .md-body .md-table { border: 1px solid CanvasText; } }
+
+/* ── the conversation list rows (B4's list, the legacy list and the local archive) ── */
+.thread-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px; align-items: center; padding: 4px 4px 4px 8px; border-radius: var(--radius); transition: background var(--t-fast); }
+.thread-item:hover { background: var(--surface-2); }
+.thread-item[aria-current="true"] { background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent-border); }
+.thread-open { text-align: start; min-height: 44px; padding: 4px 8px; display: grid; align-content: center; min-width: 0; }
+.thread-open strong { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.thread-open small { color: var(--muted); font-size: 12px; }
+.threads { display: grid; gap: 2px; align-content: start; overflow-y: auto; padding: 8px; }
+
+/* ── glass: without backdrop-filter, or when the owner asks for less transparency, the four surfaces are solid ── */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) { .chat-head, .chat-banner, .chat-jump { background: var(--surface); } }
+@media (prefers-reduced-transparency: reduce) { .chat-head, .chat-banner, .chat-jump { background: var(--surface); -webkit-backdrop-filter: none; backdrop-filter: none; } }
+@media (forced-colors: active) { .chat-head, .chat-banner, .composer-row { border: 1px solid CanvasText; } }
+
+/* ── B5 drafts: «مسودة محفوظة على هذا الجهاز» when a draft came back from the device ── */
+.draft-tag { display: inline-flex; align-items: center; gap: 4px; justify-self: start; inline-size: max-content; padding: 2px 10px; border-radius: 99px; background: var(--accent-soft); color: var(--accent); font-size: 12px; font-weight: 600; }
+
+/* ── B5 «+» sheet (features/chat/plus-sheet) ── */
+.plus-btn svg { color: var(--accent); }
+.plus-tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.plus-tile { display: grid; justify-items: center; align-content: start; gap: 4px; min-block-size: 112px; padding: 14px 8px; border-radius: var(--radius-lg); background: var(--surface-2); border: 1px solid var(--border); text-align: center; }
+.plus-tile:hover:not(:disabled) { border-color: var(--accent-border); }
+.plus-tile:disabled { opacity: .55; }
+.plus-tile strong { font-size: 15px; font-weight: 700; }
+.plus-tile small { font-size: 12px; color: var(--muted); line-height: 1.4; }
+.plus-ico { display: grid; place-items: center; inline-size: 44px; block-size: 44px; border-radius: 14px; background: var(--accent-soft); color: var(--accent); margin-block-end: 4px; }
+.plus-ico[data-tone="ai"] { background: var(--ai-soft); color: var(--ai-ink); }
+.plus-ico[data-tone="gold"] { background: var(--gold-soft); color: var(--gold-ink); }
+.plus-note { color: var(--warn); font-size: 13px; }
+.plus-group { display: grid; gap: 8px; }
+.plus-group h3 { font-size: 13px; font-weight: 700; color: var(--muted); }
+.sheet-row .grow { flex: 1; min-width: 0; display: grid; }
+.sheet-row small { font-size: 12px; font-weight: 400; color: var(--muted); }
+.plus-foot { display: flex; gap: 8px; align-items: flex-start; font-size: 12.5px; line-height: 1.7; color: var(--muted); }
+.plus-foot svg { flex-shrink: 0; margin-block-start: 3px; color: var(--ok); }
+
+/* ── B5 a new conversation and loading ── */
+.chat-empty { display: grid; justify-items: center; gap: 10px; padding: 24px 4px 8px; text-align: center; margin-block: auto; }
+.chat-empty-mark { inline-size: 84px; block-size: 84px; border-radius: 50%; box-shadow: 0 0 0 3px var(--surface), 0 0 0 5px var(--accent-border), var(--elev-float); }
+.chat-empty-title { font-size: 21px; font-weight: 700; }
+.chat-empty p { max-inline-size: 34ch; font-size: 14px; line-height: 1.7; }
+.suggest-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; inline-size: 100%; max-inline-size: 460px; margin-block-start: 6px; }
+.suggest-card { display: grid; gap: 2px; min-block-size: 64px; padding: 10px 12px; border-radius: var(--radius-lg); background: var(--surface); border: 1px solid var(--border); text-align: start; box-shadow: var(--shadow-sm); }
+.suggest-card span { display: flex; align-items: center; gap: 6px; font-size: 14px; font-weight: 700; }
+.suggest-card svg { color: var(--accent); flex-shrink: 0; }
+.suggest-card small { font-size: 12px; color: var(--muted); }
+.suggest-card:hover { border-color: var(--accent-border); }
+.chat-skel { display: grid; gap: 10px; }
+.chat-skel .skel { display: block; block-size: 14px; border-radius: 8px; background: linear-gradient(100deg, var(--skel-a) 30%, var(--skel-b) 50%, var(--skel-a) 70%); background-size: 200% 100%; animation: media-shimmer 1.4s linear infinite; }
+.chat-skel .skel.own { justify-self: start; inline-size: 62%; block-size: 56px; border-radius: 20px; margin-block: 6px; }
+.chat-skel .skel.own.short { inline-size: 44%; block-size: 44px; }
+.chat-skel .skel.line.short { inline-size: 58%; }
+@media (prefers-reduced-motion: reduce) { .chat-skel .skel { animation: none; } }
+/* the «غير مؤكدة» bubble (B4): the owner's bubble on a light surface, a dashed warning edge */
+.bubble.send-pending { border: 1.5px dashed var(--warn); background: var(--surface); }
+
+/* review M-5: «تعذّر تحميل المحادثة · أعد المحاولة» in the banner slot */
+.load-failed { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 6px 12px; border-radius: var(--radius); background: var(--danger-soft); color: var(--text); font-size: 14px; }
+.load-failed span { flex: 1 1 160px; }
