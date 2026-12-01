@@ -596,7 +596,9 @@ export default function ChatScreen() {
 
   /** A message kept on this device (the conversation's local events, or an archived thread). */
   const localBubble = (threadId: string, m: Message) => (
-    <article key={m.id} className={"bubble " + (m.role ?? "user")}>
+    // Codex P2: an id, so the reading-position anchor (message-list: article[id]) covers the device-local conversations too (the
+    // direct-Claude fallback, the archive); «l-» never meets an engine row's «m-»
+    <article key={m.id} id={m.id ? "l-" + m.id : undefined} className={"bubble " + (m.role ?? "user")}>
       <MsgHeading who={(m.role ?? "user") === "user" ? "أنت" : m.role === "system" ? "النظام" : "باشت"} at={m.created} />
       {m.role && m.role !== "user" && <span className="who">{m.role === "system" ? <><Icon name="info" size={14} />النظام</> : <><BrandMark size="xs" />باشت</>}</span>}
       {m.browser

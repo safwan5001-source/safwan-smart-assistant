@@ -169,3 +169,11 @@ describe("review survivors: the capture's early stop and the jump's words (mutan
     expect(ml).not.toMatch(/said \|\| announce/);
   });
 });
+
+describe("Codex P2: device-local messages take part in the reading-position anchor", () => {
+  it("a local bubble (direct-Claude fallback, archive) has a stable id the anchor selector finds, apart from engine rows", () => {
+    const chat = src("features/chat/chat-screen.tsx");
+    expect(chat).toMatch(/<article key=\{m\.id\} id=\{m\.id \? "l-" \+ m\.id : undefined\} className=\{"bubble " \+ \(m\.role \?\? "user"\)\}>/);
+    expect(src("features/chat/message-list.tsx")).toMatch(/querySelectorAll<HTMLElement>\("article\[id\]"\)/);
+  });
+});
