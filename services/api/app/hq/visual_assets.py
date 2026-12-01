@@ -60,6 +60,9 @@ def propose(conn: psycopg.Connection, p: Principal, *, tenant: str, name: str, k
     same = _one(conn, f"SELECT {_COLS} FROM hq.visual_assets WHERE tenant_id = %s AND name = %s AND sha256 = %s"
                       " AND status IN ('proposed', 'approved') ORDER BY version DESC LIMIT 1", (tenant, name, sha256))
     if same is not None:                                    # idempotent: the same file is never registered twice
+        if same["protected_regions"] != protected_regions or same["rules"] != rules or same["kind"] != kind:
+            # P4 review L: a corrected region list / rules for the same file is never silently dropped
+            raise _err(409, "visual_asset_exists_with_different_metadata", tenant=tenant, asset=str(same["asset_id"]))
         return {"created": False, "asset": same}
     version = conn.execute("SELECT coalesce(max(version), 0) + 1 FROM hq.visual_assets WHERE tenant_id = %s AND name = %s",
                            (tenant, name)).fetchone()[0]

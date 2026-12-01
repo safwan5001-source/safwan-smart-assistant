@@ -288,3 +288,61 @@ def test_visual_assets_tenant_isolation_and_principal_limits(hq, hq_db):
     bad = _asset(name="evil2", protected_regions=[{"x": 0.9, "y": 0.0, "w": 0.5, "h": 0.1}])
     assert code(hq.owner(f"{P}/visual-assets/propose", {"tenant_id": "alpha", **bad})) == "protected_regions_invalid"
     assert OWNER.is_owner and DISPATCHER.is_dispatcher
+
+
+# ── P4 independent review: regression tests ───────────────────────────────────────────────────────────────────────────
+def test_review_m3_dispatcher_only_advances_pending_rows(hq, hq_db, owner_sql, sender):
+    seed(hq)
+    t = ok(_delegate(hq))["task"]
+    ok(hq.dispatcher(f"{P}/tasks/dispatch", {}))                                       # -> woken
+    for sql in ("UPDATE hq.task_dispatches SET status = 'pending', attempts = 0 WHERE task_id = %s",     # revive a finished row
+                "UPDATE hq.task_dispatches SET status = 'cancelled' WHERE task_id = %s"):
+        with as_principal(hq_db.runtime_dsn, DISPATCHER) as c:
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                c.execute(sql, (t["task_id"],))
+    t2 = ok(_delegate(hq, title="second"))["task"]
+    owner_sql.execute("UPDATE hq.task_dispatches SET attempts = 3 WHERE task_id = %s", (t2["task_id"],))
+    with as_principal(hq_db.runtime_dsn, DISPATCHER) as c:
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):                  # attempts never decrease
+            c.execute("UPDATE hq.task_dispatches SET attempts = 0 WHERE task_id = %s", (t2["task_id"],))
+    with as_principal(hq_db.runtime_dsn, DISPATCHER) as c:
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):                  # a session key only with the wake-up
+            c.execute("UPDATE hq.task_dispatches SET session_key = 'hook:hq:forged' WHERE task_id = %s", (t2["task_id"],))
+    # the owner keeps full control (manual retry)
+    owner_sql.execute("SELECT set_config('hq.principal', 'owner', false)")
+    owner_sql.execute("UPDATE hq.task_dispatches SET status = 'pending', attempts = 0 WHERE task_id = %s", (t["task_id"],))
+    owner_sql.execute("SELECT set_config('hq.principal', '', false)")
+
+
+def test_review_m4_m6_audit_wakeup_not_starved_by_budget_and_binding_lives_24h(hq, owner_sql, sender, monkeypatch):
+    from app.hq import store
+
+    seed(hq)
+    a = ok(_delegate(hq, assignee="miyar", kind="audit_request", title="Audit under budget pressure"))["task"]
+    w = ok(_delegate(hq, title="work under budget pressure"))["task"]
+    real = store.preflight_reasons
+    monkeypatch.setattr(store, "preflight_reasons", lambda c, ag, tn, tk: [*real(c, ag, tn, tk), "budget_exhausted"])   # shared cap spent
+    res = {x["task_id"]: x for x in ok(hq.dispatcher(f"{P}/tasks/dispatch", {}))["results"]}
+    assert res[a["task_id"]]["status"] == "woken", res                          # the audit still wakes ...
+    assert res[w["task_id"]]["status"] == "pending" and "budget_exhausted" in res[w["task_id"]]["reason"]   # ... ordinary work waits
+    exp = owner_sql.execute("SELECT expires_at - bound_at FROM hq.session_bindings WHERE task_id = %s", (a["task_id"],)).fetchone()[0]
+    assert exp.total_seconds() == 86400
+
+
+def test_review_l_audit_request_rows_untouchable_by_others_and_null_assignee_refused(hq, hq_db, owner_sql):
+    seed(hq)
+    a = ok(_delegate(hq, assignee="miyar", kind="audit_request", title="Audit"))["task"]
+    with as_principal(hq_db.runtime_dsn, agent_principal("main")) as c:
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            c.execute("UPDATE hq.tasks SET effect_status = 'failed' WHERE task_id = %s", (a["task_id"],))
+    with pytest.raises(psycopg.errors.CheckViolation):
+        owner_sql.execute("INSERT INTO hq.tasks (tenant_id, title, created_by, idempotency_key, state, kind)"
+                          " VALUES ('alpha', 'x', 'owner', 'k-null-audit-1', 'queued', 'audit_request')")
+
+
+def test_review_l_same_file_with_different_regions_is_a_conflict_not_a_silent_replay(hq):
+    seed(hq)
+    r1 = ok(hq.owner(f"{P}/visual-assets/propose", {"tenant_id": "alpha", **_asset()}))
+    assert r1["created"]
+    fixed = _asset(protected_regions=[{"x": 0.0, "y": 0.0, "w": 0.3, "h": 0.3, "label": "logo"}])
+    assert code(hq.owner(f"{P}/visual-assets/propose", {"tenant_id": "alpha", **fixed})) == "visual_asset_exists_with_different_metadata"

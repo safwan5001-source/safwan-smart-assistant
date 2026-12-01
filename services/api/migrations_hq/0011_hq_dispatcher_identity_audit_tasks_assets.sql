@@ -29,6 +29,28 @@ $$;
 CREATE POLICY task_dispatches_dispatcher_read ON hq.task_dispatches FOR SELECT TO safwan_app USING (hq.is_dispatcher());
 CREATE POLICY task_dispatches_dispatcher_update ON hq.task_dispatches FOR UPDATE TO safwan_app
   USING (hq.is_dispatcher()) WITH CHECK (hq.is_dispatcher());
+-- review M3: a non-owner (the dispatcher) only ADVANCES a pending row: never revives a finished one, never lowers attempts, and sets
+-- a session key only when it marks the row woken. The owner keeps full control (manual retry / cancel).
+CREATE FUNCTION hq.task_dispatches_update_guard() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
+AS $$
+BEGIN
+  IF hq.is_owner() THEN RETURN NEW; END IF;
+  IF OLD.status <> 'pending' THEN
+    RAISE EXCEPTION 'only a pending dispatch can change' USING ERRCODE = 'insufficient_privilege';
+  END IF;
+  IF NEW.attempts < OLD.attempts THEN
+    RAISE EXCEPTION 'dispatch attempts never decrease' USING ERRCODE = 'insufficient_privilege';
+  END IF;
+  IF NEW.session_key IS DISTINCT FROM OLD.session_key AND NEW.status <> 'woken' THEN
+    RAISE EXCEPTION 'a session key is recorded only with the wake-up' USING ERRCODE = 'insufficient_privilege';
+  END IF;
+  RETURN NEW;
+END
+$$;
+CREATE TRIGGER task_dispatches_update_guard BEFORE UPDATE ON hq.task_dispatches FOR EACH ROW
+  EXECUTE FUNCTION hq.task_dispatches_update_guard();
+
 CREATE POLICY tasks_dispatcher_read ON hq.tasks FOR SELECT TO safwan_app
   USING (hq.is_dispatcher() AND EXISTS (SELECT 1 FROM hq.task_dispatches d
                                          WHERE d.tenant_id = tasks.tenant_id AND d.task_id = tasks.task_id));
@@ -162,7 +184,7 @@ ALTER TABLE hq.tasks DROP CONSTRAINT tasks_kind_check;
 ALTER TABLE hq.tasks ADD CONSTRAINT tasks_kind_check
   CHECK (kind IN ('work', 'evidence_request', 'remediation_request', 'audit_request'));
 ALTER TABLE hq.tasks ADD CONSTRAINT tasks_audit_request_assignee
-  CHECK (kind <> 'audit_request' OR assignee IN ('miyar', 'haseen'));
+  CHECK (kind <> 'audit_request' OR (assignee IS NOT NULL AND assignee IN ('miyar', 'haseen')));
 
 DROP POLICY tasks_insert ON hq.tasks;
 CREATE POLICY tasks_insert ON hq.tasks FOR INSERT TO safwan_app
@@ -188,6 +210,10 @@ BEGIN
     RAISE EXCEPTION 'task kind is immutable' USING ERRCODE = 'insufficient_privilege';
   END IF;
   IF OLD.kind = 'audit_request' AND NOT hq.is_owner() THEN
+    -- review L: nobody but the assigned overseer touches the row at all (effect_status included)
+    IF OLD.assignee IS DISTINCT FROM hq.current_agent() AND NEW IS DISTINCT FROM OLD THEN
+      RAISE EXCEPTION 'only the assigned overseer (or the owner) changes an audit request' USING ERRCODE = 'insufficient_privilege';
+    END IF;
     IF NEW.assignee IS DISTINCT FROM OLD.assignee THEN
       RAISE EXCEPTION 'only the owner reassigns an audit request' USING ERRCODE = 'insufficient_privilege';
     END IF;
@@ -316,6 +342,7 @@ $$;
 GRANT SELECT, INSERT ON hq.visual_assets TO safwan_app;
 GRANT UPDATE (status, decided_by, decided_at) ON hq.visual_assets TO safwan_app;
 
+REVOKE ALL ON FUNCTION hq.task_dispatches_update_guard() FROM PUBLIC;
 REVOKE ALL ON FUNCTION hq.is_dispatcher(), hq.dispatcher_may(text, text, uuid, boolean), hq.tasks_audit_independence_guard(),
   hq.task_dispatches_kind_guard(), hq.visual_assets_guard(), hq.visual_assets_for_gate(text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION hq.is_dispatcher(), hq.dispatcher_may(text, text, uuid, boolean), hq.visual_assets_for_gate(text)

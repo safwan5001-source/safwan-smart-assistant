@@ -160,6 +160,9 @@ def _dispatch_one(conn, p, r, mark, audit, bind_session, preflight_reasons, quot
             mark("blocked", f"agent_readiness_{r['readiness']}")
             return
         stops = preflight_reasons(conn, r["agent_id"], r["tenant_id"], r["task_id"])
+        if r.get("kind") == "audit_request":
+            # P4 review M4: an audit is never starved by other agents' spend (the shared budget cap); holds and kill switches still apply
+            stops = [x for x in stops if x != "budget_exhausted"]
         if stops:
             mark("pending", "gate:" + ",".join(sorted(stops))[:200])                 # a hold / kill switch: retried next sweep
             return
@@ -174,7 +177,9 @@ def _dispatch_one(conn, p, r, mark, audit, bind_session, preflight_reasons, quot
         # deterministic per task: a re-wake (retry, or a sweep whose commit failed after the hook was sent) reuses the SAME bound
         # persistent session instead of opening a second one (bind_session is idempotent for the same task)
         session_key = f"hook:hq:{str(r['task_id']).replace('-', '')[:20]}"
-        bind_session(conn, p, agent_id=r["agent_id"], session_key=session_key, tenant=r["tenant_id"], task_id=r["task_id"], ttl_seconds=None,
+        # P4 review M6: an audit may take longer than an hour: its binding lives 24 h (the SQL maximum)
+        bind_session(conn, p, agent_id=r["agent_id"], session_key=session_key, tenant=r["tenant_id"], task_id=r["task_id"],
+                     ttl_seconds=86400 if r.get("kind") == "audit_request" else None,
                      gateway=r["trust_domain"])
         status, why = SENDER(url, token, {"agentId": r["agent_id"], "sessionKey": session_key, "message": _message(r),
                                           "deliver": False, "name": "BASHT HQ"})
