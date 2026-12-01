@@ -330,6 +330,9 @@ export function drafts(): Drafts {
     recheck: requestOwnerCheck,
   });
   onOwnerConfirmed(() => shared?.ownerConfirmed());
+  // Codex P2: the store may start after the login gate already confirmed the owner (another route first); with a wipe marker on the
+  // device it would write nothing until the gate's next periodic check. Ask the gate now; its answer confirms this store.
+  try { if (typeof window !== "undefined" && Number(window.localStorage.getItem(DRAFTS_WIPED_KEY) ?? 0) > 0) requestOwnerCheck(); } catch { /* no storage */ }
   // Codex P2: another tab's wipe is heard for the page's whole life, not only while the conversation screen is mounted (the
   // cached drafts outlive the screen); a page shown again (back-forward cache, a frozen tab) checks the marker it may have missed
   if (typeof window !== "undefined") {

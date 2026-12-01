@@ -415,3 +415,31 @@ describe("the screen's rules (never sent by itself; cleared only once the text i
     await act(async () => { root.unmount(); });
   });
 });
+
+describe("Codex P2: the store starts after the gate confirmed the owner", () => {
+  it("with a wipe marker on the device, starting the store asks the gate again, and its answer lets writing resume", async () => {
+    vi.resetModules();
+    const os2 = await import("@/lib/owner-scope");
+    const lib = await import("@/lib/drafts");
+    window.localStorage.clear();
+    window.localStorage.setItem("safwan-drafts-wiped", String(Date.now() - 60_000)); // an earlier sign-out on this device
+    os2.confirmOwnerScope("0123456789abcdef"); // the gate confirmed BEFORE the store existed (another route first)
+    const check = vi.fn(() => os2.confirmOwnerScope("0123456789abcdef"));
+    os2.setOwnerCheck(check);
+    const d = lib.drafts();
+    expect(check).toHaveBeenCalledTimes(1);
+    d.set("A", "بعد الدخول"); d.flush();
+    expect(JSON.parse(window.localStorage.getItem(lib.DRAFTS_KEY) ?? "{}").scopes?.["0123456789abcdef"]?.A?.t).toBe("بعد الدخول");
+    window.localStorage.clear(); os2.resetOwnerScopeForTests();
+  });
+  it("no wipe marker: no extra check", async () => {
+    vi.resetModules();
+    const os2 = await import("@/lib/owner-scope");
+    const lib = await import("@/lib/drafts");
+    window.localStorage.clear();
+    const check = vi.fn(); os2.setOwnerCheck(check);
+    lib.drafts();
+    expect(check).not.toHaveBeenCalled();
+    os2.resetOwnerScopeForTests();
+  });
+});
