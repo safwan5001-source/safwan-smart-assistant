@@ -328,7 +328,43 @@ describe("verifier round 2 (I-A, I-B, m-3): a wipe in another tab, then the owne
     expect(gate).toMatch(/if \(s\.authenticated\) confirmOwnerScope\(s\.owner_scope\); else setOwnerScope\(null\);/);
     expect(gate).toMatch(/setOwnerCheck\(\(\) => void check\(\)\)/);
     expect(src("lib/drafts.ts")).toMatch(/onOwnerConfirmed\(\(\) => shared\?\.ownerConfirmed\(\)\)/);
-    expect(src("features/chat/use-draft.ts")).toMatch(/d\.fromOtherTab\(\{ key: e\.key, newValue: e\.newValue \}\)/);
+    expect(src("lib/drafts.ts")).toMatch(/d\.fromOtherTab\(\{ key: e\.key, newValue: e\.newValue \}\)/);
+    expect(src("features/chat/use-draft.ts")).toMatch(/d\.reconcile\(\);/);
+  });
+  it("Codex P2: a wipe whose storage event was never delivered (the tab was elsewhere) is caught by the marker: no erased draft comes back", () => {
+    const storage = memStorage();
+    let now = Date.UTC(2026, 11, 1, 9, 0);
+    const recheck = vi.fn();
+    const d = createDrafts({ storage: () => storage, now: () => now, scope: () => OWNER_A, setTimer: () => 1, clearTimer: () => {}, recheck });
+    d.ownerConfirmed();
+    d.set("legacy", "سر قبل المسح"); d.flush();
+    // the other tab wipes; THIS tab gets no storage event
+    now += 1000; storage.m.set("safwan-drafts-wiped", String(now)); storage.m.delete(DRAFTS_KEY);
+    now += 1000; d.ownerConfirmed(); // the gate confirms the same owner again
+    expect(d.get("legacy")).toBe("");
+    // entering the screen (reconcile) also catches it, and the next keystroke too
+    const e = createDrafts({ storage: () => storage, now: () => now, scope: () => OWNER_A, setTimer: () => 1, clearTimer: () => {}, recheck });
+    e.ownerConfirmed(); e.set("legacy", "قديم"); e.flush();
+    now += 1000; storage.m.set("safwan-drafts-wiped", String(now)); storage.m.delete(DRAFTS_KEY);
+    expect(e.reconcile()).toBe(true);
+    expect(e.get("legacy")).toBe("");
+    expect(e.reconcile()).toBe(false);
+    const f = createDrafts({ storage: () => storage, now: () => now, scope: () => OWNER_A, setTimer: () => 1, clearTimer: () => {}, recheck });
+    f.ownerConfirmed(); f.set("A", "أ"); f.set("B", "ب"); f.flush();
+    now += 1000; storage.m.set("safwan-drafts-wiped", String(now)); storage.m.delete(DRAFTS_KEY);
+    f.set("A", "بعد المسح");
+    expect(f.get("B")).toBe("");
+    expect(f.get("A")).toBe("بعد المسح");
+    // this page's OWN wipe is not mistaken for a missed one
+    const g = createDrafts({ storage: () => storage, now: () => now, scope: () => OWNER_A, setTimer: () => 1, clearTimer: () => {}, recheck });
+    const rc = vi.fn();
+    const h = createDrafts({ storage: () => storage, now: () => now, scope: () => OWNER_A, setTimer: () => 1, clearTimer: () => {}, recheck: rc });
+    h.ownerConfirmed(); now += 1000; h.wipe(); h.set("A", "بعد مسح البيانات هنا");
+    expect(rc).toHaveBeenCalledTimes(1); // its own wipe asked once; the next keystroke does not treat it as a missed wipe
+    expect(h.get("A")).toBe("بعد مسح البيانات هنا");
+    g.ownerConfirmed(); now += 1000; g.wipe(); now += 1000; g.ownerConfirmed(); g.set("A", "بعد خروجي"); g.flush();
+    expect(g.reconcile()).toBe(false);
+    expect(stored(storage).scopes[OWNER_A].A.t).toBe("بعد خروجي");
   });
 });
 

@@ -4,7 +4,7 @@
  * OUTSIDE the screen's state: a keystroke re-renders the composer only, never the conversation (plan §7: ≤ 15 components a keystroke).
  */
 import { useCallback, useEffect, useSyncExternalStore } from "react";
-import { drafts, DRAFTS_KEY, DRAFTS_WIPED_KEY, onDraftFail } from "@/lib/drafts";
+import { drafts, onDraftFail } from "@/lib/drafts";
 import { subscribeOwnerScope } from "@/lib/owner-scope";
 
 const subscribe = (l: () => void) => { const a = drafts().subscribe(l); const b = subscribeOwnerScope(l); return () => { a(); b(); }; };
@@ -24,12 +24,12 @@ export function useDraftLifecycle(onFail: (message: string) => void) {
     const d = drafts();
     const flush = () => d.flush();
     const hidden = () => { if (document.visibilityState === "hidden") d.flush(); };
-    // decided from the EVENT (review I-B): what the storage holds by the time it is handled may already be this tab's own write
-    const storage = (e: StorageEvent) => { if (e.key === DRAFTS_KEY || e.key === DRAFTS_WIPED_KEY || e.key === null) d.fromOtherTab({ key: e.key, newValue: e.newValue }); };
+    // another tab's change and wipe are heard by the drafts module itself for the page's whole life (lib/drafts: drafts()), decided
+    // from the EVENT (review I-B); entering the screen also catches a wipe that happened while no event could arrive (Codex P2)
+    d.reconcile();
     const off = onDraftFail(onFail);
     window.addEventListener("pagehide", flush);
     document.addEventListener("visibilitychange", hidden);
-    window.addEventListener("storage", storage);
-    return () => { off(); d.flush(); window.removeEventListener("pagehide", flush); document.removeEventListener("visibilitychange", hidden); window.removeEventListener("storage", storage); };
+    return () => { off(); d.flush(); window.removeEventListener("pagehide", flush); document.removeEventListener("visibilitychange", hidden); };
   }, [onFail]);
 }

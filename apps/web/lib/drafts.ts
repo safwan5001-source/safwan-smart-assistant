@@ -118,6 +118,9 @@ export function createDrafts(deps: DraftsDeps) {
   const wipedAt = (): number => { try { return Number(deps.storage()?.getItem(DRAFTS_WIPED_KEY) ?? 0) || 0; } catch { return 0; } };
   /** True while a wipe happened that the server has not confirmed the owner after. */
   const blocked = () => wipeSeen || wipedAt() > confirmedAt;
+  /** The wipe marker this page has already acted on (Codex P2: a wipe whose storage event this page missed — it was elsewhere in
+   *  the app, frozen, in the back-forward cache — is caught by comparing the marker, before any cached draft is shown or kept). */
+  let knownWipe = wipedAt();
   const notify = () => { version++; listeners.forEach((l) => l()); };
   let lastScope: string | null = null;
   /** The current scope. Text typed in the first moment of the page, before the owner's scope was read (null), joins THAT owner's
@@ -173,6 +176,7 @@ export function createDrafts(deps: DraftsDeps) {
 
   /** A wipe happened elsewhere: forget everything, write nothing, ask the server who is signed in. */
   const onWiped = () => {
+    knownWipe = Math.max(knownWipe, wipedAt());
     if (timer !== null) { clearTimer(timer); timer = null; }
     dirty.clear(); mem.clear(); restored.clear(); wipeSeen = true;
     // our own write that landed after the other tab removed the key (a pending 400 ms write) is undone (review I-B)
@@ -210,11 +214,20 @@ export function createDrafts(deps: DraftsDeps) {
     if (timer === null) timer = setTimer(write, DRAFT_LIMITS.writeMs); // later changes join the pending write
   };
 
+  /** A newer wipe marker than this page acted on: the wipe happened while this page did not hear of it. True when it wiped. */
+  const reconcile = (): boolean => {
+    if (wipedAt() <= knownWipe) return false;
+    onWiped();
+    return true;
+  };
   const api = {
     get: (conv: string): string => scoped(key()).get(conv) ?? "",
+    /** Catches a missed wipe (the screen mounts, the page is shown again): see knownWipe. */
+    reconcile,
     /** True while the conversation shows a draft that came back from the device (until the owner edits it). */
     wasRestored: (conv: string): boolean => { const k = key(); scoped(k); return !!restored.get(k)?.has(conv) && !!api.get(conv); },
     set(conv: string, text: string) {
+      reconcile();
       const scope = key(), m = scoped(scope);
       const t = text.slice(0, DRAFT_LIMITS.chars);
       if ((m.get(conv) ?? "") === t) return;
@@ -232,6 +245,7 @@ export function createDrafts(deps: DraftsDeps) {
     /** The text became a send record (accepted / unknown / interrupted) or a quick command ran: it leaves the composer, at once.
      *  `sent` is the raw draft that was sent: text typed after it meanwhile stays. */
     consume(conv: string, sent: string) {
+      reconcile();
       const cur = api.get(conv);
       const rest = sent && cur.startsWith(sent) ? cur.slice(sent.length).replace(/^\s+/, "") : cur === sent ? "" : cur;
       const scope = key(), m = scoped(scope);
@@ -252,6 +266,7 @@ export function createDrafts(deps: DraftsDeps) {
       try {
         const st = deps.storage();
         st?.setItem(DRAFTS_WIPED_KEY, String(deps.now())); // first: a write racing in another tab sees it
+        knownWipe = Math.max(knownWipe, wipedAt());
         st?.removeItem(DRAFTS_KEY);
         return true;
       } catch { return false; } finally { deps.recheck?.(); }
@@ -259,6 +274,13 @@ export function createDrafts(deps: DraftsDeps) {
     /** The server says an owner is signed in (the login gate's status check, also asked for after a wipe). Writing resumes for
      *  that owner — even the SAME owner after «مسح البيانات» or a quick sign-out/sign-in elsewhere (review I-A). */
     ownerConfirmed() {
+      // a wipe this page never heard of: its cached drafts go before writing resumes (Codex P2), with no second owner check
+      if (wipedAt() > knownWipe) {
+        knownWipe = wipedAt();
+        if (timer !== null) { clearTimer(timer); timer = null; }
+        dirty.clear(); mem.clear(); restored.clear(); lastWritten = null; seen = false;
+        notify();
+      }
       confirmedAt = Math.max(deps.now(), wipedAt() + 1);
       wipeSeen = false;
       const sc = deps.scope();
@@ -308,6 +330,16 @@ export function drafts(): Drafts {
     recheck: requestOwnerCheck,
   });
   onOwnerConfirmed(() => shared?.ownerConfirmed());
+  // Codex P2: another tab's wipe is heard for the page's whole life, not only while the conversation screen is mounted (the
+  // cached drafts outlive the screen); a page shown again (back-forward cache, a frozen tab) checks the marker it may have missed
+  if (typeof window !== "undefined") {
+    const d = shared;
+    window.addEventListener("storage", (e: StorageEvent) => {
+      if (e.key === DRAFTS_KEY || e.key === DRAFTS_WIPED_KEY || e.key === null) d.fromOtherTab({ key: e.key, newValue: e.newValue });
+    });
+    window.addEventListener("pageshow", () => { d.reconcile(); });
+    document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") d.reconcile(); });
+  }
   return shared;
 }
 /** Sign-out: wipes the drafts (the module may not have been used on this page: the key is removed either way). */
