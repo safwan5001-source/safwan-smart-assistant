@@ -26,7 +26,9 @@ export const threadsSupported = (s: { reachable: boolean; features: readonly str
  * B6: what the API offers on top of the engine (its /status `capabilities`, present only when the requirement holds AND its flag is on:
  * BASHT_SEARCH_V2 / BASHT_SYNC / BASHT_READ_STATE). Absent = off: the app behaves exactly as before B6.
  */
-export const CAPABILITY_KEYS = ["search_v2", "sync_v1", "read_state", "history_around"] as const;
+export const CAPABILITY_KEYS = ["search_v2", "sync_v1", "read_state", "history_around",
+  // B7 (documents): BASHT_FILES on AND the engine offers files.v1 / its safe extractor (files.office.v1) / OCR (files.ocr.v1)
+  "files_v1", "files_office", "files_ocr"] as const;
 export type CapabilityKey = (typeof CAPABILITY_KEYS)[number];
 export type Capabilities = Partial<Record<CapabilityKey, true>>;
 /** The B6 switches as booleans (all false while the status is unknown or older). `historyAround` (E2): the engine reads a window around one message (a search hit opens in one request). */
@@ -34,6 +36,12 @@ export const b6Caps = (s: { capabilities?: Capabilities } | null | undefined) =>
   ({ searchV2: s?.capabilities?.search_v2 === true, syncV1: s?.capabilities?.sync_v1 === true, readState: s?.capabilities?.read_state === true, historyAround: s?.capabilities?.history_around === true });
 export const ATTACHMENT_KEYS = ["maxImages", "maxImageBytes", "maxTotalImageBytes", "maxFileBytes", "maxInlineBytes"] as const;
 export type AttachmentKey = (typeof ATTACHMENT_KEYS)[number];
+/** B7: the files switches as booleans (all false while the status is unknown or older). */
+export const b7Caps = (s: { capabilities?: Capabilities } | null | undefined) =>
+  ({ filesV1: s?.capabilities?.files_v1 === true, filesOffice: s?.capabilities?.files_office === true, filesOcr: s?.capabilities?.files_ocr === true });
+/** B7: the engine's file limits (`attachments.files`) and the library's usage (`files.usage`), each bounded; absent = unknown. */
+export type FileLimitsWire = { maxFiles?: number; maxFileBytes?: number; maxTotalBytes?: number };
+export type FilesUsage = { count: number; bytes: number };
 /** Spoken-voice failure tokens (the shared voice contract; lib/basht-client.ts VOICE_REASONS must equal this list, a test checks it). */
 export const ENGINE_VOICE_REASONS = ["identity_mismatch", "tool_denied", "unconfigured", "provider_error", "link_down", "timeout", "bad_audio", "engine_error",
   "in_flight", "per_minute", "text_rejected", "tool_path_only", "tool_path_unavailable", "no_tts_config", "config_unreadable"] as const;
@@ -72,6 +80,9 @@ export type EngineStatus = {
   /** B6: the API's search / sync / read-state capabilities (only the ones that are on). */
   capabilities?: Capabilities;
   threads?: { writeLink?: LinkState; resumeGuard?: { configured: boolean | null } };
+  /** B7 (only with files_v1): the limits the engine announces for documents, and how much the owner's library holds. */
+  fileLimits?: FileLimitsWire;
+  filesUsage?: FilesUsage;
 };
 
 export const UNKNOWN_ENGINE_STATUS: EngineStatus = {
@@ -143,6 +154,18 @@ export function parseEngineStatus(j: unknown): EngineStatus {
     for (const k of CAPABILITY_KEYS) if (cap[k] === true) c[k] = true; // only an explicit `true` turns a capability on
     if (Object.keys(c).length) out.capabilities = c;
   }
+  const fl = obj(att?.files);
+  if (fl) {
+    const l: FileLimitsWire = {};
+    const mf = boundedInt(fl.maxFiles, 10), mb = boundedInt(fl.maxFileBytes, MAX_BYTES), mt = boundedInt(fl.maxTotalBytes, MAX_BYTES);
+    if (mf) l.maxFiles = mf; if (mb) l.maxFileBytes = mb; if (mt) l.maxTotalBytes = mt;
+    if (Object.keys(l).length) out.fileLimits = l;
+  }
+  const fu = obj(obj(o.files)?.usage);
+  if (fu) {
+    const c = boundedInt(fu.count, MAX_COUNT), b = boundedInt(fu.bytes, Number.MAX_SAFE_INTEGER);
+    if (c !== null && b !== null) out.filesUsage = { count: c, bytes: b };
+  }
   const th = obj(o.threads);
   if (th) {
     const t: NonNullable<EngineStatus["threads"]> = {};
@@ -170,7 +193,7 @@ export function engineStatusWire(s: EngineStatus): Record<string, unknown> {
     ...(s.version ? { engine: { version: s.version } } : {}),
     wrapper: { commit: s.commit },
     features: s.features,
-    attachments: s.attachments,
+    attachments: s.fileLimits ? { ...s.attachments, files: s.fileLimits } : s.attachments,
     ...(s.link.state !== "unknown" || s.link.pendingApprovals !== null ? { link: { ...(s.link.state !== "unknown" ? { state: s.link.state } : {}), ...(s.link.pendingApprovals !== null ? { pendingApprovals: s.link.pendingApprovals } : {}) } } : {}),
     ...(s.voice.speak !== "unknown" ? { voice: s.voice } : {}),
     ...(s.runs ? { runs: { active: s.runs.active, total: s.runs.total, approvalsPending: s.runs.approvalsPending, complete: s.runs.complete } } : {}),
@@ -178,5 +201,6 @@ export function engineStatusWire(s: EngineStatus): Record<string, unknown> {
     ...(s.writeLinkProfile ? { writeLinkProfile: s.writeLinkProfile } : {}),
     ...(s.capabilities ? { capabilities: s.capabilities } : {}),
     ...(s.threads ? { threads: s.threads } : {}),
+    ...(s.filesUsage ? { files: { usage: s.filesUsage } } : {}),
   };
 }

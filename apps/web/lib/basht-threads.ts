@@ -15,6 +15,7 @@
  */
 import { BashtError, BASHT_ERROR_TEXT, type BashtImage, type BashtMessage, type BashtModelState, type BashtStep } from "./basht-client";
 import type { PreparedImage } from "./image-prep";
+import type { SentFile } from "./file-upload";
 
 export const LEGACY_TID = "legacy";
 /** A conversation id as the API names it: "legacy" or exactly 32 lowercase hex. Anything else is refused, never repaired. */
@@ -67,8 +68,9 @@ export type ThreadHit = { tid: string; messageId: string; role: "user" | "assist
  *  own readable engine conversations (read-only here): BASHT's main session and the owner's direct WhatsApp chat. Never a group. */
 export type SearchSource = "app" | "main" | "whatsapp_owner";
 export type GlobalHit = { source: SearchSource; tid: string | null; messageId: string; role: "user" | "assistant"; at: number; snippet: string };
-export type GlobalSearchBody = { q: string; sources?: SearchSource[]; fromMs?: number; toMs?: number };
-export type GlobalSearchResult = { results: GlobalHit[]; truncated: boolean; indexing: boolean };
+/** B7 `types`: messages and/or files (files by NAME only); absent = messages, as before. */
+export type GlobalSearchBody = { q: string; sources?: SearchSource[]; fromMs?: number; toMs?: number; types?: ("messages" | "files")[] };
+export type GlobalSearchResult = { results: GlobalHit[]; truncated: boolean; indexing: boolean; files?: import("./basht-files").FileHit[] };
 export type ReadAnswer = { tid: string; lastReadAt: number | null; unread: boolean };
 export type HistoryOpts = { before?: string | null; around?: string | null };
 
@@ -165,7 +167,8 @@ export function stripWebchatMarkup(text: string): string {
 
 // ── the HTTP client ──────────────────────────────────────────────────────────────────────────────────────────────────────────
 type Fetch = typeof fetch;
-export type SendBody = { message: string; images?: BashtImage[]; clientMsgId: string };
+/** B7 `files`: library ids of staged documents (≤ 3) riding on the same message. */
+export type SendBody = { message: string; images?: BashtImage[]; files?: string[]; clientMsgId: string };
 
 export function createThreadsClient(fetchImpl: Fetch = (...a) => fetch(...a)) {
   const call = async <T>(path: string, init?: RequestInit): Promise<T> => {
@@ -207,7 +210,7 @@ export function createThreadsClient(fetchImpl: Fetch = (...a) => fetch(...a)) {
     /** ONE attempt (the retry rule lives in `sendWithRetry`). */
     sendOnce: async (tid: string, b: SendBody) => sendOf(await call(`/${tid}/send`, post(b))),
     sendStatus: async (tid: string, k: string) => { const j = await call<unknown>(`/${tid}/sends/${k}`); return { send: sendOf(j), reconcile: obj(obj(j).reconcile) }; },
-    resend: async (tid: string, k: string, b: { message: string; images?: BashtImage[] }) => { const j = await call<unknown>(`/${tid}/sends/${k}/resend`, post(b)); return { send: sendOf(j), resent: obj(j).resent === true }; },
+    resend: async (tid: string, k: string, b: { message: string; images?: BashtImage[]; files?: string[] }) => { const j = await call<unknown>(`/${tid}/sends/${k}/resend`, post(b)); return { send: sendOf(j), resent: obj(j).resent === true }; },
     abandon: async (tid: string, k: string) => sendOf(await call(`/${tid}/sends/${k}/abandon`, post({}))),
     /** The account's unsettled sends in its visible conversations (after a reload; the API keeps no text). */
     pendingSends: async (): Promise<SendView[]> => {
@@ -283,7 +286,7 @@ export type SendOutcome =
   | { kind: "accepted"; send: SendView }
   | { kind: "interrupted"; send: SendView }
   | { kind: "pending"; send: SendView }
-  | { kind: "refused"; code: string; send: SendView | null; busyThread: string | null }
+  | { kind: "refused"; code: string; send: SendView | null; busyThread: string | null; reason?: string | null }
   | { kind: "unknown"; send: SendView | null; reason: string }
   | { kind: "final"; send: SendView };
 
@@ -315,7 +318,7 @@ export async function sendWithRetry(client: Pick<ThreadsClient, "sendOnce">, tid
         return { kind: "unknown", send: null, reason: "no_answer" };
       }
       if (e instanceof ThreadError && e.httpStatus !== null && e.httpStatus < 500 && DEFINITE_SEND_REFUSALS.has(e.code)) {
-        return { kind: "refused", code: e.code, send: null, busyThread: e.extra.busyThread ?? null };
+        return { kind: "refused", code: e.code, send: null, busyThread: e.extra.busyThread ?? null, ...(e.extra.reason ? { reason: e.extra.reason } : {}) };
       }
       return { kind: "unknown", send: null, reason: e instanceof ThreadError ? e.code : "unexpected" };
     }
@@ -324,10 +327,10 @@ export async function sendWithRetry(client: Pick<ThreadsClient, "sendOnce">, tid
 
 // ── per-conversation state (§3.6): Map<tid, {activeRun, lastTurn, failedTurn, pendingSends}> ───────────────────────────────────
 export type LiveImage = { name: string; previewUrl: string; blob?: Blob };
-export type ThreadActiveRun = { id: string; tid: string; prompt: string; at: number; images?: LiveImage[] };
-export type ThreadTurn = { text: string; images: PreparedImage[]; clientMsgId?: string };
+export type ThreadActiveRun = { id: string; tid: string; prompt: string; at: number; images?: LiveImage[]; files?: SentFile[] };
+export type ThreadTurn = { text: string; images: PreparedImage[]; clientMsgId?: string; files?: SentFile[] };
 /** A message whose fate needs the owner: `unknown`, `interrupted`, or `rejected` (a later status read showed it was refused). */
-export type PendingSend = { clientMsgId: string; tid: string; text: string; images: PreparedImage[]; createdAt: number;
+export type PendingSend = { clientMsgId: string; tid: string; text: string; images: PreparedImage[]; files?: SentFile[]; createdAt: number;
   state: "unknown" | "interrupted" | "rejected"; send: SendView | null; reason: string | null;
   /** Read back from the API after a reload (/threads/sends/pending): the API keeps no text, so this device may not know it. */
   restored?: boolean };

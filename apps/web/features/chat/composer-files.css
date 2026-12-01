@@ -1,0 +1,63 @@
+/* B7 documents to BASHT: the composer's chips and the message file chips. The app's tokens only; logical properties (RTL). */
+.composer-files { display: grid; gap: 4px; }
+.fchips { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; max-block-size: 38dvh; overflow-y: auto; overscroll-behavior: contain; }
+.fchip { display: grid; gap: 4px; padding: 6px 6px 6px 8px; padding-inline: 8px 4px; border-radius: var(--radius); background: var(--surface); border: 1px solid var(--border); }
+.fchip[data-phase="failed"] { border-color: var(--danger); background: var(--danger-soft); }
+.fchip[data-phase="paused"] { border-color: var(--warn); background: var(--warn-soft); }
+.fchip[data-warn="true"] { border-inline-start: 3px solid var(--warn); }
+.fchip-row { display: flex; align-items: center; gap: 8px; min-inline-size: 0; }
+.fchip-ico { position: relative; display: grid; place-items: center; inline-size: 40px; block-size: 40px; border-radius: 11px; flex: none; background: var(--accent-soft); color: var(--accent); }
+.fchip-ico b { position: absolute; inset-block-end: -3px; inset-inline-start: 50%; transform: translateX(50%); font-size: 8.5px; line-height: 1; font-weight: 800; padding: 2px 3px; border-radius: 4px;
+  background: var(--surface); border: 1px solid var(--border); color: var(--muted); letter-spacing: .02em; }
+[dir="ltr"] .fchip-ico b { transform: translateX(-50%); }
+.fchip-ico.k-pdf { background: var(--danger-soft); color: var(--danger); }
+.fchip-ico.k-csv, .fchip-ico.k-xlsx, .fchip-ico.k-xls { background: var(--ok-soft); color: var(--ok); }
+.fchip-ico.k-pptx { background: var(--gold-soft); color: var(--gold-ink); }
+.fchip-body { display: grid; gap: 1px; flex: 1; min-inline-size: 0; }
+.fchip-name { display: block; font-weight: 600; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fchip-meta { display: flex; flex-wrap: wrap; gap: 2px 8px; font-size: 12px; color: var(--muted); }
+.fchip-state { color: var(--text); }
+.fchip[data-phase="failed"] .fchip-state { color: var(--danger); }
+.fchip[data-phase="paused"] .fchip-state { color: var(--warn); }
+.fchip-x { inline-size: 44px; block-size: 44px; }
+.fchip-act { min-block-size: 44px; flex: none; }
+.fchip-bar { display: block; block-size: 4px; border-radius: 99px; background: var(--surface-3); overflow: hidden; margin-inline: 48px 4px; }
+.fchip-bar i { display: block; block-size: 100%; border-radius: inherit; background: var(--accent); transition: inline-size var(--t-fast) linear; }
+.fchip-bar[data-indeterminate="true"] i { background: linear-gradient(90deg, var(--accent-soft), var(--accent), var(--accent-soft)); background-size: 200% 100%; animation: fchip-flow 1.2s linear infinite; }
+@keyframes fchip-flow { to { background-position: -200% 0; } }
+@media (prefers-reduced-motion: reduce) { .fchip-bar i { transition: none; } .fchip-bar[data-indeterminate="true"] i { animation: none; background: var(--accent); } }
+.fchip-err { font-size: 12.5px; color: var(--danger); margin-inline-start: 48px; }
+.fchip[data-phase="paused"] .fchip-err { color: var(--warn); }
+.fchips-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+
+/* the extractor's notes (CONTRACT §6): on the chip before the send, on the message after it */
+.file-notes { list-style: none; margin: 0; padding: 0; display: grid; gap: 3px; font-size: 12.5px; line-height: 1.45; }
+.file-notes.compact { margin-inline-start: 48px; }
+.file-notes li { display: flex; align-items: flex-start; gap: 5px; color: var(--muted); }
+.file-notes li[data-tone="warn"] { color: var(--warn); font-weight: 600; }
+.file-notes li svg { flex: none; margin-block-start: 2px; }
+
+/* a document in a message (sent by the owner, or BASHT's) */
+.msg-file { display: grid; gap: 4px; padding: 8px; border-radius: var(--radius); background: var(--surface); color: var(--text); border: 1px solid var(--border); max-inline-size: 340px; white-space: normal; }
+.msg-file .fchip-row { gap: 6px; }
+.msg-file .fchip-act-row { display: flex; flex-wrap: wrap; gap: 2px; margin-inline-start: 46px; }
+.msg-file .fchip-act-row .icon-btn { inline-size: 44px; block-size: 44px; }
+.msg-file.unavailable { opacity: .7; }
+.msg-file .file-notes { margin-inline-start: 46px; }
+.msg-files { display: grid; gap: 6px; margin-block-start: 8px; }
+
+/* «إلى باشت» in the «+» sheet: four tiles on two rows on a phone */
+.plus-tiles.four { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@media (min-width: 560px) { .plus-tiles.four { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+
+/* drag and drop on a computer */
+.chat-main[data-drop="true"] { outline: 2px dashed var(--accent); outline-offset: -6px; border-radius: var(--radius-lg); }
+
+/* the safe text preview (features/files/text-preview) */
+.tp-text { margin: 0; max-block-size: 62dvh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; line-height: 1.55;
+  background: var(--surface-2); border: 1px solid var(--border); padding: 12px; border-radius: var(--radius); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.tp-table { max-block-size: 62dvh; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius); display: grid; gap: 6px; }
+.tp-table table { border-collapse: collapse; font-size: 13px; min-inline-size: 100%; }
+.tp-table th, .tp-table td { border-block-end: 1px solid var(--border); border-inline-end: 1px solid var(--border); padding: 6px 8px; text-align: start; white-space: nowrap; max-inline-size: 280px; overflow: hidden; text-overflow: ellipsis; }
+.tp-table th { position: sticky; inset-block-start: 0; background: var(--surface-2); font-weight: 700; }
+.tp-table small { padding: 6px 8px; }

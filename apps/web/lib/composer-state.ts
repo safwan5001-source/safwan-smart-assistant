@@ -19,6 +19,8 @@ export type PrimaryInput = {
   hasContent: boolean;
   /** Photos are still being prepared on this device. */
   preparing?: boolean;
+  /** B7: documents are still uploading / being read (the send waits for them). */
+  uploading?: boolean;
   /** Sending is not possible now (a send in flight here, the conversation archived): the button shows «إرسال», disabled. */
   blocked?: boolean;
   /** The voice conversation can be opened from here (an empty composer offers it instead of a dead send button). */
@@ -32,9 +34,13 @@ export const PRIMARY_LABEL: Record<PrimaryKind, string> = {
   voice: "محادثة صوتية بالتناوب مع باشت — يبدأ الاستماع فورًا",
 };
 
+/** B7: the main button while documents are still on their way (a separate constant: PRIMARY_LABEL is unchanged). */
+export const UPLOADING_LABEL = "انتظر اكتمال رفع الملفات";
+
 export function composerPrimary(i: PrimaryInput): Primary {
   if (i.running) return i.stopping ? { kind: "stopping", label: PRIMARY_LABEL.stopping, disabled: true } : { kind: "stop", label: PRIMARY_LABEL.stop, disabled: false };
   if (i.preparing) return { kind: "preparing", label: PRIMARY_LABEL.preparing, disabled: true };
+  if (i.uploading) return { kind: "preparing", label: UPLOADING_LABEL, disabled: true };
   if (i.hasContent) return { kind: "send", label: PRIMARY_LABEL.send, disabled: !!i.blocked };
   if (i.voice) return { kind: "voice", label: PRIMARY_LABEL.voice, disabled: false };
   return { kind: "send", label: PRIMARY_LABEL.send, disabled: true };

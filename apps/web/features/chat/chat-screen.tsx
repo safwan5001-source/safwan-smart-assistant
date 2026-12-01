@@ -38,7 +38,7 @@ import { APP_SESSION_KEY, useBashtConversation, useBashtThread } from "./use-bas
 import ThreadList, { ArchivedBanner, BusyElsewhere, PendingSendBubble, ResumedTag, THREAD_TEXT } from "./thread-list";
 import { useThreadList } from "./use-thread-list";
 import { useEngineStatus } from "@/lib/engine-status-store";
-import { b6Caps, threadsSupported } from "@/lib/engine-status";
+import { b6Caps, b7Caps, threadsSupported } from "@/lib/engine-status";
 import { useBashtSync } from "./use-basht-sync";
 import { isReadonlySource } from "@/lib/search-open";
 import { openChatsSearch } from "@/lib/search-event";
@@ -53,6 +53,8 @@ import { engineRowView } from "@/lib/engine-row";
 import { rowKeys } from "@/lib/row-keys";
 import { buildTimeline, type TimelineItem } from "@/lib/timeline-items";
 import { ComposerImages, useComposerImages } from "./composer-images";
+import { useComposerFiles } from "./use-composer-files";
+import { FILE_DEFAULTS, PICKER_ACCEPT } from "@/lib/files-lite";
 import Composer from "./composer";
 import PlusSheet from "./plus-sheet";
 import { useDraftLifecycle } from "./use-draft";
@@ -170,6 +172,8 @@ export default function ChatScreen() {
   const photoPicker = useRef<HTMLInputElement>(null); // B5 «+»: the photo library (images only)
   const cameraPicker = useRef<HTMLInputElement>(null); // B5 «+»: the camera
   const filePicker = useRef<HTMLInputElement>(null); // B5 «+»: «ملف» — kept on this device only, pictures included
+  const bashtFilePicker = useRef<HTMLInputElement>(null); // B7 «+»: «إلى باشت» — documents BASHT reads (files_v1 only)
+  const [dropping, setDropping] = useState(false);
   const [plusOpen, setPlusOpen] = useState(false);
   const dictation = useDictation();
   const recorder = useVoiceRecorder();
@@ -252,6 +256,14 @@ export default function ChatScreen() {
   // review I6: the shared agent phase («يفكّر…», «تعذّر…») speaks for the conversation it was set in; another one reads neutral
   const agent = agentState(status, threadsOn && view.kind === "main" && threadHook.phaseTid !== null && threadHook.phaseTid !== tid ? { phase: "idle", at: 0 } : activity);
   const pics = useComposerImages(convKey); // B2: photos waiting to go to BASHT with the next message — B4: per conversation (review I1)
+  // B7 (files_v1, independent conversations only): documents to BASHT, uploaded when picked (their warnings show before the send)
+  const caps7 = b7Caps(engineSnap.status);
+  const filesOn = threadsOn && caps7.filesV1;
+  const fileLimits = useMemo(() => ({ ...FILE_DEFAULTS, ...engineSnap.status?.fileLimits }), [engineSnap.status?.fileLimits]);
+  // the files kit (chips, upload queue, checks) is a separate chunk, loaded once the capability says files_v1
+  const [kit, setKit] = useState<typeof import("./files-kit") | null>(null);
+  useEffect(() => { if (filesOn && !kit) void import("./files-kit").then(setKit, () => {}); }, [filesOn, kit]);
+  const docs = useComposerFiles(convKey, filesOn && kit ? kit.uploadQueueFor : null);
   const [jump, setJump] = useState<{ key: string; id: string } | null>(null);
   const [listNotice, setListNotice] = useState(""); // B4: a note shown inside the conversation list (it is a modal sheet on a phone) // B1: a search hit to open once its conversation is loaded
   useEffect(() => { if ((ownerGate.on || auth?.owner_auth) && basht.gate === "locked") ownerGate.signInAgain(); }, [ownerGate, auth, basht.gate]);
@@ -460,7 +472,12 @@ export default function ChatScreen() {
     const photos = bashtOn ? pics.images : [];
     // same barrier as the send button (Enter submits here too): never send while photos are still being prepared
     if (bashtOn && pics.preparing) { setNotice("انتظر حتى تُجهَّز الصور، ثم أرسل."); return; }
-    if ((!text && !attachments.length && !photos.length) || busy || view.kind !== "main") return;
+    // B7: documents ride with the message once uploaded (and read); the send waits for the ones still on their way
+    const docFiles = filesOn && docs.queue ? docs.queue.ready() : [];
+    const docsOpt = docFiles.length ? { files: docFiles } : {};
+    if (filesOn && docs.summary.busy) { setNotice("انتظر حتى يكتمل رفع الملفات، ثم أرسل."); return; }
+    if (filesOn && docs.summary.blocked) { setNotice("ملف لم يكتمل رفعه: أكمل رفعه أو أزله، ثم أرسل."); return; }
+    if ((!text && !attachments.length && !photos.length && !docFiles.length) || busy || view.kind !== "main") return;
     // review I2: this send belongs to the conversation it was made from, whatever is open when its answer comes back
     const sendKey = convKey;
     if (sendingIn.current.has(sendKey)) return;
@@ -478,8 +495,8 @@ export default function ChatScreen() {
       const quick: QuickReply = text ? await runQuickCommand(text) : { handled: false };
       // Free text needs a brain that is really reachable: otherwise nothing is recorded as sent and the draft stays.
       // B4: an archived conversation (by the engine after 30 days idle, or by the owner) takes nothing until it is restored
-      if (!quick.handled && (text || photos.length) && (autoArchived || ownerArchived)) { setNotice(autoArchived ? THREAD_TEXT.autoArchived + " استعدها أولًا." : THREAD_TEXT.ownerArchived); return; }
-      if (!quick.handled && (text || photos.length) && !ready) {
+      if (!quick.handled && (text || photos.length || docFiles.length) && (autoArchived || ownerArchived)) { setNotice(autoArchived ? THREAD_TEXT.autoArchived + " استعدها أولًا." : THREAD_TEXT.ownerArchived); return; }
+      if (!quick.handled && (text || photos.length || docFiles.length) && !ready) {
         if (bashtOn && !engineUp) refreshHealth(); // re-check now: the engine may be back
         setNotice(bashtOn ? (basht.gate === "locked" ? "افتح جلسة باشت أولًا برمز المالك؛ لم تُرسل رسالتك." : "باشت غير متصل الآن؛ لم تُرسل رسالتك. ستبقى في مربع الكتابة.")
           : "لم يُفعَّل محرك باشت على الخادم بعد؛ لم تُرسل رسالتك.");
@@ -512,14 +529,18 @@ export default function ChatScreen() {
       }
       // a handled quick command (incl. the browser card) is final: it is never forwarded to a model (review F4)
       if (quick.handled) { if (quick.reply) await local(quick.reply, { role: "system" }); clearSent(); }
-      else if (ready && (text || photos.length)) {
+      else if (ready && (text || photos.length || docFiles.length)) {
         if (bashtOn) {
           // B2: a model that does not read images would never see them — say so before sending
           if (photos.length && modelReadsImages(model.state?.model.id, model.models) === false
             && !(await confirm({ title: "النموذج الحالي لا يقرأ الصور", message: "لن يرى باشت الصور مع هذا النموذج. يمكنك اختيار نموذج يقرأ الصور من زر النموذج، أو الإرسال على أي حال.", confirmLabel: "إرسال على أي حال" }))) return;
           pics.lock(photos.map((p) => p.id)); // until accepted, the sent photos cannot be removed or revoked (ownership in transit)
-          try { await basht.send(text, photos, threadsOn ? { tid: sendKey } : {}); clearSent(); pics.clear(photos.map((p) => p.id)); } // the draft is cleared only once BASHT accepted the turn (B4: or recorded it as unknown/interrupted)
+          try { await basht.send(text, photos, threadsOn ? { tid: sendKey, ...docsOpt } : {}); clearSent(); pics.clear(photos.map((p) => p.id)); // the draft is cleared only once BASHT accepted the turn (B4: or recorded it as unknown/interrupted)
+            if (docFiles.length) docs.queue?.handOff(docFiles.map((f) => f.id)); } // the documents now belong to the message
           catch (e) { pics.unlock(photos.map((p) => p.id)); if (stillHere() && !(e instanceof ThreadError && e.code === "busy")) setAgentPhase("reply_failed");
+            // B7: a staged document the API can no longer use (expired, already sent) is uploaded again; the reason is said in clear Arabic
+            const fileReason = docFiles.length && kit && e instanceof ThreadError && e.extra.reason ? kit.SEND_FILE_REASONS[e.extra.reason] : undefined;
+            if (fileReason) { if (fileReason.restage) docs.queue?.restage(docFiles.map((f) => f.id)); if (stillHere()) setNotice(fileReason.text); return; }
             // B4: the busy line names the other conversation itself (BusyElsewhere); an engine archive shows its banner
             if (e instanceof ThreadError && e.code === "archived") void threadList.reload("active");
             if (stillHere()) setNotice(e instanceof ThreadError && e.code === "busy" ? "" : e instanceof Error ? e.message : "تعذّر الإرسال إلى باشت.");
@@ -607,7 +628,7 @@ export default function ChatScreen() {
 
   /** `localOnly` (review I-3): the «+» sheet's «ملف · يُحفظ على جهازك فقط» — whatever is picked, a picture included, is kept on this
    *  device (Files library) and never goes to BASHT. */
-  const addFiles = async (list: FileList | null, { localOnly = false }: { localOnly?: boolean } = {}) => {
+  const addFiles = async (list: FileList | File[] | null, { localOnly = false }: { localOnly?: boolean } = {}) => {
     if (!list?.length) return;
     let files = Array.from(list);
     // B2: with BASHT on, photos go to BASHT (prepared on this device); other files stay on the device as before
@@ -621,6 +642,19 @@ export default function ChatScreen() {
       setNotice(localOnly ? "حُفظ على جهازك فقط (ملفاتي)؛ لا يُرسل إلى باشت." : docsSoon ? "إرسال المستندات إلى باشت قريبًا؛ حُفظ الملف على جهازك فقط (ملفاتي). الصور تُرسل." : "");
     } catch { setNotice("تعذر حفظ المرفق محلياً. قد تكون مساحة المتصفح ممتلئة."); }
     finally { for (const r of [picker, photoPicker, cameraPicker, filePicker]) if (r.current) r.current.value = ""; }
+  };
+  /** B7 «إلى باشت» (files_v1): documents are checked here and uploaded at once; photos go the photo way; Office files without the
+   *  extractor stay on this device («محلي فقط», said plainly); anything refused says why, by name. */
+  const addToBasht = async (list: FileList | File[] | null) => {
+    const picked = list ? Array.from(list) : [];
+    if (bashtFilePicker.current) bashtFilePicker.current.value = "";
+    if (!picked.length || !docs.queue || !kit) return;
+    const officeLocal = caps7.filesOffice ? [] : picked.filter((f) => { const k = kit.kindByName(f.name, f.type); return "kind" in k && kit.isOfficeKind(k.kind); });
+    const r = await docs.queue.add(picked.filter((f) => !officeLocal.includes(f)), { limits: fileLimits, office: caps7.filesOffice });
+    if (r.images.length) await addFiles(r.images);
+    const notes = r.refused.map((x) => `«${x.name}»: ${x.text}`);
+    if (officeLocal.length) { await addFiles(officeLocal, { localOnly: true }); notes.push("ملفات Word وExcel وPowerPoint: محلي فقط الآن — حُفظت على جهازك (ملفاتي) ولا يقرؤها باشت بعد."); }
+    setNotice(notes.join(" · "));
   };
   const openAttachment = async (a: Attachment) => {
     try {
@@ -891,7 +925,13 @@ export default function ChatScreen() {
       {storageError && <Notice tone="warn" role="alert">{storageError}</Notice>}
       <div className="chat">
         <aside className="chat-side" aria-label="المحادثات">{desktop && list}</aside>
-        <section className="chat-main" aria-label="المحادثة الحالية">
+        <section className="chat-main" aria-label="المحادثة الحالية" {...(filesOn && view.kind === "main" ? {
+          // B7: drag and drop on a computer (documents to BASHT, photos the photo way)
+          "data-drop": dropping ? "true" : undefined,
+          onDragOver: (e: React.DragEvent) => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); setDropping(true); } },
+          onDragLeave: (e: React.DragEvent) => { if (e.currentTarget === e.target) setDropping(false); },
+          onDrop: (e: React.DragEvent) => { e.preventDefault(); setDropping(false); void addToBasht(Array.from(e.dataTransfer.files)); },
+        } : {})}>
           <ChatHeader title={title} status={sub} tone={live ? "live" : view.kind === "main" ? AGENT_STATE_TEXT[agent].tone : "muted"}
             onOpenThreads={desktop ? undefined : () => setSheet(true)}
             onOpenActions={view.kind !== "archive" && bashtOn ? () => setActionsOpen(true) : undefined}
@@ -930,7 +970,7 @@ export default function ChatScreen() {
                     onCopy={() => { drafts().append(convKey, p.text); toast("أُضيف النص إلى المسودة"); requestAnimationFrame(() => input.current?.focus()); }} />
                   )) : []),
                   ...(live ? [
-                    <article key={"lu-" + live.runId} className="bubble user"><MsgHeading who="أنت" at={live.at} />{parseVoiceNote(live.prompt).voice && <span className="voice-tag"><Icon name="mic" size={13} />رسالة صوتية</span>}{parseVoiceNote(live.prompt).text}<LiveImages images={live.images} onOpen={(its, i) => setViewer({ items: its, index: i })} /></article>,
+                    <article key={"lu-" + live.runId} className="bubble user"><MsgHeading who="أنت" at={live.at} />{parseVoiceNote(live.prompt).voice && <span className="voice-tag"><Icon name="mic" size={13} />رسالة صوتية</span>}{parseVoiceNote(live.prompt).text}<LiveImages images={live.images} onOpen={(its, i) => setViewer({ items: its, index: i })} />{live.files && kit && <kit.SentFiles files={live.files} />}</article>,
                     <article key={"r-" + live.runId} className="bubble assistant streaming" aria-busy="true">
                       <MsgHeading who="باشت" at={0} />
                       <span className="who"><BrandMark size="xs" />باشت</span>
@@ -959,15 +999,17 @@ export default function ChatScreen() {
               <input ref={photoPicker} type="file" accept="image/*" multiple hidden aria-label="اختيار صور" onChange={(e) => void addFiles(e.target.files)} />
               <input ref={cameraPicker} type="file" accept="image/*" capture="environment" hidden aria-label="التقاط صورة" onChange={(e) => void addFiles(e.target.files)} />
               <input ref={filePicker} type="file" multiple hidden aria-label="ملف يُحفظ على جهازك فقط" onChange={(e) => void addFiles(e.target.files, { localOnly: true })} />
+              {filesOn && <input ref={bashtFilePicker} type="file" multiple hidden accept={PICKER_ACCEPT} aria-label="ملفات إلى باشت" onChange={(e) => void addToBasht(e.target.files)} />}
               <Composer conv={convKey} inputRef={input} onSend={() => void send()}
                 onStop={() => void stopReply()}
                 running={!!(live || claudeLive)} stopping={stopping} blocked={busy || autoArchived || ownerArchived}
-                hasAttachments={attachments.length > 0 || pics.images.length > 0} preparing={pics.preparing}
+                hasAttachments={attachments.length > 0 || pics.images.length > 0 || (filesOn && docs.summary.count > 0)} preparing={pics.preparing} {...(filesOn && docs.summary.busy ? { uploading: true } : {})}
                 voice onVoice={() => { primeVoiceFromGesture(); openVoice(true); }}
                 attach={<button type="button" className="icon-btn bordered plus-btn" onClick={() => setPlusOpen(true)} aria-label="إضافة إلى الرسالة" aria-haspopup="dialog" title="إضافة إلى الرسالة"><Icon name="plus" size={22} /></button>}
                 mic={{ noteMode, recorder, dictation, noteBusy, live: !!live, recordNote: () => void recordNote() }}
                 error={notice || pics.error || basht.error || dictation.error || recorder.error}>
                 {bashtOn && basht.failedTurn && !live && <RetryBar text={basht.failedTurn.text} images={basht.failedTurn.images} disabled={busy || !ready} onRetry={() => void basht.retry()} />}
+                {filesOn && kit && <kit.ComposerFiles queue={docs.queue} maxFiles={fileLimits.maxFiles} />}
                 <ComposerImages images={pics.images} preparing={pics.preparing} onRemove={pics.remove} submitting={pics.submitting}
                   modelReads={modelReadsImages(model.state?.model.id, model.models)} modelName={model.state?.model.id ? replyModelName(null, model.state.model.id, model.models) : ""} />
                 {attachments.length > 0 && (
@@ -996,7 +1038,8 @@ export default function ChatScreen() {
 
       <PlusSheet open={plusOpen && view.kind === "main"} onClose={() => setPlusOpen(false)} photos={photoPicker} camera={cameraPicker} file={filePicker}
         photoCount={pics.images.length} modelReadsImages={bashtOn ? modelReadsImages(model.state?.model.id, model.models) : null}
-        onFill={(t) => { fillDraft(t); requestAnimationFrame(() => input.current?.focus()); }} />
+        onFill={(t) => { fillDraft(t); requestAnimationFrame(() => input.current?.focus()); }}
+        {...(filesOn ? { toBasht: { picker: bashtFilePicker, count: docs.summary.count, max: fileLimits.maxFiles, office: caps7.filesOffice } } : {})} />
       <ThreadActions open={actionsOpen} onClose={() => setActionsOpen(false)} title={title} refresh={() => { refreshHealth(); basht.refresh(); }}
         thread={threadsOn && view.kind === "main" ? openThread ?? null : null} list={threadsOn ? threadList : null} onOpen={goThread} onResetLegacy={threadHook.resetLegacy} />
 

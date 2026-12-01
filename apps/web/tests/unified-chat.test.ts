@@ -77,8 +77,8 @@ describe("U1: one conversation — the app is BASHT", () => {
   it("free text is sent only to a reachable brain, and the draft is cleared only after BASHT accepted the turn", () => {
     const chat = src("features/chat/chat-screen.tsx");
     // refused up front, nothing recorded, draft kept
-    expect(chat).toMatch(/if \(!quick\.handled && \(text \|\| photos\.length\) && !ready\) \{[\s\S]*?return;\s*\}/);
-    expect(chat).toMatch(/try \{ await basht\.send\(text, photos, threadsOn \? \{ tid: sendKey \} : \{\}\); clearSent\(\); pics\.clear\(photos\.map\(\(p\) => p\.id\)\); \}/);
+    expect(chat).toMatch(/if \(!quick\.handled && \(text \|\| photos\.length(?: \|\| docFiles\.length)?\) && !ready\) \{[\s\S]*?return;\s*\}/);
+    expect(chat).toMatch(/try \{ await basht\.send\(text, photos, threadsOn \? \{ tid: sendKey(?:, \.\.\.docsOpt)? \} : \{\}\); clearSent\(\); pics\.clear\(photos\.map\(\(p\) => p\.id\)\);(?: \}|[^\n]*\n[^\n]*\} \/\/ the documents)/);
     expect(chat).toMatch(/const clearSent = \(\) => drafts\(\)\.consume\(sendKey, raw\);/);
     // no silent fallback to notes: Claude backs the chat only when NO engine is configured
     expect(chat).toMatch(/const claudeOn = !bashtOn && aiReady\(status\);/);

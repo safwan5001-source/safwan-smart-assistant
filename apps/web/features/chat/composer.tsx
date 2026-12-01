@@ -31,6 +31,8 @@ export type ComposerProps = {
   /** Photos or files wait to go with the next message. */
   hasAttachments: boolean;
   preparing: boolean;
+  /** B7: documents still uploading (the send waits; absent with files off). */
+  uploading?: boolean;
   /** The voice conversation opens from the main button when the composer is empty. */
   voice: boolean; onVoice: () => void;
   /** The button at the start of the pill (attach today, «+» with P2-B5-4). */
@@ -44,11 +46,11 @@ export type ComposerProps = {
   children?: ReactNode;
 };
 
-export default function Composer({ conv, inputRef, onSend, onStop, running, stopping, blocked, hasAttachments, preparing, voice, onVoice, attach, mic, error, children }: ComposerProps) {
+export default function Composer({ conv, inputRef, onSend, onStop, running, stopping, blocked, hasAttachments, preparing, uploading, voice, onVoice, attach, mic, error, children }: ComposerProps) {
   const fine = useMediaQuery(FINE_POINTER_QUERY);
   const { text: draft, set: setDraft, restored } = useDraft(conv);
   const { noteMode, recorder, dictation, noteBusy, live, recordNote } = mic;
-  const primary = composerPrimary({ running, stopping, hasContent: !!draft.trim() || hasAttachments, preparing, blocked, voice });
+  const primary = composerPrimary({ running, stopping, hasContent: !!draft.trim() || hasAttachments, preparing, blocked, voice, ...(uploading ? { uploading } : {}) });
   // the draft grows with its text; CSS field-sizing does it where supported, lib/autosize measures elsewhere (one frame per change)
   useLayoutEffect(() => {
     const el = inputRef.current;
