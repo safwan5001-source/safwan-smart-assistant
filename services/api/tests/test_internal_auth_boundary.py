@@ -207,6 +207,20 @@ HQ_ROUTES = {
     ("POST", "/internal/v1/hq/egress/categories"),
     ("POST", "/internal/v1/hq/knowledge/import"),
     ("POST", "/internal/v1/hq/knowledge/leak-markers"),
+    # Phase 3: quota sentinel (HQ 0008), persistent search meter (0009; broker principal), organisational operation (0010)
+    ("POST", "/internal/v1/hq/quota/signal"),
+    ("POST", "/internal/v1/hq/quota/route"),
+    ("POST", "/internal/v1/hq/quota/state"),
+    ("POST", "/internal/v1/hq/quota/dev-status"),
+    ("POST", "/internal/v1/hq/quota/dev-report"),
+    ("POST", "/internal/v1/hq/quota/owner-reset"),
+    ("POST", "/internal/v1/hq/quota/configure"),
+    ("POST", "/internal/v1/hq/egress/search/consume"),
+    ("POST", "/internal/v1/hq/org/status"),
+    ("POST", "/internal/v1/hq/tasks/delegate"),
+    ("POST", "/internal/v1/hq/tasks/dispatch"),
+    ("POST", "/internal/v1/hq/tasks/report"),
+    ("POST", "/internal/v1/hq/tasks/reports"),
 }
 HQ_MOUNTED = _hq.enabled()  # evaluated like app/main.py, at import time
 # The signature dependency, and its two larger-body variants (same check; 10 MiB raw audio, 19 MiB photo JSON) — each only on
