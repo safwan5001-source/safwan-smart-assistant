@@ -110,6 +110,11 @@ def test_the_ledger_records_0008_for_b6():
     assert len(rows) == 1 and "0008_basht_thread_reads.sql" in rows[0]
 
 
+def test_the_ledger_records_0009_for_b7():
+    rows = [ln for ln in LEDGER.read_text(encoding="utf-8").splitlines() if ln.startswith("| 0009 ")]
+    assert len(rows) == 1 and "0009_basht_files.sql" in rows[0] and rows[0].rstrip().endswith("| applied |")
+
+
 GOOD = (
     "| 0001 | 0001_a.sql | x | y | applied |\n"
     "| 0002 | 0002_b.sql | x | y | applied |\n"
