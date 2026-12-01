@@ -121,10 +121,10 @@ test("states: none, indexing, truncated, error with retry; the count is announce
   await expect(status(page)).toHaveText("تعذّر البحث الآن.");
   await page.locator('dialog[open] [data-state="error"] button', { hasText: "أعد المحاولة" }).click();
   await expect(page.locator('dialog[open] [data-state="error"]')).toHaveCount(0, { timeout: 10_000 });
-  // a rate limit (the BFF's 429) is the same honest error, never a blank screen
+  // a rate limit (the BFF's 429) is a quiet «تمهّل قليلًا…» note (never a blank screen, never the generic error)
   await page.route("**/api/basht/threads/search", (r) => r.fulfill({ status: 429, contentType: "application/json", body: JSON.stringify({ error: "rate_limited" }) }));
   await box(page).fill("اجتماعات");
-  await expect(page.locator('dialog[open] [data-state="error"]')).toBeVisible({ timeout: 10_000 });
+  await expect(page.locator('dialog[open] [data-state="limited"]')).toBeVisible({ timeout: 10_000 });
   await page.unroute("**/api/basht/threads/search");
 });
 
@@ -176,14 +176,46 @@ test("a hit in a read-only conversation the owner does not have says so and open
   owner.shim.readAll();
   await openChat(page, owner.web, tid);
   // this stack's fake engine HAS the chat: take it away for the owner's session list
-  await page.route("**/api/basht/sessions", (r) => r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ sessions: [{ key: "agent:main:app:owner", label: "التطبيق", channel: "app", updated_at: 1, writable: true }] }) }));
+  await page.route("**/api/basht/viewer*", (r) => r.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ error: "not_found" }) }));
   await page.goto(`${owner.web}/chat?r=whatsapp_owner&m=row000001`);
   await expect(page.getByText("تعذّر فتح هذه المحادثة للقراءة.")).toBeVisible({ timeout: 20_000 });
   await expect(page.getByRole("textbox", { name: "اكتب رسالة" })).toBeVisible();
   // a made-up source never opens anything
-  await page.unroute("**/api/basht/sessions");
+  await page.unroute("**/api/basht/viewer*");
   await page.goto(`${owner.web}/chat?r=${encodeURIComponent("agent:main:whatsapp:group:1@g.us")}&m=row000001`);
   await expect(page.getByRole("textbox", { name: "اكتب رسالة" })).toBeVisible({ timeout: 20_000 });
   await tick(500);
   await expect(page.locator(".chat-status")).not.toContainText("للقراءة فقط");
+});
+
+test("the search budget: 7 quick chip taps are ONE request; two letters ask nothing; a 429 is a quiet note with one automatic retry", async ({ owner, page }) => {
+  const tid = await seed(owner);
+  await openChat(page, owner.web, tid);
+  await openSearch(page);
+  const n = () => owner.shim.state.searches.length;
+  await box(page).fill("اج");
+  await tick(900);
+  expect(n()).toBe(0);                                           // under 3 letters: nothing is asked
+  await box(page).fill("اجتماع");
+  await expect.poll(n, { timeout: 5000 }).toBe(1);
+  await expect(hits(page).first()).toBeVisible();
+  // seven chip taps in one burst: one more request (the last choice wins)
+  await page.evaluate(() => {
+    const chips = [...document.querySelectorAll("dialog[open] button.gs-chip")];
+    const by = (t, i = 0) => chips.filter((c) => c.textContent === t)[i];
+    for (const c of [by("واتساب"), by("الرئيسية"), by("محادثات التطبيق"), by("اليوم"), by("7 أيام"), by("30 يومًا"), by("واتساب")]) c.click();
+  });
+  await tick(1500);
+  expect(n()).toBe(2);
+  expect(owner.shim.state.searches.at(-1).sources).toEqual(["whatsapp_owner"]);
+  // a 429 (the BFF's own limit): a quiet note — not the generic error — and ONE automatic retry after Retry-After
+  let limited = 0;
+  await page.route("**/api/basht/threads/search", (r) => { limited++; return r.fulfill({ status: 429, headers: { "retry-after": "2" }, contentType: "application/json", body: JSON.stringify({ error: "rate_limited" }) }); });
+  await box(page).fill("اجتماعات");
+  await expect(page.locator('dialog[open] [data-state="limited"]')).toContainText("تمهّل قليلًا ثم أعد البحث", { timeout: 10_000 });
+  await expect(page.locator('dialog[open] [data-state="error"]')).toHaveCount(0);
+  await expect.poll(() => limited, { timeout: 10_000 }).toBe(2);  // the automatic retry, once
+  await tick(3000);
+  expect(limited).toBe(2);                                        // and no more by itself
+  await page.unroute("**/api/basht/threads/search");
 });

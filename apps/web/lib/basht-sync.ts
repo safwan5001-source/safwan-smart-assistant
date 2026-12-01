@@ -78,6 +78,8 @@ export type SyncHandlers = {
   onEvents: (events: SyncEvent[]) => void;
   onResync: (reason: ResyncReason) => void;
   onStop?: (reason: StopReason) => void;
+  /** Another tab of this device (the one that polls) learned of events: re-read what is on screen. Only the hook calls it. */
+  onNudge?: () => void;
 };
 export type SyncDeps = {
   client: EventsClient;
@@ -104,7 +106,13 @@ export function createSyncController(deps: SyncDeps, handlers: SyncHandlers) {
   const starts: number[] = [];
   const stats = { polls: 0, errors: 0, busy: 0, delivered: 0, resyncs: 0 };
 
-  const pause = async (ms: number, mine: number) => { if (gen !== mine) return; await sleep(ms, (w) => { wake = w; }); wake = null; };
+  // (identity guards: a loop that was replaced — off/on in one task — must not clear the NEW loop's abort handle or wake-up)
+  const pause = async (ms: number, mine: number) => {
+    if (gen !== mine) return;
+    let w: (() => void) | null = null;
+    await sleep(ms, (x) => { w = x; wake = x; });
+    if (wake === w) wake = null;
+  };
   /** The wait before the next poll so that no 60 s window holds more than MAX_POLLS_PER_MIN starts. */
   const paceMs = () => {
     const t = now();
@@ -131,12 +139,12 @@ export function createSyncController(deps: SyncDeps, handlers: SyncHandlers) {
 
   async function loop(mine: number) {
     running = true;
-    let errors = 0, busy = 0;
+    let errors = 0, busy = 0, ctl: AbortController | null = null;
     try {
       while (gen === mine && active && !disposed) {
         const wait = paceMs();
         if (wait > 0) { await pause(wait, mine); continue; }
-        const ctl = new AbortController();
+        ctl = new AbortController();
         abort = ctl;
         const baseline = cursor === null;
         starts.push(now());
@@ -166,7 +174,7 @@ export function createSyncController(deps: SyncDeps, handlers: SyncHandlers) {
           }
         }
       }
-    } finally { if (gen === mine) running = false; abort = null; }
+    } finally { if (gen === mine) running = false; if (abort === ctl) abort = null; }
   }
 
   return {

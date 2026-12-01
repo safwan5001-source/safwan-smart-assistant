@@ -23,6 +23,7 @@ import { DECIDE_CODES, handleBashtLive } from "./basht-live";
 import { MEDIA_CODES, handleBashtExtras, readJsonCapped } from "./basht-extras";
 import { handleBashtThreads } from "./basht-threads";
 import { deviceKey, handleBashtSync, resetSyncState } from "./basht-sync";
+import { handleBashtViewer } from "./basht-viewer";
 import { handleBashtControl } from "./basht-control";
 import { MIN_CODE_CHARS, MIN_DISTINCT_CHARS, COOKIE_TTL_S, codeMatches, issueCookieValue, readCookie, verifyCookieValue, type Env, type Gate } from "./assistant-chat-gate";
 import { clientIp } from "./client-ip";
@@ -204,9 +205,12 @@ export async function handleBashtChat(req: Request, path: string[], deps: Deps =
   // B6-2: the live sync long poll (one per device, server/basht-sync.ts); the API answers 404 while its flag is off
   const sync = await handleBashtSync(req, route, { deps, account, device: deviceKey(req, deps.env), readJson });
   if (sync) return sync;
+  // B6-3: which readable conversation the read-only viewer of a search hit opens (the SERVER picks the key; search_v2 only)
+  const viewer = await handleBashtViewer(req, route, { deps, account });
+  if (viewer) return viewer;
   // B4 (P2-B4-3): independent conversations, with the session's account on every call (server/basht-threads.ts). The browser
   // calls these only when the engine offers the thread capabilities; otherwise the API answers 404 and nothing else changes.
-  const threads = await handleBashtThreads(req, route, { deps, account: access.account, readJson, readJsonCapped });
+  const threads = await handleBashtThreads(req, route, { deps, account: access.account, readJson, readJsonCapped, signal: req.signal });
   if (threads) return threads;
   if (req.method === "GET" && route === "voice-status") {
     // can BASHT speak right now? Same owner session as every read; any failure on the way reads as "unknown", never as an error

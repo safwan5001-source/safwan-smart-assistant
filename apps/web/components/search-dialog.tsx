@@ -1,17 +1,19 @@
 "use client";
 import { useRouter } from "next/navigation";
-import { useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import Modal from "./modal";
 import Icon, { type IconName } from "./icon";
 import { NAV } from "@/lib/nav";
 import { matches } from "@/lib/search";
 import { listFiles } from "@/lib/files-db";
 import { tasksStore, threadsStore } from "@/lib/stores";
-import GlobalSearch from "@/features/search/global-search";
-import { useEngineStatus } from "@/lib/engine-status-store";
-import { b6Caps } from "@/lib/engine-status";
-import { hitHref } from "@/lib/global-search";
+import { useAssistant } from "./assistant-context";
 import type { GlobalHit } from "@/lib/basht-threads";
+
+// B6-3: the conversations half (mode switch, the search_v2 read, and the search screen with the Arabic folding and its client) is separate
+// chunks: the first only when the dialog opens on a server with BASHT chat configured, the heavy one only when search_v2 is on AND the
+// owner switches to «في المحادثات». With BASHT off nothing is fetched and no request is made.
+const ChatsLayer = lazy(() => import("@/features/search/chats-layer"));
 
 type Result = { key: string; group: string; title: string; sub?: string; icon: IconName; href: string };
 const LIMIT = 6;
@@ -19,12 +21,14 @@ const LIMIT = 6;
 export default function SearchDialog({ open, onClose, initialMode = "app" }: { open: boolean; onClose: () => void; initialMode?: "app" | "chats" }) {
   const router = useRouter();
   // B6-3: with the `search_v2` capability the dialog also searches the owner's conversations on the server (a second mode); without it
-  // nothing here changes. The capability is read only while the dialog is open (the shared, throttled engine-status store).
-  const searchV2 = b6Caps(useEngineStatus(open).status).searchV2;
-  const [mode, setMode] = useState<"app" | "chats">("app");
-  useEffect(() => { if (open) setMode(initialMode); }, [open, initialMode]);
-  const chats = searchV2 && mode === "chats";
-  const openHit = (h: GlobalHit) => { onClose(); router.push(hitHref(h)); };
+  // nothing here changes. The capability is read only while the dialog is open AND the server has BASHT chat configured (the app already
+  // knows that from /api/health): with BASHT off there is no request and nothing is imported (lib/search-cap).
+  const { status } = useAssistant();
+  const bashtOn = status.server === "online" && status.bashtChat;
+  const [layer, setLayer] = useState({ chats: false, v2: false });
+  const searchV2 = layer.v2, chats = layer.chats;
+  useEffect(() => { if (!open) setLayer({ chats: false, v2: false }); }, [open]);
+  const openHit = (_h: GlobalHit, href: string) => { onClose(); router.push(href); };
   const [q, setQ] = useState("");
   const [active, setActive] = useState(0);
   const [fileNames, setFileNames] = useState<string[]>([]);
@@ -64,13 +68,8 @@ export default function SearchDialog({ open, onClose, initialMode = "app" }: { o
   return (
     <Modal open={open} onClose={onClose} label="بحث شامل" variant="top">
       <div className="dialog-card" style={{ width: "100%", padding: 14 }} onKeyDown={onKey}>
-        {searchV2 && (
-          <div className="seg gs-mode" role="group" aria-label="نطاق البحث" style={{ marginBottom: 10 }}>
-            <button type="button" aria-pressed={!chats} onClick={() => setMode("app")}>في التطبيق</button>
-            <button type="button" aria-pressed={chats} onClick={() => setMode("chats")}>في المحادثات</button>
-          </div>
-        )}
-        {chats ? <GlobalSearch onOpen={openHit} autoFocus /> : (
+        {open && bashtOn && <Suspense fallback={null}><ChatsLayer key={initialMode} initialMode={initialMode} onState={setLayer} onOpen={openHit} /></Suspense>}
+        {chats ? null : (
           <>
           <div className="search">
             <Icon name="search" size={20} />

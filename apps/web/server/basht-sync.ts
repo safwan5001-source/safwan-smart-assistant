@@ -78,7 +78,9 @@ export type SyncCtx = { deps: Deps; account: string | null; device: string; read
 export async function handleBashtSync(req: Request, route: string, ctx: SyncCtx): Promise<Response | null> {
   if (route !== "events") return null;
   if (req.method !== "POST") return err("not_found", 404);
-  const data = (await ctx.readJson(req)) ?? {};
+  // like the neighbours: a body that is not JSON (or not an object) is 400, before any budget is used or the API is asked
+  const data = await ctx.readJson(req);
+  if (!data) return err("bad_request", 400);
   const after = data.after === undefined || data.after === null ? 0 : int(data.after);
   const waitRaw = data.wait === undefined || data.wait === null ? 0 : data.wait;
   if (after === null || typeof waitRaw !== "number" || !Number.isInteger(waitRaw) || waitRaw < 0) return err("bad_request", 400);

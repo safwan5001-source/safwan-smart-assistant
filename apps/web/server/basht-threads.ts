@@ -152,6 +152,9 @@ export type ThreadsCtx = {
   account: string | null;
   readJson: (req: Request) => Promise<Record<string, unknown> | undefined>;
   readJsonCapped: (req: Request, max: number) => Promise<Record<string, unknown> | undefined>;
+  /** The browser's own abort (B6): passed to the API call of a SEARCH only, so a search the owner abandoned stops costing engine calls.
+   *  Never passed to a send or any write: an abort there must not cancel work that may already be under way. */
+  signal?: AbortSignal;
 };
 
 /** Bytes of one thread message's media (an image/file), through the API, signed WITH the account; capped, never redirected. */
@@ -200,8 +203,9 @@ export async function handleBashtThreads(req: Request, route: string, ctx: Threa
   const parts = route.split("/").slice(1);
   const { deps } = ctx;
   /** One signed call WITH the account. `send`: an unreadable outcome is `outcome_unknown` (it may have reached the engine). */
-  const api = async (p: string, body: unknown, pick: (j: Record<string, unknown>) => Response, o: { timeoutMs?: number; send?: boolean } = {}) => {
-    const r = await deps.callBackend({ path: `${API}/${p}`, method: "POST", body, account: ctx.account, env: deps.env, timeoutMs: o.timeoutMs ?? 20_000, maxBytes: 512 * 1024 });
+  const api = async (p: string, body: unknown, pick: (j: Record<string, unknown>) => Response, o: { timeoutMs?: number; send?: boolean; signal?: AbortSignal } = {}) => {
+    const r = await deps.callBackend({ path: `${API}/${p}`, method: "POST", body, account: ctx.account, env: deps.env, timeoutMs: o.timeoutMs ?? 20_000, maxBytes: 512 * 1024,
+      ...(o.signal ? { signal: o.signal } : {}) });
     if (r.kind === "ok" && r.status === 200) return pick(obj(r.json));
     if (r.kind === "ok") {
       const d = obj(obj(r.json).detail);
@@ -285,8 +289,11 @@ export async function handleBashtThreads(req: Request, route: string, ctx: Threa
       }
       if (typeof body.from_ms === "number" && typeof body.to_ms === "number" && body.from_ms > body.to_ms) return err("bad_request", 400);
     }
-    return api("search", body, (j) => ok({ results: legacy ? legacyHits(j.results) : searchHits(j.results), truncated: j.truncated === true,
-      ...(legacy ? {} : { indexing: j.indexing === true }) }), { timeoutMs: 35_000 });
+    const res = await api("search", body, (j) => ok({ results: legacy ? legacyHits(j.results) : searchHits(j.results), truncated: j.truncated === true,
+      ...(legacy ? {} : { indexing: j.indexing === true }) }), { timeoutMs: 35_000, ...(ctx.signal ? { signal: ctx.signal } : {}) });
+    if (legacy) res.headers.set("Deprecation", "true");
+    if (res.status === 429) res.headers.set("Retry-After", "15"); // the browser retries once by itself after this (its cap is 60 s)
+    return res;
   }
   if (parts.length === 1 && parts[0] === "read" && write) {
     // B6-4: mark a conversation read (monotonic on the server; the browser never names a time that moves it backwards)

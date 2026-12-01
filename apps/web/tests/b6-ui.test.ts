@@ -7,7 +7,7 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { readFileSync } from "node:fs";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/basht-client", async (orig) => {
   const m = await orig<typeof import("@/lib/basht-client")>();
@@ -28,6 +28,7 @@ const A = "0123456789abcdef0123456789abcdef", B = "fedcba9876543210fedcba9876543
 const tick = (ms = 0) => act(async () => { await new Promise((r) => setTimeout(r, ms)); });
 let unmounts: (() => void)[] = [];
 afterEach(() => { for (const u of unmounts) u(); unmounts = []; vi.useRealTimers(); document.body.innerHTML = ""; setVisible("visible"); setOnline(true); });
+beforeAll(async () => { await import("@/features/chat/sync-runner"); }); // (the hook loads its runner on demand: warm, so a test's first tick is enough)
 beforeEach(() => { sessionsMock.mockClear(); });
 
 function render<P, R>(hook: (p: P) => R, props: P) {
@@ -66,7 +67,7 @@ describe("useBashtSync: only while visible and online, and only when enabled", (
 
   it("capability off (enabled=false): no request is ever made, however the page changes", async () => {
     const { c, polls } = client();
-    render(() => useBashtSync(false, handlers(), c), {});
+    render(() => useBashtSync(false, handlers(), { client: c }), {});
     await tick();
     setVisible("hidden"); setVisible("visible"); setOnline(false); setOnline(true);
     await tick();
@@ -75,7 +76,7 @@ describe("useBashtSync: only while visible and online, and only when enabled", (
   it("enabled and visible: a baseline, then long polls; hidden aborts the one in flight and polls nothing; visible resumes and re-reads", async () => {
     const { c, polls } = client();
     const h = handlers();
-    render(() => useBashtSync(true, h, c), {});
+    render(() => useBashtSync(true, h, { client: c }), {});
     await tick();
     expect(polls).toHaveLength(1);
     polls[0].resolve(feed({ latest: 4 }));
@@ -98,7 +99,7 @@ describe("useBashtSync: only while visible and online, and only when enabled", (
   });
   it("offline stops it; online starts it again", async () => {
     const { c, polls } = client();
-    render(() => useBashtSync(true, handlers(), c), {});
+    render(() => useBashtSync(true, handlers(), { client: c }), {});
     await tick();
     expect(polls).toHaveLength(1);
     setOnline(false);
@@ -111,7 +112,7 @@ describe("useBashtSync: only while visible and online, and only when enabled", (
   it("starts hidden → polls nothing until the page is visible", async () => {
     setVisible("hidden");
     const { c, polls } = client();
-    render(() => useBashtSync(true, handlers(), c), {});
+    render(() => useBashtSync(true, handlers(), { client: c }), {});
     await tick(10);
     expect(polls).toHaveLength(0);
     setVisible("visible");
@@ -120,7 +121,7 @@ describe("useBashtSync: only while visible and online, and only when enabled", (
   });
   it("unmount aborts and removes every listener; switching `enabled` off aborts", async () => {
     const { c, polls } = client();
-    const r = render((p: { on: boolean }) => useBashtSync(p.on, handlers(), c), { on: true });
+    const r = render((p: { on: boolean }) => useBashtSync(p.on, handlers(), { client: c }), { on: true });
     await tick();
     await r.rerender({ on: false });
     expect(polls[0].signal!.aborted).toBe(true);
@@ -131,7 +132,7 @@ describe("useBashtSync: only while visible and online, and only when enabled", (
   it("the newest handlers are called without rebuilding the controller", async () => {
     const { c, polls } = client();
     const first = handlers(), second = handlers();
-    const r = render((p: { h: ReturnType<typeof handlers> }) => useBashtSync(true, p.h, c), { h: first });
+    const r = render((p: { h: ReturnType<typeof handlers> }) => useBashtSync(true, p.h, { client: c }), { h: first });
     await tick();
     polls[0].resolve(feed({ latest: 1 }));
     await tick();
@@ -347,11 +348,11 @@ describe("GlobalSearch (search_v2)", () => {
   function fakeSearch(impl: (b: { q: string; sources?: string[]; fromMs?: number }, s?: AbortSignal) => Promise<GlobalSearchResult>) {
     return { searchAll: vi.fn(impl) } as unknown as ThreadsClient & { searchAll: ReturnType<typeof vi.fn> };
   }
-  function mount(client: ThreadsClient, onOpen = vi.fn()) {
+  function mount(client: unknown, onOpen = vi.fn()) {
     const el = document.createElement("div");
     document.body.appendChild(el);
     let root!: Root;
-    act(() => { root = createRoot(el); root.render(createElement(GlobalSearch, { client, onOpen })); });
+    act(() => { root = createRoot(el); root.render(createElement(GlobalSearch, { client: client as ThreadsClient, onOpen })); });
     unmounts.push(() => act(() => root.unmount()));
     return { el, onOpen };
   }
@@ -367,12 +368,12 @@ describe("GlobalSearch (search_v2)", () => {
   const settle = async (ms = 450) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); };
   beforeEach(() => { vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] }); });
 
-  it("idle under two letters: no request; the four source chips and four date chips are there, «الكل» pressed", async () => {
+  it("idle under three letters: no request; the four source chips and four date chips are there, «الكل» pressed", async () => {
     const client = fakeSearch(async () => result());
     const { el } = mount(client);
-    await type(el, "ا"); await settle();
+    await type(el, "اج"); await settle();
     expect(client.searchAll).not.toHaveBeenCalled();
-    expect(el.textContent).toContain("اكتب كلمة");
+    expect(el.textContent).toContain("اكتب 3 أحرف على الأقل");
     expect([...el.querySelectorAll("button.gs-chip")].map((b) => b.textContent)).toEqual(["الكل", "محادثات التطبيق", "الرئيسية", "واتساب", "اليوم", "7 أيام", "30 يومًا", "الكل"]);
     expect([...el.querySelectorAll('button[aria-pressed="true"]')].map((b) => b.textContent)).toEqual(["الكل", "الكل"]);
     expect(el.querySelector("input")!.getAttribute("aria-label")).toBe("ابحث في المحادثات");
@@ -381,7 +382,7 @@ describe("GlobalSearch (search_v2)", () => {
   it("typing is debounced (one request after the pause), the match is marked, the count is announced, a badge/role/time show", async () => {
     const client = fakeSearch(async () => result({ results: [hit(), hit({ source: "whatsapp_owner", tid: null, messageId: "wa-000001", role: "user", snippet: "الاجتماع مع سالم" })] }));
     const { el } = mount(client);
-    await type(el, "اج"); await type(el, "اجت"); await type(el, "اجتماع");
+    await type(el, "اجت"); await type(el, "اجتم"); await type(el, "اجتماع");
     await settle(100);
     expect(client.searchAll).not.toHaveBeenCalled();
     await settle(400);
@@ -414,13 +415,13 @@ describe("GlobalSearch (search_v2)", () => {
     const { el } = mount(client);
     await type(el, "تقرير"); await settle();
     expect(client.searchAll.mock.calls[0][0]).toEqual({ q: "تقرير" });
-    await act(async () => { chip(el, "واتساب").click(); }); await settle(0);
+    await act(async () => { chip(el, "واتساب").click(); }); await settle(350);
     expect(client.searchAll.mock.calls[1][0]).toEqual({ q: "تقرير", sources: ["whatsapp_owner"] });
-    await act(async () => { chip(el, "7 أيام").click(); }); await settle(0);
+    await act(async () => { chip(el, "7 أيام").click(); }); await settle(350);
     const b = client.searchAll.mock.calls[2][0];
     expect(b.sources).toEqual(["whatsapp_owner"]);
-    expect(Date.now() - b.fromMs).toBe(7 * 86_400_000);
-    await act(async () => { chip(el, "اليوم").click(); }); await settle(0);
+    expect(Math.abs(Date.now() - b.fromMs - 7 * 86_400_000)).toBeLessThan(2000); // (fake time moved a little while it waited)
+    await act(async () => { chip(el, "اليوم").click(); }); await settle(350);
     const t = client.searchAll.mock.calls[3][0];
     expect(new Date(t.fromMs).getHours()).toBe(0);
     expect(chip(el, "اليوم").getAttribute("aria-pressed")).toBe("true");
@@ -434,12 +435,12 @@ describe("GlobalSearch (search_v2)", () => {
     expect(el.querySelector('[data-state="empty"]')!.textContent).toContain("لا نتائج مطابقة");
     expect(status(el)).toBe("لا نتائج مطابقة.");
     answer = result({ indexing: true });
-    await act(async () => { chip(el, "الرئيسية").click(); }); await settle(0);
+    await act(async () => { chip(el, "الرئيسية").click(); }); await settle(350);
     expect(el.querySelector('[data-state="indexing"]')!.textContent).toContain("جاري الفهرسة");
     expect(el.querySelector('[data-state="empty"]')).toBeNull(); // «لا نتائج» is not said while it is still indexing
     expect(status(el)).toBe("جاري الفهرسة");
     answer = result({ truncated: true, results: [hit(), hit({ messageId: "row000008" })] });
-    await act(async () => { chip(el, "الكل").click(); }); await settle(0);
+    await act(async () => { chip(el, "الكل").click(); }); await settle(350);
     expect(el.querySelector('[data-state="truncated"]')!.textContent).toContain("النتائج مقتطعة");
     expect(status(el)).toBe("نتيجتان (مقتطعة)");
   });
@@ -483,7 +484,7 @@ describe("GlobalSearch (search_v2)", () => {
     const { el } = mount(client, onOpen);
     await type(el, "الاجتماع"); await settle();
     (el.querySelector("button.gs-hit") as HTMLButtonElement).click();
-    expect(onOpen).toHaveBeenCalledWith(expect.objectContaining({ source: "app", tid: A, messageId: "row000007" }));
+    expect(onOpen).toHaveBeenCalledWith(expect.objectContaining({ source: "app", tid: A, messageId: "row000007" }), `/chat?c=${A}&m=row000007`);
     const live = el.querySelector('[data-testid="gs-status"]')!;
     expect(live.getAttribute("role")).toBe("status");
     expect(live.getAttribute("aria-live")).toBe("polite");
@@ -492,5 +493,290 @@ describe("GlobalSearch (search_v2)", () => {
     const { el } = mount(fakeSearch(async () => result()));
     expect(el.textContent).not.toContain("هذا الجهاز فقط");
     expect(el.textContent).toContain("على الخادم");
+  });
+});
+
+
+describe("GlobalSearch: the search budget (3 letters, one pause, one request in flight, quiet 429)", () => {
+  const result = (over: Partial<GlobalSearchResult> = {}): GlobalSearchResult => ({ results: [], truncated: false, indexing: false, ...over });
+  function fakeSearch(impl: (b: { q: string; sources?: string[] }, s?: AbortSignal) => Promise<GlobalSearchResult>) {
+    return { searchAll: vi.fn(impl) } as unknown as ThreadsClient & { searchAll: ReturnType<typeof vi.fn> };
+  }
+  function mount(client: ThreadsClient, props: Record<string, unknown> = {}) {
+    const el = document.createElement("div");
+    document.body.appendChild(el);
+    let root!: Root;
+    const render = (p: Record<string, unknown>) => act(() => { root.render(createElement(GlobalSearch, { client, onOpen: vi.fn(), ...p })); });
+    act(() => { root = createRoot(el); });
+    render(props);
+    unmounts.push(() => act(() => root.unmount()));
+    return { el, rerender: render };
+  }
+  const type = async (el: HTMLElement, text: string) => {
+    const input = el.querySelector("input")!;
+    await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, text); input.dispatchEvent(new Event("input", { bubbles: true })); });
+  };
+  const advance = async (ms: number) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); };
+  const chip = (el: HTMLElement, label: string, i = 0) => [...el.querySelectorAll("button.gs-chip")].filter((b) => b.textContent === label)[i] as HTMLButtonElement;
+  const tap = (b: HTMLButtonElement) => act(() => { b.click(); });
+  beforeEach(() => { vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] }); });
+
+  it("two letters ask nothing; three do (after the pause)", async () => {
+    const client = fakeSearch(async () => result());
+    const { el } = mount(client);
+    await type(el, "اج"); await advance(1000);
+    expect(client.searchAll).not.toHaveBeenCalled();
+    await type(el, "اجت"); await advance(399);
+    expect(client.searchAll).not.toHaveBeenCalled();
+    await advance(2);
+    expect(client.searchAll).toHaveBeenCalledTimes(1);
+  });
+  it("7 quick chip taps are ONE request (each tap replaces the pending one; the last chips win)", async () => {
+    const client = fakeSearch(async () => result());
+    const { el } = mount(client);
+    await type(el, "اجتماع"); await advance(450);
+    expect(client.searchAll).toHaveBeenCalledTimes(1);
+    for (const [label, i] of [["واتساب", 0], ["الرئيسية", 0], ["محادثات التطبيق", 0], ["اليوم", 0], ["7 أيام", 0], ["30 يومًا", 0], ["واتساب", 0]] as const) { tap(chip(el, label, i)); await advance(50); }
+    await advance(200);
+    expect(client.searchAll).toHaveBeenCalledTimes(1); // still the first: the taps' own pause (300 ms) has not ended since the last tap
+    await advance(100);
+    expect(client.searchAll).toHaveBeenCalledTimes(2); // 7 taps = one more request, with the LAST choices
+    expect(client.searchAll.mock.calls[1][0].sources).toEqual(["whatsapp_owner"]);
+  });
+  it("at most one search in flight: a new one aborts the older request", async () => {
+    const signals: AbortSignal[] = [];
+    const client = fakeSearch((_b, s) => { signals.push(s!); return new Promise(() => {}); });
+    const { el } = mount(client);
+    await type(el, "اجتماع"); await advance(450);
+    await type(el, "اجتماعات"); await advance(450);
+    expect(signals).toHaveLength(2);
+    expect(signals[0].aborted).toBe(true);
+    expect(signals[1].aborted).toBe(false);
+  });
+  it("a 429 is a quiet «تمهّل قليلًا ثم أعد البحث», retried ONCE by itself after Retry-After (cap 60 s), then it is up to the owner", async () => {
+    let n = 0;
+    const err = () => { const e = new ThreadError("rate_limited", {}, false, 429); e.retryAfterS = 7; return e; };
+    const client = fakeSearch(async () => { n++; throw err(); });
+    const { el } = mount(client);
+    await type(el, "اجتماع"); await advance(450);
+    expect(n).toBe(1);
+    expect(el.querySelector('[data-state="limited"]')!.textContent).toContain("تمهّل قليلًا ثم أعد البحث");
+    expect(el.querySelector('[data-state="error"]')).toBeNull();           // not the generic error
+    expect(el.querySelector('[data-testid="gs-status"]')!.textContent).toBe("تمهّل قليلًا ثم أعد البحث");
+    await advance(6900);
+    expect(n).toBe(1);
+    await advance(200);                                                     // Retry-After (7 s) passed: one automatic retry
+    expect(n).toBe(2);
+    await advance(120_000);                                                 // and no more by itself
+    expect(n).toBe(2);
+    expect(el.querySelector('[data-state="limited"]')!.textContent).not.toContain("سنعيد البحث تلقائيًا");
+    await act(async () => { (el.querySelector('[data-state="limited"] button') as HTMLButtonElement).click(); await vi.advanceTimersByTimeAsync(5); });
+    expect(n).toBe(3);                                                      // the owner's retry works at once
+  });
+  it("a Retry-After above a minute is capped at 60 s", async () => {
+    let n = 0;
+    const client = fakeSearch(async () => { n++; const e = new ThreadError("rate_limited", {}, false, 429); e.retryAfterS = 3600; throw e; });
+    const { el } = mount(client);
+    await type(el, "اجتماع"); await advance(450);
+    await advance(59_000); expect(n).toBe(1);
+    await advance(1500); expect(n).toBe(2);
+  });
+  it("a new search cancels the pending automatic retry", async () => {
+    let n = 0;
+    const client = fakeSearch(async (b) => { n++; if (b.q === "اجتماع") { const e = new ThreadError("rate_limited", {}, false, 429); e.retryAfterS = 5; throw e; } return result(); });
+    const { el } = mount(client);
+    await type(el, "اجتماع"); await advance(450);
+    await type(el, "تقرير"); await advance(450);
+    expect(n).toBe(2);
+    await advance(20_000);
+    expect(n).toBe(2);
+  });
+  it("disabled (capability flapping): the box STAYS mounted, switched off, with a note; nothing is asked; it works again when enabled", async () => {
+    const client = fakeSearch(async () => result({ results: [] }));
+    const { el, rerender } = mount(client);
+    const input = el.querySelector("input")!;
+    await type(el, "اجتماع"); await advance(450);
+    expect(client.searchAll).toHaveBeenCalledTimes(1);
+    rerender({ disabled: true });
+    expect(el.querySelector("input")).toBe(input);                          // the very same element: not swapped
+    expect(input.disabled).toBe(true);
+    expect([...el.querySelectorAll("button.gs-chip")].every((b) => (b as HTMLButtonElement).disabled)).toBe(true);
+    expect(el.querySelector('[data-state="disabled"]')).not.toBeNull();
+    await advance(5000);
+    expect(client.searchAll).toHaveBeenCalledTimes(1);
+    rerender({ disabled: false });
+    expect(el.querySelector("input")).toBe(input);
+    expect(input.disabled).toBe(false);
+    await advance(450);
+    expect(client.searchAll).toHaveBeenCalledTimes(2);                      // the text that was in the box is searched again
+  });
+});
+
+// ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+type LocksLike = import("@/features/chat/use-basht-sync").LocksLike;
+function fakeLocks() {
+  const held = new Set<string>();
+  const queue: { name: string; run: () => void; drop: () => void }[] = [];
+  const grant = (name: string, cb: (l: unknown) => unknown) => { held.add(name); return Promise.resolve(cb({ name })).finally(() => { held.delete(name); const i = queue.findIndex((q) => q.name === name); if (i >= 0) queue.splice(i, 1)[0].run(); }); };
+  const locks: LocksLike = {
+    request(name, opts, cb) {
+      if (!held.has(name)) return grant(name, cb);
+      if (opts.ifAvailable) return Promise.resolve(cb(null));
+      return new Promise((resolve, reject) => {
+        const item = { name, run: () => resolve(grant(name, cb)), drop: () => {} };
+        queue.push(item);
+        opts.signal?.addEventListener("abort", () => { const i = queue.indexOf(item); if (i >= 0) queue.splice(i, 1); reject(new Error("AbortError")); });
+      });
+    },
+  };
+  return { locks, held, queued: () => queue.length };
+}
+function fakeBus() {
+  const chans: { postMessage: (m: unknown) => void; close: () => void; onmessage: ((e: { data: unknown }) => void) | null }[] = [];
+  return { make: () => { const c = { onmessage: null as ((e: { data: unknown }) => void) | null, postMessage: (m: unknown) => { for (const o of chans) if (o !== c) o.onmessage?.({ data: m }); }, close: () => { const i = chans.indexOf(c); if (i >= 0) chans.splice(i, 1); } }; chans.push(c); return c; } };
+}
+function tabClient() {
+  const polls: { after: number; wait: number; signal?: AbortSignal; resolve: (f: SyncFeed) => void }[] = [];
+  const c: EventsClient = { poll: (after, wait, signal) => new Promise<SyncFeed>((resolve, reject) => { polls.push({ after, wait, signal, resolve }); signal?.addEventListener("abort", () => reject(new SyncError("network", null, true))); }) };
+  return { c, polls };
+}
+
+describe("one polling tab per device (Web Locks) and the nudge between tabs", () => {
+  const hs = () => ({ onEvents: vi.fn(), onResync: vi.fn(), onNudge: vi.fn() });
+  it("two visible tabs: ONE polls (the lock holder); the other does not poll at all and never asks the server (no busy loop)", async () => {
+    const { locks } = fakeLocks(), bus = fakeBus();
+    const a = tabClient(), b = tabClient(), ha = hs(), hb = hs();
+    render(() => useBashtSync(true, ha, { client: a.c, locks, channel: bus.make() }), {});
+    await tick();
+    render(() => useBashtSync(true, hb, { client: b.c, locks, channel: bus.make() }), {});
+    await tick(20);
+    expect(a.polls.length).toBe(1);
+    expect(b.polls).toHaveLength(0);
+    await tick(100);
+    expect(b.polls).toHaveLength(0);
+  });
+  it("the leader's events nudge the other tab (one message type: events-arrived); the leader is not nudged itself", async () => {
+    const { locks } = fakeLocks(), bus = fakeBus();
+    const a = tabClient(), b = tabClient(), ha = hs(), hb = hs();
+    render(() => useBashtSync(true, ha, { client: a.c, locks, channel: bus.make() }), {});
+    await tick();
+    render(() => useBashtSync(true, hb, { client: b.c, locks, channel: bus.make() }), {});
+    await tick(20);
+    a.polls[0].resolve(feed({ latest: 3 }));   // baseline
+    await tick();
+    a.polls[1].resolve(feed({ events: [{ id: 4, type: "chat.final", at: 1, thread: A }], nextAfter: 4, latest: 4 }));
+    await tick();
+    expect(ha.onEvents).toHaveBeenCalledTimes(1);
+    expect(hb.onNudge).toHaveBeenCalledTimes(1);
+    expect(ha.onNudge).not.toHaveBeenCalled();
+    expect(hb.onEvents).not.toHaveBeenCalled();
+  });
+  it("when the leader goes away the waiting tab takes the lock by itself, polls, and re-reads what it missed", async () => {
+    const { locks } = fakeLocks(), bus = fakeBus();
+    const a = tabClient(), b = tabClient(), ha = hs(), hb = hs();
+    const ra = render(() => useBashtSync(true, ha, { client: a.c, locks, channel: bus.make() }), {});
+    await tick();
+    render(() => useBashtSync(true, hb, { client: b.c, locks, channel: bus.make() }), {});
+    await tick(20);
+    expect(b.polls).toHaveLength(0);
+    ra.unmount();
+    await tick(20);
+    expect(a.polls[0].signal!.aborted).toBe(true);
+    expect(b.polls).toHaveLength(1);
+    expect(hb.onResync).toHaveBeenCalledWith("visible");
+  });
+  it("all tabs hidden: nobody polls and the lock is free; visible again: exactly one takes it", async () => {
+    const { locks, held } = fakeLocks(), bus = fakeBus();
+    const a = tabClient(), b = tabClient();
+    render(() => useBashtSync(true, hs(), { client: a.c, locks, channel: bus.make() }), {});
+    render(() => useBashtSync(true, hs(), { client: b.c, locks, channel: bus.make() }), {});
+    await tick(20);
+    expect(a.polls.length + b.polls.length).toBe(1);
+    setVisible("hidden");
+    await tick(20);
+    expect(held.size).toBe(0);
+    setVisible("visible");
+    await tick(20);
+    expect(held.size).toBe(1);
+    expect(a.polls.filter((p) => !p.signal!.aborted).length + b.polls.filter((p) => !p.signal!.aborted).length).toBe(1);
+  });
+  it("a nudge reaches a hidden tab as nothing (it refreshes when it comes back instead)", async () => {
+    const { locks } = fakeLocks(), bus = fakeBus();
+    const a = tabClient(), hb = hs();
+    const chanB = bus.make();
+    render(() => useBashtSync(true, hs(), { client: a.c, locks, channel: bus.make() }), {});
+    await tick();
+    render(() => useBashtSync(true, hb, { client: tabClient().c, locks, channel: chanB }), {});
+    await tick(20);
+    setVisible("hidden");
+    chanB.onmessage?.({ data: "events-arrived" });
+    expect(hb.onNudge).not.toHaveBeenCalled();
+    chanB.onmessage?.({ data: "something-else" });
+    setVisible("visible");
+    chanB.onmessage?.({ data: "something-else" });
+    expect(hb.onNudge).not.toHaveBeenCalled();
+  });
+  it("no Web Locks (older Safari): every visible tab polls, as before; no channel: no nudge, no error", async () => {
+    const a = tabClient(), b = tabClient();
+    render(() => useBashtSync(true, hs(), { client: a.c, locks: null, channel: null }), {});
+    render(() => useBashtSync(true, hs(), { client: b.c, locks: null, channel: null }), {});
+    await tick(20);
+    expect(a.polls).toHaveLength(1);
+    expect(b.polls).toHaveLength(1);
+  });
+  it("a lock manager that throws falls back to polling", async () => {
+    const a = tabClient();
+    const bad: LocksLike = { request: () => Promise.reject(new Error("SecurityError")) };
+    render(() => useBashtSync(true, hs(), { client: a.c, locks: bad, channel: null }), {});
+    await tick(20);
+    expect(a.polls).toHaveLength(1);
+  });
+});
+
+describe("the capability flaps (an outage): when sync comes back it re-baselines and re-reads", () => {
+  it("off → on again: onResync('epoch') once, and a fresh baseline poll; the very first start re-reads nothing", async () => {
+    const t = tabClient(), h = { onEvents: vi.fn(), onResync: vi.fn() };
+    const r = render((p: { on: boolean }) => useBashtSync(p.on, h, { client: t.c, locks: null, channel: null }), { on: true });
+    await tick();
+    expect(h.onResync).not.toHaveBeenCalled();
+    t.polls[0].resolve(feed({ latest: 9 })); await tick();
+    expect(t.polls[1].after).toBe(9);
+    await r.rerender({ on: false });
+    expect(t.polls[1].signal!.aborted).toBe(true);
+    await r.rerender({ on: true });
+    await tick();
+    expect(h.onResync).toHaveBeenCalledWith("epoch");
+    expect(h.onResync).toHaveBeenCalledTimes(1);
+    expect(t.polls.at(-1)).toMatchObject({ after: 0, wait: 0 }); // a new baseline, not the old cursor
+  });
+});
+
+describe("a pending jump to a search hit is never cancelled by a sync event", () => {
+  const mk = (n: number) => row(`row${String(n).padStart(6, "0")}`, n % 2 ? "user" : "assistant", `m${n}`, n);
+  it("syncLatest does nothing while the jump is pending; the window then lands and stays", async () => {
+    let release!: (v: { messages: BashtMessage[]; earlier: string | null }) => void;
+    const client = fakeThreads({ history: vi.fn(async (_t: string, o?: unknown) => (o && typeof o === "object" && "around" in o ? new Promise((res) => { release = res as typeof release; }) : { messages: [mk(98), mk(99), mk(100)], earlier: "before000098" })) });
+    const h = await mountThread(client);
+    const jump = h.out.current.jumpTo("row000010");
+    await tick();
+    const calls = client.history.mock.calls.length;
+    await act(async () => { await h.out.current.syncLatest(); await h.out.current.syncLatest(); }); // two events while the jump waits
+    expect(client.history.mock.calls.length).toBe(calls);
+    await act(async () => { release({ messages: [mk(9), mk(10), mk(11)], earlier: "before000009" }); await jump; });
+    expect(h.out.current.windowed).toBe(true);
+    expect(h.out.current.messages!.map((m) => m.id)).toEqual(["row000009", "row000010", "row000011"]);
+    expect(h.out.current.focusId).toBe("row000010");
+  });
+  it("a load that started before the jump and lands after it does not cancel it; a hit that cannot be found shows the existing message", async () => {
+    let slow!: (v: { messages: BashtMessage[]; earlier: string | null }) => void;
+    const client = fakeThreads({ history: vi.fn(async () => ({ messages: [mk(98), mk(99)], earlier: null })) });
+    const h = await mountThread(client);
+    client.history.mockImplementationOnce(() => new Promise((res) => { slow = res as typeof slow; }));
+    const sync = h.out.current.syncLatest();                       // a re-read in flight …
+    client.history.mockImplementation(async (_t: string, o?: unknown) => (o && typeof o === "object" ? { messages: [mk(98), mk(99)], earlier: null } : { messages: [mk(98), mk(99)], earlier: null }));
+    await act(async () => { await h.out.current.jumpTo("row000001"); }); // … then a jump to a message nobody has
+    expect(h.out.current.error).toContain("جزء أقدم");
+    await act(async () => { slow({ messages: [mk(98), mk(99)], earlier: null }); await sync; });
+    expect(h.out.current.error).toContain("جزء أقدم");              // the message is still said
   });
 });

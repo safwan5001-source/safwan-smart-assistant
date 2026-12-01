@@ -168,6 +168,8 @@ export function createBashtClient(fetchImpl: Fetch = (...a) => fetch(...a), opts
     },
     /** B2: one owner turn with photos (already downscaled/re-encoded by lib/image-prep). */
     sendMedia: async (message: string, images: BashtImage[]) => (await call<{ runId: string }>("send-media", post({ message, images }))).runId,
+    /** B6-3: the engine key of the read-only conversation a search hit lives in (`main` | `whatsapp_owner`), picked by the SERVER. */
+    viewerKey: async (source: "main" | "whatsapp_owner") => (await call<{ key: string }>(`viewer?source=${source}`)).key,
     /** B1: «محادثة جديدة» — the engine starts a fresh context; earlier messages stay readable. */
     newConversation: () => call<{ at: number | null; earlier: boolean }>("new", post({})),
     /** B6 (m-d): the query travels in the body (POST), never in a URL. The BFF still answers the old GET for pages cached before this. */

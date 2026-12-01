@@ -57,3 +57,17 @@ assumed, so the API (A) and engine (E) packages can confirm or correct it at mer
     When the API carries the B6 routes (and the fake engine speaks `search.scope.v2`), drop the shim: keep `b6: true` for the readable
     conversations and remove the `shim` start in `threads-stack.mjs`; the specs read `owner.shim.state` for a few switches (capabilities,
     indexing, failures), which then become API flags / engine fakes.
+10. **Read-only viewer key — picked by the server.** The browser sends only the hit's `source` to `GET /api/basht/viewer?source=main|whatsapp_owner`
+    (new BFF route, 404 unless the API's `search_v2` capability is on); the BFF reads the owner's readable list (`/internal/v1/basht/sessions`)
+    and answers `{ source, key }`: `main` = exactly `agent:main:main` (must be in the list, non-writable); `whatsapp_owner` = the ONE readable,
+    non-writable WhatsApp session that is not a group — if there are zero or several the answer is 404 (never "newest"). The viewer then uses
+    the existing readable-key history route with `around`. **(A/E, optional, makes it exact):** flag the owner's direct chat in `/sessions`
+    (e.g. `owner_dm: true`) so the BFF can name it without inference.
+11. **Search budget.** The UI searches from 3 letters, after a 400 ms pause (chips: 300 ms trailing, so a burst of taps is one request), with at
+    most one search in flight; the browser's abort reaches the API call of a search (and only of a search). A BFF 429 on search carries
+    `Retry-After: 15`; the UI shows «تمهّل قليلًا ثم أعد البحث» and retries once by itself after it (cap 60 s).
+12. **One polling tab per device.** Tabs elect a leader with Web Locks (`basht-sync`); followers do not poll, refresh when they become visible and
+    on a BroadcastChannel nudge (`events-arrived`) from the leader; without Web Locks the old behaviour (quiet 429 `busy` handling) applies.
+13. **Flags-off cost.** With the capabilities absent: no request to engine-status from the shell's search dialog unless BASHT chat is configured,
+    no `/events`, no `/threads/read`; the sync runner, the search chunks and the Arabic folding are separate lazy chunks.
+14. **Test double in the web e2e (until the API ships B6).** `apps/web/e2e/b6-shim.mjs` stands between the BFF and the REAL API in the

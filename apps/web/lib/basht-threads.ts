@@ -65,8 +65,7 @@ export type ThreadRun = { status: "running" | "done" | "error" | "stopped" | "un
 export type ThreadHit = { tid: string; messageId: string; role: "user" | "assistant"; at: number; snippet: string };
 /** B6-3: where a global search hit lives. `app` = an independent conversation of the app (has a tid); the other two are the owner's
  *  own readable engine conversations (read-only here): BASHT's main session and the owner's direct WhatsApp chat. Never a group. */
-export const SEARCH_SOURCES = ["app", "main", "whatsapp_owner"] as const;
-export type SearchSource = (typeof SEARCH_SOURCES)[number];
+export type SearchSource = "app" | "main" | "whatsapp_owner";
 export type GlobalHit = { source: SearchSource; tid: string | null; messageId: string; role: "user" | "assistant"; at: number; snippet: string };
 export type GlobalSearchBody = { q: string; sources?: SearchSource[]; fromMs?: number; toMs?: number };
 export type GlobalSearchResult = { results: GlobalHit[]; truncated: boolean; indexing: boolean };
@@ -111,6 +110,8 @@ export const SEND_BUBBLE_TEXT = {
 export const RESUMED_TAG = "تابع باشت بعد إعادة التشغيل";
 
 export class ThreadError extends BashtError {
+  /** A 429's `Retry-After`, in seconds, when the server said (the search retries once by itself after it). */
+  retryAfterS: number | null = null;
   /** `transport`: no HTTP answer at all (the only case the send path may retry, once). `extra`: allow-listed fields of the refusal. */
   constructor(code: string, public extra: { busyThread?: string; reason?: string; version?: number; hidden?: boolean; state?: string } = {}, public transport = false, public httpStatus: number | null = null) {
     super(code);
@@ -134,14 +135,6 @@ export function parseThread(v: unknown): BashtThread | null {
     pinned: o.pinned === true, pinnedAt: num(o.pinnedAt), archived: o.archived === true, archivedAt: num(o.archivedAt), hidden: o.hidden === true,
     hiddenAt: num(o.hiddenAt), lastActivityAt: num(o.lastActivityAt), lastReadAt: num(o.lastReadAt), createdAt: num(o.createdAt), version: num(o.version) ?? 1,
     ...(typeof o.unread === "boolean" ? { unread: o.unread } : {}) };
-}
-/** One global-search hit as the BFF sends it; anything that does not fit the contract is dropped (never repaired). */
-export function parseGlobalHit(v: unknown): GlobalHit | null {
-  const o = obj(v);
-  const source = (SEARCH_SOURCES as readonly unknown[]).includes(o.source) ? (o.source as SearchSource) : null;
-  if (!source || typeof o.messageId !== "string" || !/^[A-Za-z0-9_-]{6,100}$/.test(o.messageId)) return null;
-  if (source === "app" ? !isTid(o.tid) : o.tid !== null && o.tid !== undefined) return null; // only an app hit has a conversation id
-  return { source, tid: source === "app" ? (o.tid as string) : null, messageId: o.messageId, role: o.role === "assistant" ? "assistant" : "user", at: num(o.at) ?? 0, snippet: str(o.snippet, 400) ?? "" };
 }
 export function parseSend(v: unknown, recorded = true): SendView | null {
   const o = obj(v);
@@ -184,7 +177,10 @@ export function createThreadsClient(fetchImpl: Fetch = (...a) => fetch(...a)) {
       const b = obj(body);
       const extra = { ...(isTid(b.busyThread) ? { busyThread: b.busyThread } : {}), ...(tok(b.reason) ? { reason: tok(b.reason)! } : {}),
         ...(num(b.version) !== null ? { version: num(b.version)! } : {}), ...(b.hidden === true ? { hidden: true } : {}), ...(tok(b.state) ? { state: tok(b.state)! } : {}) };
-      throw new ThreadError(typeof b.error === "string" ? b.error : "unavailable", extra, false, res.status);
+      const e = new ThreadError(typeof b.error === "string" ? b.error : "unavailable", extra, false, res.status);
+      const ra = Number(res.headers.get("retry-after"));
+      if (Number.isFinite(ra) && ra > 0) e.retryAfterS = ra;
+      throw e;
     }
     return body as T;
   };
@@ -244,12 +240,9 @@ export function createThreadsClient(fetchImpl: Fetch = (...a) => fetch(...a)) {
       return (Array.isArray(j.results) ? j.results : []).map(obj).filter((r) => isTid(r.tid) && typeof r.messageId === "string")
         .map((r) => ({ tid: r.tid as string, messageId: r.messageId as string, role: r.role === "assistant" ? "assistant" : "user", at: num(r.at) ?? 0, snippet: str(r.snippet, 300) ?? "" }));
     },
-    /** B6-3: the global search (behind the `search_v2` capability): sources and dates in the body. */
-    searchAll: async (b: GlobalSearchBody, signal?: AbortSignal): Promise<GlobalSearchResult> => {
-      const body = { q: b.q, ...(b.sources ? { sources: b.sources } : {}), ...(b.fromMs !== undefined ? { from_ms: b.fromMs } : {}), ...(b.toMs !== undefined ? { to_ms: b.toMs } : {}) };
-      const j = obj(await call("/search", { ...post(body), ...(signal ? { signal } : {}) }));
-      return { results: (Array.isArray(j.results) ? j.results : []).map(parseGlobalHit).filter((h): h is GlobalHit => !!h), truncated: j.truncated === true, indexing: j.indexing === true };
-    },
+    /** B6-3: the global search (behind the `search_v2` capability): sources and dates in the body. Its parsing lives in the search chunk. */
+    searchAll: async (b: GlobalSearchBody, signal?: AbortSignal): Promise<GlobalSearchResult> =>
+      (await import("./global-search-client")).searchAll(call, post, b, signal),
     /** B6-4: marks a conversation read (monotonic on the server: it never moves back). `uptoMs` defaults to now, on the server. */
     read: async (tid: string, uptoMs?: number): Promise<ReadAnswer> => {
       const j = obj(await call("/read", post({ tid, ...(uptoMs !== undefined ? { upto_ms: uptoMs } : {}) })));

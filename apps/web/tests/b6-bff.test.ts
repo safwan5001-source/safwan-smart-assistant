@@ -341,3 +341,81 @@ describe("the conversation list carries `unread` only when the API sends it (rea
     expect(Object.keys((await (await call("GET", "threads?tab=active")).json()).threads[0])).not.toContain("unread");
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+describe("review fixes (web): bodies, abort, Retry-After, Deprecation, viewer", () => {
+  const raw = (path: string, body: string, headers: Record<string, string> = { "content-type": "application/json" }) =>
+    handleBashtChat(new Request(`https://${HOST}/api/basht/${path}`, { method: "POST", headers: { ...session, ...headers }, body }), path.split("/"), deps());
+  it("events: bad JSON, a non-JSON content type or a body that is not an object is 400 — no API call and no budget used", async () => {
+    for (const [b, h] of [["{nope", undefined], ["[1]", undefined], ["5", undefined], ['{"after":1}', { "content-type": "text/plain" }], ["", undefined]] as const) {
+      expect((await raw("events", b, h as Record<string, string> | undefined)).status, b).toBe(400);
+    }
+    expect(calls).toHaveLength(0);
+    answer = () => ok(200, feed());
+    for (let i = 0; i < POLLS_PER_MIN; i++) expect((await call("POST", "events", { after: i })).status).toBe(200); // the refused ones used none of the budget
+  });
+  it("a search passes the browser's abort to the API call (a search the owner abandoned stops upstream); a send never does", async () => {
+    const ctl = new AbortController();
+    let seen: AbortSignal | undefined;
+    answer = (c) => { seen = c.signal; return new Promise((res) => c.signal?.addEventListener("abort", () => res({ kind: "unreachable" }))); };
+    const pending = call("POST", "threads/search", { q: "تقرير" }, undefined, ctl.signal);
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+    expect(seen).toBeDefined();
+    expect(seen!.aborted).toBe(false);
+    ctl.abort();
+    await pending;
+    expect(seen!.aborted).toBe(true);
+    calls = [];
+    answer = (c) => { seen = c.signal; return ok(200, { send: { client_msg_id: "d65fc949-4113-4cbe-a1a1-29f47545d14c", tid: T1, state: "accepted", run_id: "d65fc949-4113-4cbe-a1a1-29f47545d14c" } }); };
+    seen = undefined;
+    await call("POST", `threads/${T1}/send`, { message: "x", clientMsgId: "d65fc949-4113-4cbe-a1a1-29f47545d14c" }, undefined, new AbortController().signal);
+    expect(seen).toBeUndefined();
+  });
+  it("a rate-limited search says when to try again (Retry-After), and the GET shim of threads/search carries Deprecation too", async () => {
+    answer = () => ok(429, { detail: { code: "rate_limited" } });
+    const r = await call("POST", "threads/search", { q: "تقرير" });
+    expect(r.status).toBe(429);
+    expect(r.headers.get("retry-after")).toBe("15");
+    expect(r.headers.get("deprecation")).toBeNull();
+    answer = () => ok(200, { results: [] });
+    expect((await call("POST", "threads/search", { q: "تقرير" })).headers.get("deprecation")).toBeNull();
+    expect((await call("GET", "threads/search?q=تقرير")).headers.get("deprecation")).toBe("true");
+  });
+  describe("GET viewer?source= — the server names the key, behind search_v2", () => {
+    const sessions = [{ key: "agent:main:app:owner", channel: "app", writable: true }, { key: "agent:main:main", channel: "main", writable: false },
+      { key: "agent:main:whatsapp:direct:+9665", channel: "whatsapp", writable: false }, { key: "agent:main:whatsapp:group:1@g.us", channel: "whatsapp", writable: false }];
+    const serve = (caps: Record<string, unknown> | null, list: unknown = sessions) => { answer = (c) => (c.path.endsWith("/engine-status") ? ok(200, { ok: true, ...(caps ? { capabilities: caps } : {}) }) : ok(200, { sessions: list })); };
+    it("main and WhatsApp resolve to the owner's own keys; the client never sends one", async () => {
+      serve({ search_v2: true });
+      expect(await (await call("GET", "viewer?source=main")).json()).toEqual({ source: "main", key: "agent:main:main" });
+      expect(await (await call("GET", "viewer?source=whatsapp_owner")).json()).toEqual({ source: "whatsapp_owner", key: "agent:main:whatsapp:direct:+9665" });
+      expect(calls.every((c) => c.account === ACCOUNT)).toBe(true);
+    });
+    it("without the search_v2 capability the route does not exist (404) and the session list is never read", async () => {
+      serve(null);
+      expect((await call("GET", "viewer?source=main")).status).toBe(404);
+      serve({ sync_v1: true });
+      expect((await call("GET", "viewer?source=main")).status).toBe(404);
+      expect(calls.some((c) => c.path.endsWith("/sessions"))).toBe(false);
+    });
+    it.each([["viewer"], ["viewer?source=app"], ["viewer?source=agent:main:main"], ["viewer?source=whatsapp_group"], ["viewer?key=agent:main:main"]])("%s → 400 before any call", async (p) => {
+      serve({ search_v2: true });
+      expect((await call("GET", p)).status).toBe(400);
+      expect(calls).toHaveLength(0);
+    });
+    it("not in the list / two direct chats / an unreadable list: 404 / 404 / 503 — never a guess", async () => {
+      serve({ search_v2: true }, [{ key: "agent:main:app:owner", channel: "app", writable: true }]);
+      expect((await call("GET", "viewer?source=main")).status).toBe(404);
+      serve({ search_v2: true }, [{ key: "agent:main:whatsapp:direct:a", channel: "whatsapp", writable: false }, { key: "agent:main:whatsapp:direct:b", channel: "whatsapp", writable: false }]);
+      expect((await call("GET", "viewer?source=whatsapp_owner")).status).toBe(404);
+      answer = (c) => (c.path.endsWith("/engine-status") ? ok(200, { ok: true, capabilities: { search_v2: true } }) : { kind: "unreachable" });
+      expect((await call("GET", "viewer?source=main")).status).toBe(503);
+    });
+    it("signed out / cross-origin never reach the API; only GET", async () => {
+      serve({ search_v2: true });
+      expect((await call("GET", "viewer?source=main", undefined, same)).status).toBe(401);
+      expect((await call("POST", "viewer?source=main", {})).status).toBe(404);
+      expect(calls).toHaveLength(0);
+    });
+  });
+});

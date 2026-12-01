@@ -389,6 +389,8 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
   const [windowed, setWindowed] = useState(false);
   const windowedRef = useRef(false);
   const jumpGen = useRef(0);
+  /** A jump to a search hit is being worked out: a sync re-read must not start meanwhile (it would replace what the jump builds). */
+  const jumpPending = useRef(false);
   /** «باشت يرد الآن في …», PER conversation (review I2): the conversation the engine said it is busy in (a tid, "legacy", or
    *  "other") when a send of THIS conversation was refused, until its next send. */
   const [busyMap, setBusyMap] = useState<Record<string, string | null>>({});
@@ -495,7 +497,7 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
 
   useEffect(() => {
     if (gate !== "open" || !tid) return;
-    messagesRef.current = null; olderRowsRef.current = []; windowedRef.current = false; jumpGen.current++;
+    messagesRef.current = null; olderRowsRef.current = []; windowedRef.current = false; jumpGen.current++; jumpPending.current = false;
     setMessages(null); setOlderRows([]); setEarlier(null); setFocusId(null); setLive(null); setError(""); setLoadError(false); setWindowed(false);
     void load(tid);
     const running = slots.runningIn();
@@ -770,13 +772,16 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
     const has = () => [...olderRowsRef.current, ...(messagesRef.current ?? [])].some((m) => m.id === hitId);
     if (has()) { requestFocus(hitId); return; }
     const pick = ++jumpGen.current; // a hit picked later supersedes this one
-    const gen = ++loadGen.current; // a plain load still in flight for this conversation must not replace the window
+    ++loadGen.current; // a plain load still in flight for this conversation must not replace what the jump builds
+    jumpPending.current = true;
+    // the jump has its OWN generation: a sync re-read or another load never silently cancels it (they are held back while it is pending)
     const alive = () => tidRef.current === t && pick === jumpGen.current;
     try {
       const page = await client.history(t, { around: hitId });
-      if (!alive() || gen !== loadGen.current) return;
+      if (!alive()) return;
       const rows = threadRows(page.messages);
       if (rows.some((m) => m.id === hitId)) {
+        loadGen.current++;
         windowedRef.current = true; olderRowsRef.current = []; setOlderRows([]);
         setMessages(rows); setEarlier(page.earlier); setWindowed(true); requestFocus(hitId);
         return;
@@ -792,12 +797,13 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
       }
       setError("الرسالة في جزء أقدم من المحادثة؛ اعرض الرسائل السابقة للوصول إليها.");
     } catch (e) { if (alive()) setError(errText(e)); }
+    finally { if (pick === jumpGen.current) jumpPending.current = false; }
   }, [client, requestFocus]);
   /** B6-2: an event said this conversation changed (a reply from another device, a turn that ended): the NEWEST page only, merged by
    *  message id. Not while this device's own run polls it (that run reloads when it ends), nor from a search window. */
   const syncLatest = useCallback(async () => {
     const t = tidRef.current;
-    if (!t || windowedRef.current || slots.get(t).activeRun) return;
+    if (!t || windowedRef.current || jumpPending.current || slots.get(t).activeRun) return;
     await load(t, true, false);
   }, [load, slots]);
   const refreshMedia = useCallback(async () => { const t = tidRef.current; if (t) await load(t, true); }, [load]);

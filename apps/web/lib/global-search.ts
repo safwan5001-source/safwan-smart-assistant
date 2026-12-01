@@ -2,11 +2,17 @@
  * B6-3: the pure parts of the global search screen — its chips, the date presets, the Arabic wording of counts and times, where a hit
  * opens, and which of the owner's readable conversations is the «الرئيسية» / WhatsApp one. No DOM, no network: tested on its own.
  */
-import type { BashtSession } from "./basht-client";
-import type { GlobalHit, SearchSource } from "./basht-threads";
+import type { SearchSource } from "./basht-threads";
 
-export const MIN_QUERY = 2;
+/** Search budget: the API may make up to 4 engine calls per search (the engine allows 120 a minute for it), so a search starts only from
+ *  3 letters, after a pause in typing, and a chip tap waits for its own (shorter) pause, so several taps in a row are ONE request. */
+export const MIN_QUERY = 3;
 export const DEBOUNCE_MS = 400;
+export const CHIP_DEBOUNCE_MS = 300;
+/** After a 429 the search is tried ONCE more by itself, after the server's Retry-After (seconds), at most this long. */
+export const RETRY_CAP_MS = 60_000, RETRY_DEFAULT_MS = 15_000;
+export const retryDelayMs = (retryAfterS: number | null | undefined): number =>
+  Math.min(RETRY_CAP_MS, retryAfterS && retryAfterS > 0 ? Math.round(retryAfterS * 1000) : RETRY_DEFAULT_MS);
 
 export type SourceChip = "all" | SearchSource;
 export const SOURCE_CHIPS: { id: SourceChip; label: string }[] = [
@@ -38,7 +44,8 @@ export function resultCountText(n: number, more = false): string {
 }
 
 export const SEARCH_TEXT = {
-  idle: "اكتب كلمة أو كلمتين للبحث في كل محادثاتك.",
+  idle: "اكتب 3 أحرف على الأقل للبحث في كل محادثاتك.",
+  limited: "تمهّل قليلًا ثم أعد البحث", limitedRetrying: "سنعيد البحث تلقائيًا بعد قليل.",
   searching: "يبحث…",
   empty: "لا نتائج مطابقة.",
   emptyHint: "جرّب كلمة أخرى، أو وسّع المصدر أو المدة.",
@@ -53,9 +60,12 @@ export const SEARCH_TEXT = {
   input: "ابحث في المحادثات", sources: "مصدر البحث", dates: "مدة البحث", results: "نتائج البحث",
 } as const;
 
-const rtf = (() => { try { return new Intl.RelativeTimeFormat("ar-SA-u-nu-latn", { numeric: "auto" }); } catch { return null; } })();
+/** Built on first use, not at import (the shell must not pay for it): one formatter for the page. */
+let rtf: Intl.RelativeTimeFormat | null | undefined;
+const formatter = () => (rtf === undefined ? (rtf = (() => { try { return new Intl.RelativeTimeFormat("ar-SA-u-nu-latn", { numeric: "auto" }); } catch { return null; } })()) : rtf);
 /** «الآن» · «قبل 5 دقائق» · «قبل ساعتين» · «أمس» · «قبل 3 أيام»; older than a week: the date (the caller formats it). */
 export function relativeTime(at: number, now: number): string | null {
+  const rtf = formatter();
   if (!rtf || !Number.isFinite(at) || at <= 0) return null;
   const s = Math.round((now - at) / 1000);
   if (s < 0) return rtf.format(0, "second"); // a clock a little ahead: «الآن»
@@ -64,25 +74,4 @@ export function relativeTime(at: number, now: number): string | null {
   if (s < 86_400) return rtf.format(-Math.round(s / 3600), "hour");
   const d = Math.round(s / 86_400);
   return d <= 7 ? rtf.format(-d, "day") : null;
-}
-
-/** Where a hit opens. An app hit → its conversation at that message; the others → the read-only viewer (`r` = which one). */
-export function hitHref(h: GlobalHit): string {
-  const m = `m=${encodeURIComponent(h.messageId)}`;
-  return h.source === "app" && h.tid ? `/chat?c=${h.tid}&${m}` : `/chat?r=${h.source === "main" ? "main" : "whatsapp_owner"}&${m}`;
-}
-export const READONLY_SOURCES = ["main", "whatsapp_owner"] as const;
-export type ReadonlySource = (typeof READONLY_SOURCES)[number];
-export const isReadonlySource = (v: unknown): v is ReadonlySource => v === "main" || v === "whatsapp_owner";
-
-export const MAIN_SESSION_KEY = "agent:main:main";
-/**
- * The engine key of the read-only conversation a hit lives in, from the owner's own readable list (GET /sessions): never made up here,
- * never typed by the browser. «الرئيسية» = the main session; WhatsApp = the owner's DIRECT chat — a group key never qualifies. Null when
- * the list does not hold it (the viewer then says so; nothing is opened).
- */
-export function pickSourceKey(sessions: BashtSession[], source: ReadonlySource): string | null {
-  if (source === "main") return sessions.some((s) => s.key === MAIN_SESSION_KEY) ? MAIN_SESSION_KEY : null;
-  const wa = sessions.filter((s) => /whatsapp/i.test(s.channel) && !s.writable && !/group|@g\.us/i.test(s.key)).sort((a, b) => b.updated_at - a.updated_at);
-  return wa[0]?.key ?? null;
 }

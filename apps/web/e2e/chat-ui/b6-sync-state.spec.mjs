@@ -137,11 +137,14 @@ test("a second concurrent poll of one device gets 429 busy, and the page handles
   // a second TAB of the same device: its poll is refused too — nothing is shown, nothing breaks
   const errors = [];
   const tab = await context.newPage();
+  const tabPolls = [];
+  tab.on("request", (r) => { if (r.url().includes("/api/basht/events")) tabPolls.push(r.url()); });
   tab.on("pageerror", (e) => errors.push(e.message));
   tab.on("console", (m) => { if (m.type() === "error" && !/429|Failed to load resource/.test(m.text())) errors.push(m.text()); });
   await openChat(tab, owner.web, tid);
   await tick(3000);
   expect(errors).toEqual([]);
+  expect(tabPolls).toEqual([]); // the leader (the first tab, holding the Web Lock) polls; this tab does not even ask — no busy loop
   await expect(tab.locator('[role="alert"]:not(:empty)')).toHaveCount(0); // (the toast region is always there, empty)
   await expect(tab.getByRole("textbox", { name: "اكتب رسالة" })).toBeEnabled();
   await tab.close();

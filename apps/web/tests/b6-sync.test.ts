@@ -169,6 +169,33 @@ describe("active / inactive (visible and online)", () => {
     expect(h.resyncs).toEqual([]);
     expect(h.polls.at(-1)).toMatchObject({ after: 0, wait: 0 });
   });
+  it("off and on in the SAME task: the replaced loop's end never clears the new poll's abort handle (the new poll stays abortable)", async () => {
+    const h = harness();
+    await h.start();                                  // poll 1 in flight
+    h.c.setActive(false); h.c.setActive(true);        // replaced before anything settled
+    await settle();
+    expect(h.polls).toHaveLength(2);
+    expect(h.polls[0].signal!.aborted).toBe(true);
+    expect(h.polls[1].signal!.aborted).toBe(false);
+    h.c.setActive(false);                             // the owner leaves the page: the NEW request must be dropped
+    await settle();
+    expect(h.polls[1].signal!.aborted).toBe(true);
+    expect(h.polls).toHaveLength(2);
+  });
+  it("the same for the wake-up of a pause: a replaced loop's pause end does not clear the new loop's wake-up", async () => {
+    const h = harness();
+    await h.start();
+    await h.fail(new SyncError("unavailable", 503));  // loop 1 is in a backoff pause
+    h.c.setActive(false); h.c.setActive(true);        // replaced: its pause is woken, a new baseline poll starts
+    await settle();
+    await h.fail(new SyncError("unavailable", 503));  // loop 2 pauses
+    h.c.setActive(false);                             // must wake loop 2's pause (not be left sleeping)
+    await settle();
+    h.c.setActive(true);
+    await settle();
+    expect(h.polls.length).toBeGreaterThanOrEqual(3);
+    expect(h.polls.at(-1)!.signal!.aborted).toBe(false);
+  });
   it("setActive is idempotent; dispose ends everything", async () => {
     const h = harness();
     await h.start();
