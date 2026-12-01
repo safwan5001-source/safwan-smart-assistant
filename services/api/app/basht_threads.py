@@ -38,7 +38,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from uuid import UUID, uuid4, uuid5
@@ -48,8 +48,10 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
+from . import arabic_query
 from . import basht_chat as bc
 from . import basht_media as bm
+from . import snippet_redact
 from .audit import audit_log
 from .auth.owner import config as owner_config
 from .basht_signing import engine_request
@@ -168,10 +170,24 @@ def _flag_on(settings: Settings) -> None:
         raise _no(404, "not_found")
 
 
+def _read_state_on(settings: Settings) -> None:
+    """B6-2: the read-state route exists only with BASHT_READ_STATE=on (and BASHT_THREADS): off, it is 404 like every thread route with
+    its flag off, and nothing reads migration 0008's table (which may not be applied yet)."""
+    if not (settings.basht_threads and settings.basht_read_state):
+        raise _no(404, "not_found")
+
+
 def gate(settings: Settings = Depends(get_settings), call: ServiceCall = Depends(require_service_call)) -> ServiceCall:
     """Every route: the service signature FIRST (an unsigned call is 401 like every /internal route), then the flag: off = 404
     before anything else (no body is acted on, no database, no engine)."""
     _flag_on(settings)
+    return call
+
+
+def gate_read_state(settings: Settings = Depends(get_settings), call: ServiceCall = Depends(gate)) -> ServiceCall:
+    """B6-2, a DEPENDENCY so it runs before the body is validated: with BASHT_READ_STATE off the answer is 404 whatever the body is
+    (a 400/422 would tell a caller the route exists)."""
+    _read_state_on(settings)
     return call
 
 
@@ -294,7 +310,36 @@ def _ms(v: datetime | None) -> int | None:
     return int(v.timestamp() * 1000) if v is not None else None
 
 
-def thread_view(t: Thread) -> dict[str, Any]:
+def unread_state(t: Thread, read_at: datetime | None) -> tuple[int | None, bool]:
+    """(effective last read in ms, unread). B6-2: a conversation is read up to the LATER of its read mark (basht_thread_reads) and the
+    older basht_threads.last_read_at (the PATCH `read`). unread = it has activity (past its creation) newer than that; compared in
+    milliseconds, the unit the app sees and sends back (so a mark taken from `last_activity_at` clears it). Never read + activity =
+    unread; no activity at all (an empty conversation) = read."""
+    marks = [m for m in (read_at, t.last_read_at) if m is not None]
+    last = max(marks) if marks else None
+    activity, created = int(t.last_activity_at.timestamp() * 1000), int(t.created_at.timestamp() * 1000)
+    read = int(last.timestamp() * 1000) if last is not None else None
+    return read, activity > created and (read is None or activity > read)
+
+
+def backfill_reads(conn: psycopg.Connection) -> None:
+    """B6-2, inside _scoped(): the first time read state is used for this account (it has NO read row at all) every conversation it
+    already has is marked read up to its last activity, so switching the flag on does not show hundreds of old conversations as unread.
+    One statement, idempotent (ON CONFLICT DO NOTHING; two workers racing insert the same rows), and free afterwards: the NOT EXISTS
+    is a single index probe on the account's rows (RLS shows this account's only). A conversation created later has no row yet, so
+    activity in it that the owner has not seen shows as unread. Both the list and /read call it first (a /read must not be the one
+    row that stops the backfill)."""
+    conn.execute("INSERT INTO basht_thread_reads (account_id, thread_id, last_read_at) "
+                 "SELECT t.account_id, t.id, t.last_activity_at FROM basht_threads t "
+                 "WHERE NOT EXISTS (SELECT 1 FROM basht_thread_reads r) "
+                 "ON CONFLICT (thread_id) DO NOTHING")
+
+
+def thread_view(t: Thread, read_at: datetime | None = None, *, read_state: bool = False) -> dict[str, Any]:
+    """`read_state` (B6-2, list only, flag on): adds `unread` and makes `last_read_at` the effective one; flag off: the old shape."""
+    if read_state:
+        last, unread = unread_state(t, read_at)
+        return {**thread_view(t), "last_read_at": last, "unread": unread}
     return {"tid": t.tid, "legacy": t.legacy, "title": t.title, "title_source": t.title_source,
             "pinned": t.pinned_at is not None, "pinned_at": _ms(t.pinned_at), "archived": t.archived_at is not None,
             "archived_at": _ms(t.archived_at), "hidden": t.hidden_at is not None, "hidden_at": _ms(t.hidden_at),
@@ -732,12 +777,29 @@ class MediaBody(TidBody):
     ref: str = Field(min_length=32, max_length=32)
 
 
+class ReadBody(TidBody):
+    upto_ms: int | None = Field(None, ge=0, lt=10**13)  # milliseconds since the epoch; default "now"; never later than now
+
+
 class StateBody(BaseModel):
     tids: list[str] = Field(min_length=1, max_length=100)
 
 
+SEARCH_SOURCES = ("app", "whatsapp_owner", "main")
+SEARCH_BUDGET = 4.0        # B6-1: seconds for ALL the engine calls of one search (the variants run one after the other), the typed query included
+SEARCH_MIN_CALL = 0.5      # a variant is only started with at least this much of the budget left
+SEARCH_CALL_CAP = 8.0      # no single engine call of a v2 search waits longer than this (or than what is left of the budget)
+SEARCH_LIMIT = 25
+
+
 class SearchBody(BaseModel):
     q: str = Field(min_length=1, max_length=200)
+    # B6-1 (all optional: the old body {q} is the same request as before). `sources` default: all three; sources other than "app" are
+    # used only when search_v2 is active (BASHT_SEARCH_V2 on AND the engine advertises search.scope.v2), else silently dropped.
+    sources: list[Literal["app", "whatsapp_owner", "main"]] | None = Field(None, max_length=3)
+    from_ms: int | None = Field(None, ge=0, lt=10**13)
+    to_ms: int | None = Field(None, ge=0, lt=10**13)
+    limit: int = Field(SEARCH_LIMIT, ge=1, le=SEARCH_LIMIT)
 
 
 class ModelSet(TidBody):
@@ -798,13 +860,19 @@ def list_threads(body: ListBody, settings: Settings = Depends(get_settings), cal
             args += [after[0], after[1]]
         q += f" ORDER BY {col} DESC, id DESC LIMIT %s"
         rows = [_row(r) for r in conn.execute(q, (*args, body.limit + 1)).fetchall()]
+        reads: dict[UUID, datetime] = {}
+        if settings.basht_read_state:  # B6-2: the read marks of the conversations on this page (flag off: migration 0008 is never touched)
+            backfill_reads(conn)
+            ids = [t.id for t in (*pinned, *rows) if t]
+            reads = dict(conn.execute("SELECT thread_id, last_read_at FROM basht_thread_reads WHERE thread_id = ANY(%s)", (ids,)).fetchall())
     more = len(rows) > body.limit
     rows = rows[: body.limit]
     nxt = None
     if more and rows:
         last = rows[-1]
         nxt = _cursor_out(body.tab, getattr(last, col), last.id)
-    return {"tab": body.tab, "threads": [thread_view(t) for t in pinned + rows if t], "next_cursor": nxt}
+    return {"tab": body.tab, "threads": [thread_view(t, reads.get(t.id), read_state=settings.basht_read_state) for t in pinned + rows if t],
+            "next_cursor": nxt}
 
 
 @router.post("/get")
@@ -820,6 +888,30 @@ def get_thread(body: TidBody, settings: Settings = Depends(get_settings), call: 
     if t.hidden_at is not None:
         raise _no(404, "not_found", hidden=True)
     return {"thread": thread_view(t)}
+
+
+@router.post("/read")
+def mark_read(body: ReadBody, settings: Settings = Depends(get_settings), call: ServiceCall = Depends(gate_read_state)):
+    """B6-2: the owner has read this conversation up to `upto_ms` (default: now; later than now is clamped to the DATABASE's now).
+    The mark only moves forward (GREATEST here, and a trigger in the database behind it): an older or repeated call changes nothing.
+    A conversation of another account, a hidden one or an unknown tid is 404 exactly like every other thread route. Audited as
+    kind + status only: never the tid."""
+    account = _account(call)
+    tid = parse_tid(body.tid)
+    _capable(engine_call=False)
+    with _db(settings) as conn, _scoped(conn, account):
+        t = find_thread(conn, account, tid, settings)
+        if t is None:
+            raise _not_found()
+        backfill_reads(conn)
+        r = conn.execute(
+            "INSERT INTO basht_thread_reads (account_id, thread_id, last_read_at) "
+            "VALUES (%s, %s, LEAST(COALESCE(to_timestamp(%s::double precision / 1000.0), now()), now())) "
+            "ON CONFLICT (thread_id) DO UPDATE SET last_read_at = GREATEST(basht_thread_reads.last_read_at, EXCLUDED.last_read_at) "
+            "RETURNING last_read_at", (account, t.id, body.upto_ms)).fetchone()
+    last, unread = unread_state(t, r[0])
+    _audit("read", t.kind, status="ok")
+    return {"tid": tid, "last_read_at": last, "unread": unread}
 
 
 @router.post("/create")
@@ -1457,35 +1549,137 @@ def state(body: StateBody, settings: Settings = Depends(get_settings), call: Ser
     return {"threads": {tid: out[tid] for tid in owned}}
 
 
+_clock = time.monotonic  # test seam for the search budget
+
+
+def search_v2_active(settings: Settings) -> bool:
+    """B6-1: BASHT_SEARCH_V2 is on AND the engine's (cached) /status advertises search.scope.v2. This is also the `search_v2` capability."""
+    if not (settings.basht_threads and settings.basht_search_v2) or not bc.configured():
+        return False
+    raw, failed, _fresh, _age = bc._engine_status_raw()  # noqa: SLF001
+    feats = raw.get("features") if not failed and isinstance(raw, dict) and isinstance(raw.get("features"), list) else []
+    return bc.SEARCH_SCOPE_V2 in feats
+
+
+def _search_row(r: Any, allowed_tids: set[str], sources: set[str]) -> dict[str, Any] | None:
+    """One engine result as the app may see it, or None. The source must be one that was asked for, a conversation result must name a
+    tid of the exact set sent (a hit outside it is dropped), an owner-side result carries no tid; the snippet is redacted AGAIN here."""
+    if not isinstance(r, dict) or r.get("role") not in ("user", "assistant"):
+        return None
+    if not isinstance(r.get("messageId"), str) or not MSG_ID_RE.fullmatch(r["messageId"]):
+        return None
+    source = r.get("source", "app")
+    if not isinstance(source, str) or source not in sources:
+        return None
+    tid = r.get("tid")
+    if source == "app":
+        if tid not in allowed_tids:
+            return None
+    else:
+        tid = None
+    snippet = snippet_redact.safe_snippet(r.get("snippet"))
+    if snippet is None:
+        return None
+    return {"source": source, "tid": tid, "message_id": r["messageId"], "role": r["role"], "at": bm._ts(r.get("at")) or 0,  # noqa: SLF001
+            "snippet": snippet}
+
+
+def _in_range(at: int, body: SearchBody) -> bool:
+    """The date filters of B6-1, applied here (on the result's own `at`, inclusive), never trusted to the engine."""
+    return (body.from_ms is None or at >= body.from_ms) and (body.to_ms is None or at <= body.to_ms)
+
+
+def _search_v2(q: str, tids: list[str], sources: list[str], body: SearchBody) -> dict[str, Any]:
+    """B6-1: the Arabic variants of the query, one engine call each, one after the other, within SEARCH_BUDGET seconds in all: the typed
+    query too (each call waits at most min(what is left, SEARCH_CALL_CAP)); a later variant is only started with SEARCH_MIN_CALL left.
+    Merged without duplicates on (source, tid, message_id), the typed query's matches first, then newest first. A later variant that
+    fails, times out, is rate-limited or runs out of budget leaves what was found, marked truncated; the typed query failing is the
+    answer's failure (502, or 429 rate_limited when the engine says so)."""
+    started = _clock()
+    include = [x for x in sources if x != "app"]
+    wanted = set(sources)
+    allowed = set(tids)
+    found: dict[tuple[str, str | None, str], tuple[int, dict[str, Any]]] = {}
+    truncated = indexing = False
+    variants = arabic_query.variants(q)
+    for n, v in enumerate(variants):
+        req: dict[str, Any] = {"q": v, "tids": tids if "app" in wanted else []}
+        if include:
+            req["include"] = include
+        left = SEARCH_BUDGET - (_clock() - started)
+        if n > 0 and left < SEARCH_MIN_CALL:
+            truncated = True
+            break
+        wait = min(max(left, SEARCH_MIN_CALL), SEARCH_CALL_CAP)
+        a = engine_json("POST", "/threads/search", req, timeout=wait, deadline=wait)
+        if a.status != 200 or not isinstance(a.body, dict):
+            if n == 0:
+                if a.status == 429:
+                    raise _no(429, "rate_limited")
+                raise _engine_fail(a)
+            truncated = True  # a variant that cannot be answered (or the engine's rate limit): keep what the earlier ones found
+            break
+        truncated = truncated or a.body.get("truncated") is True
+        indexing = indexing or a.body.get("indexing") is True
+        for r in a.body.get("results") if isinstance(a.body.get("results"), list) else []:
+            row = _search_row(r, allowed, wanted)
+            if row is None:
+                continue
+            if not _in_range(row["at"], body):
+                continue
+            found.setdefault((row["source"], row["tid"], row["message_id"]), (n, row))  # the first (typed query first) keeps the key
+    order = {s: i for i, s in enumerate(SEARCH_SOURCES)}
+    ranked = sorted(found.values(), key=lambda x: (x[0] > 0, -x[1]["at"], order[x[1]["source"]], x[1]["tid"] or "", x[1]["message_id"]))
+    rows = [r for _n, r in ranked]
+    return {"results": rows[: body.limit], "truncated": truncated or len(rows) > body.limit, "indexing": indexing, "_variants": len(variants)}
+
+
 @router.post("/search")
 def search(body: SearchBody, settings: Settings = Depends(get_settings), call: ServiceCall = Depends(gate)):
     """Search the owner's visible conversations: the API names the tids (owned, not hidden, newest first, at most 500); the engine
-    builds the keys and answers with tids only. A hit outside that set is dropped."""
+    builds the keys and answers with tids only. A hit outside that set is dropped.
+
+    B6-1, only with search_v2 (BASHT_SEARCH_V2 on and the engine's search.scope.v2): `sources` also reach the main session and the owner's
+    direct WhatsApp chat (the engine builds those keys itself; none ever comes from here), the query is tried with its Arabic variants,
+    `from_ms`/`to_ms`/`limit` apply, and the answer adds `source` (+ `indexing`) to the old fields. Without it: the B4 behaviour exactly
+    (one call, apps only, `sources` other than "app" ignored), still honouring from_ms/to_ms/limit when given."""
     account = _account(call)
-    q = "".join(ch if ch >= " " and ch != "\x7f" else " " for ch in body.q).strip()
-    if not q:
+    q = arabic_query.clean(body.q)
+    if not q or (body.from_ms is not None and body.to_ms is not None and body.from_ms > body.to_ms):
         raise _no(400, "bad_request")
     _capable(engine_call=True)
-    with _db(settings) as conn, _scoped(conn, account):
-        ensure_legacy(conn, account, settings)
-        rows = conn.execute("SELECT id, legacy FROM basht_threads WHERE hidden_at IS NULL ORDER BY last_activity_at DESC, id DESC LIMIT 500").fetchall()
+    v2 = search_v2_active(settings)
+    sources = [x for x in SEARCH_SOURCES if x in (body.sources if body.sources else SEARCH_SOURCES) and (v2 or x == "app")]
+    with _db(settings) as conn, _scoped(conn, account):  # the owner check applies whichever sources were asked for
+        rows: list[Any] = []
+        if "app" in sources:
+            ensure_legacy(conn, account, settings)
+            rows = conn.execute("SELECT id, legacy FROM basht_threads WHERE hidden_at IS NULL ORDER BY last_activity_at DESC, id DESC LIMIT 500").fetchall()
     tids = [LEGACY_TID if legacy else i.hex for i, legacy in rows]
-    if not tids:
-        return {"results": [], "truncated": False}
+    if not tids and not (set(sources) - {"app"}):
+        return {"results": [], "truncated": False, **({"indexing": False} if v2 else {})}
+    if v2:
+        out = _search_v2(q, tids, sources, body)
+        audit_log.record("basht.thread.search", status="ok", results=len(out["results"]), variants=out.pop("_variants"),
+                         truncated=out["truncated"])
+        return out
     a = engine_json("POST", "/threads/search", {"q": q, "tids": tids}, timeout=SEARCH_TIMEOUT)
     if a.status != 200 or not isinstance(a.body, dict):
         raise _engine_fail(a)
     allowed = set(tids)
-    out = []
+    out_rows = []
     for r in a.body.get("results") if isinstance(a.body.get("results"), list) else []:
         if not isinstance(r, dict) or r.get("tid") not in allowed or r.get("role") not in ("user", "assistant"):
             continue
         if not isinstance(r.get("messageId"), str) or not MSG_ID_RE.fullmatch(r["messageId"]):
             continue
-        out.append({"tid": r["tid"], "message_id": r["messageId"], "role": r["role"], "at": bm._ts(r.get("at")) or 0,  # noqa: SLF001
-                    "snippet": bc._short(r.get("snippet"), 300) or ""})  # noqa: SLF001
-    audit_log.record("basht.thread.search", status="ok", results=len(out))
-    return {"results": out[:25], "truncated": a.body.get("truncated") is True}
+        at_ms = bm._ts(r.get("at")) or 0  # noqa: SLF001
+        if not _in_range(at_ms, body):
+            continue
+        out_rows.append({"tid": r["tid"], "message_id": r["messageId"], "role": r["role"], "at": at_ms,
+                         "snippet": bc._short(r.get("snippet"), 300) or ""})  # noqa: SLF001
+    audit_log.record("basht.thread.search", status="ok", results=len(out_rows))
+    return {"results": out_rows[: body.limit], "truncated": a.body.get("truncated") is True or len(out_rows) > body.limit}
 
 
 # ── per-conversation settings, restore, legacy reset ──────────────────────────────────────────────────────────────────────────

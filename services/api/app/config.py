@@ -28,6 +28,11 @@ class Settings:
     # BASHT batch 4 (P2-B4-2): independent conversations. ON only for the exact value "on" (the engine's flag has the same name and
     # rule); anything else, unset included, is OFF and every existing route behaves exactly as before (app/basht_threads.py).
     basht_threads: bool = False
+    # BASHT batch 6: each ON only for the exact value "on", default OFF, and each only matters while BASHT_THREADS is on. They gate the
+    # new routes/fields and the matching `capabilities` entry of /internal/v1/basht/engine-status (app/basht_threads.py, basht_chat.py).
+    basht_read_state: bool = False  # B6-2: read marks per conversation (migration 0008) and `unread` in the list
+    basht_search_v2: bool = False   # B6-1: search across app conversations + main + the owner's direct WhatsApp, Arabic query variants
+    basht_sync: bool = False        # B6-3: announces that the live feed carries what the app needs to sync devices (sync_v1)
 
     @property
     def is_production(self) -> bool:
@@ -64,4 +69,7 @@ def get_settings() -> Settings:
         service_auth_secret_previous=os.environ.get("SERVICE_AUTH_SECRET_PREVIOUS") or None,
         service_nonce_store="memory" if os.environ.get("SERVICE_NONCE_STORE", "").strip().lower() == "memory" else "postgres",
         basht_threads=os.environ.get("BASHT_THREADS") == "on",
+        basht_read_state=os.environ.get("BASHT_READ_STATE") == "on",
+        basht_search_v2=os.environ.get("BASHT_SEARCH_V2") == "on",
+        basht_sync=os.environ.get("BASHT_SYNC") == "on",
     )
