@@ -590,10 +590,10 @@ def command_refusal(text: str) -> bool:
     return text[i:i + 1] in ("/", "!")
 
 
-def check_message(message: str, images: list[ImageIn]) -> None:
+def check_message(message: str, images: list[ImageIn], n_files: int = 0) -> None:
     if any("\ud800" <= ch <= "\udfff" for ch in message):  # a lone UTF-16 surrogate (JSON "\ud800"): not text, and not encodable
         raise _no(400, "bad_request", reason="bad_message")
-    if (not message.strip() and not images) or bc.utf16_len(message) > MAX_MESSAGE:
+    if (not message.strip() and not images and not n_files) or bc.utf16_len(message) > MAX_MESSAGE:
         raise _no(400, "bad_request", reason="bad_message")
     if command_refusal(message):
         raise _no(400, "command_not_allowed")
@@ -611,9 +611,13 @@ def check_message(message: str, images: list[ImageIn]) -> None:
         raise _no(413, "too_large", reason="images_too_large")
 
 
-def body_sha256(tid: str, message: str, images: list[ImageIn]) -> bytes:
-    """What a send IS (never its text): the thread, the exact text and each image's hash. Same id + different body = conflict."""
-    canon = json.dumps([tid, message, [hashlib.sha256(i.data.encode()).hexdigest() for i in images]], ensure_ascii=False, separators=(",", ":"))
+def body_sha256(tid: str, message: str, images: list[ImageIn], files: list[UUID] | None = None) -> bytes:
+    """What a send IS (never its text): the thread, the exact text, each image's hash and (B7) the attached file ids in order. Same id
+    + different body = conflict. Without files the canonical form is exactly the B4 one (rows stored before B7 keep matching)."""
+    parts: list[Any] = [tid, message, [hashlib.sha256(i.data.encode()).hexdigest() for i in images]]
+    if files:
+        parts.append([str(f) for f in files])
+    canon = json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(canon.encode()).digest()
 
 
@@ -704,7 +708,7 @@ def _no_reset_running(conn: psycopg.Connection, account: UUID, t: Thread) -> Non
 
 
 def _record(conn: psycopg.Connection, account: UUID, k: UUID, o: Outcome, *, from_states: tuple[str, ...], attempt: int,
-            closed: str | None = None) -> None:
+            closed: str | None = None, files: bool = False) -> None:
     """The outcome of ONE engine call, in its own transaction. Written only for the ATTEMPT that made the call (review I-3: a late
     answer of an earlier call can never overwrite a newer reservation of the same id) and the state that call started from."""
     with _scoped(conn, account):
@@ -716,8 +720,11 @@ def _record(conn: psycopg.Connection, account: UUID, k: UUID, o: Outcome, *, fro
             if r is not None:
                 conn.execute("UPDATE basht_threads SET last_activity_at = GREATEST(last_activity_at, now()) WHERE id = %s", (r[0],))
         elif o.state == "rejected":
-            conn.execute("UPDATE basht_sends SET state = 'rejected', refusal = %s, updated_at = now() WHERE client_msg_id = %s "
-                         "AND attempt = %s AND state = ANY(%s)", (o.refusal, k, attempt, list(from_states)))
+            r = conn.execute("UPDATE basht_sends SET state = 'rejected', refusal = %s, updated_at = now() WHERE client_msg_id = %s "
+                             "AND attempt = %s AND state = ANY(%s) RETURNING 1", (o.refusal, k, attempt, list(from_states))).fetchone()
+            if r is not None and files:  # B7: a definite refusal: nothing reached the gateway, so its files can be sent again
+                from . import basht_files as bf
+                bf.release_rejected(conn, k)
         else:
             conn.execute("UPDATE basht_sends SET state = 'unknown', resend_closed = COALESCE(resend_closed, %s), updated_at = now() "
                          "WHERE client_msg_id = %s AND attempt = %s AND state = ANY(%s)", (closed, k, attempt, list(from_states)))
@@ -757,6 +764,9 @@ class SendBody(TidBody):
     client_msg_id: str = Field(min_length=1, max_length=40)
     message: str = Field("", max_length=MAX_MESSAGE * 2)
     images: list[ImageIn] = Field(default_factory=list, max_length=MAX_IMAGES)
+    # B7: ids of the owner's staged files (POST /internal/v1/basht/files), <= 3, in the order attached. Checked in the route (closed
+    # refusals, never a 422); refused outright (400 files_unavailable) while BASHT_FILES is off or the engine lacks files.v1.
+    files: list[Any] = Field(default_factory=list, max_length=20)
 
 
 class SendRef(TidBody):
@@ -802,6 +812,9 @@ class SearchBody(BaseModel):
     from_ms: int | None = Field(None, ge=0, lt=10**13)
     to_ms: int | None = Field(None, ge=0, lt=10**13)
     limit: int = Field(SEARCH_LIMIT, ge=1, le=SEARCH_LIMIT)
+    # B7 (optional; absent = ["messages"], the request as before): "files" searches the owner's file NAMES in the database (Arabic
+    # variants), only while BASHT_FILES is on; with types present every result carries `type`.
+    types: list[Literal["messages", "files"]] | None = Field(None, min_length=1, max_length=2)
 
 
 class ModelSet(TidBody):
@@ -1035,11 +1048,23 @@ def patch_thread(body: PatchBody, settings: Settings = Depends(get_settings), ca
 
 
 # ── send, status, resend, abandon ──────────────────────────────────────────────────────────────────────────────────────────────
-def _engine_send_body(body: SendBody | Any, k: str) -> dict[str, Any]:
+def _engine_send_body(body: SendBody | Any, k: str, engine_files: list[str] | None = None) -> dict[str, Any]:
     out: dict[str, Any] = {"message": body.message, "clientMsgId": k}
     if body.images:
         out["images"] = [{"mime": i.mime, "data": i.data} for i in body.images]
+    if engine_files:
+        out["files"] = engine_files  # B7: the ENGINE's ids (never ours, never a name); the engine names them doc-1..3 in this order
     return out
+
+
+def _send_files(body: SendBody, settings: Settings) -> list[UUID]:
+    """B7: the `files` of a send/resend body, checked BEFORE anything is reserved (a refusal leaves no row)."""
+    if not body.files:
+        return []
+    from . import basht_files as bf
+    if not bf.files_active(settings):
+        raise _no(400, "bad_request", reason="files_unavailable")  # never dropped silently
+    return bf.parse_ids(body.files)
 
 
 def _existing_answer(s: Send, tid: str, digest: bytes, thread_id: UUID) -> dict[str, Any]:
@@ -1059,9 +1084,11 @@ def send(body: SendBody, settings: Settings = Depends(get_settings), call: Servi
     account = _account(call)
     tid = parse_tid(body.tid)
     k = parse_client_msg_id(body.client_msg_id)
-    check_message(body.message, body.images)
-    digest = body_sha256(tid, body.message, body.images)
+    file_ids = _send_files(body, settings)
+    check_message(body.message, body.images, len(file_ids))
+    digest = body_sha256(tid, body.message, body.images, file_ids)
     _capable(engine_call=True)
+    files: list[Any] = []
     with _db(settings) as conn:
         with _scoped(conn, account):
             t = find_thread(conn, account, tid, settings)
@@ -1074,6 +1101,9 @@ def send(body: SendBody, settings: Settings = Depends(get_settings), call: Servi
                 return _existing_answer(s, tid, digest, t.id)
             if t.archived_at is not None:
                 raise _no(409, "thread_archived")
+            if file_ids:
+                from . import basht_files as bf
+                files = bf.lock_for_send(conn, file_ids)
             _no_reset_running(conn, account, t)
             bt = _in_flight(conn, k)
             if bt is not None:
@@ -1094,14 +1124,19 @@ def send(body: SendBody, settings: Settings = Depends(get_settings), call: Servi
                 if s is None:
                     raise _no(409, "conflict")
                 return _existing_answer(s, tid, digest, t.id)
+            if files:
+                bf.bind(conn, files, t.id, k)  # in the reservation transaction: the files are this send's (or nothing is)
         # COMMITTED: from here on the engine may have the message, whatever happens to this process
         _hook("after_reserve")
-        answer = engine_json("POST", f"/threads/{tid}/send", _engine_send_body(body, str(k)), timeout=SEND_TIMEOUT, deadline=SEND_DEADLINE)
+        answer = engine_json("POST", f"/threads/{tid}/send", _engine_send_body(body, str(k), [f.engine_id for f in files]),
+                             timeout=SEND_TIMEOUT, deadline=SEND_DEADLINE)
         o = classify_send(answer, str(k), tid)
         forget_state(account, tid, (o.extra or {}).get("busy_thread"))  # dispatched (or refused): the cached state is old news
-        s = _record_safely(conn, account, k, o, from_states=("reserved",), attempt=1)  # never a 503 for a call that happened
-    _audit("send", t.kind, status=o.state, refusal=o.refusal)
+        s = _record_safely(conn, account, k, o, from_states=("reserved",), attempt=1, files=bool(files))  # never a 503 for a call that happened
+    _audit("send", t.kind, status=o.state, refusal=o.refusal, **({"files": len(files)} if files else {}))
     extra = {k2: v for k2, v in (o.extra or {}).items() if k2 in ("busy_thread", "retry_after_ms", "reason", "ack")}
+    if files:
+        extra["files"] = bf.send_files_view(files)
     if s is None:
         return _unrecorded(k, tid, o, extra)
     return {"send": send_view(s, tid, extra)}
@@ -1205,9 +1240,11 @@ def resend(body: SendBody, settings: Settings = Depends(get_settings), call: Ser
     account = _account(call)
     tid = parse_tid(body.tid)
     k = parse_client_msg_id(body.client_msg_id)
-    check_message(body.message, body.images)
-    digest = body_sha256(tid, body.message, body.images)
+    file_ids = _send_files(body, settings)
+    check_message(body.message, body.images, len(file_ids))
+    digest = body_sha256(tid, body.message, body.images, file_ids)
     _capable(engine_call=True)
+    files: list[Any] = []
 
     def not_allowed(reason: str) -> HTTPException:
         return _no(409, "resend_not_allowed", reason=reason)
@@ -1243,6 +1280,10 @@ def resend(body: SendBody, settings: Settings = Depends(get_settings), call: Ser
                 raise _no(409, "busy", busy_thread=bt)
             if not bc._allow_send(time.monotonic()):  # noqa: SLF001 - Codex P2 (80bc2ae): a resend spends the same shared 20/min
                 raise _no(429, "rate_limited")
+            if file_ids:
+                from . import basht_files as bf
+                # a refused send's files were staged again (a NEW send binds them); an unknown one's must still be its own
+                files = bf.lock_for_send(conn, file_ids, bound_to=None if s.state == "rejected" else k)
             try:
                 with conn.transaction():
                     if s.state == "rejected":
@@ -1254,6 +1295,8 @@ def resend(body: SendBody, settings: Settings = Depends(get_settings), call: Ser
                                          (account, k2, t.id, digest, k, s.created_at)).fetchone()
                         if r is None:  # round-2 M-b: that id is already another send's (it can only be this K's successor by design)
                             raise not_allowed("successor_taken")
+                        if files:
+                            bf.bind(conn, files, t.id, k2)
                         attempt = 1
                     else:
                         k2 = None
@@ -1267,17 +1310,20 @@ def resend(body: SendBody, settings: Settings = Depends(get_settings), call: Ser
                 raise
         # COMMITTED: the successor (or this id's new attempt) is reserved before the engine is called
         _hook("after_reserve")
+        engine_files = [f.engine_id for f in files]
         if k2 is not None:
-            a = engine_json("POST", f"/threads/{tid}/send", _engine_send_body(body, str(k2)), timeout=SEND_TIMEOUT, deadline=SEND_DEADLINE)
+            a = engine_json("POST", f"/threads/{tid}/send", _engine_send_body(body, str(k2), engine_files), timeout=SEND_TIMEOUT, deadline=SEND_DEADLINE)
             o = classify_send(a, str(k2), tid)
             forget_state(account, tid, (o.extra or {}).get("busy_thread"))
-            s2 = _record_safely(conn, account, k2, o, from_states=("reserved",), attempt=1)
+            s2 = _record_safely(conn, account, k2, o, from_states=("reserved",), attempt=1, files=bool(files))
             _audit("resend", t.kind, status=o.state, refusal=o.refusal, mode="new")
             extra = {x: v for x, v in (o.extra or {}).items() if x in ("busy_thread", "retry_after_ms", "reason", "ack")}
+            if files:
+                extra["files"] = bf.send_files_view(files)
             if s2 is None:
                 return {**_unrecorded(k2, tid, o, extra), "resent": o.state == "accepted"}
             return {"send": send_view(s2, tid, extra), "resent": o.state == "accepted"}
-        payload = {**_engine_send_body(body, str(k)), "originalAt": _ms(s.created_at), "sessionSha256": session.hex() if session else None}
+        payload = {**_engine_send_body(body, str(k), engine_files), "originalAt": _ms(s.created_at), "sessionSha256": session.hex() if session else None}
         payload.pop("clientMsgId")
         a = engine_json("POST", f"/threads/{tid}/sends/{k}/resend", payload, timeout=SEND_TIMEOUT, deadline=SEND_DEADLINE)
         forget_state(account, tid, busy_thread(a.body.get("busyThread")) if isinstance(a.body, dict) else None)
@@ -1304,7 +1350,7 @@ def resend(body: SendBody, settings: Settings = Depends(get_settings), call: Ser
         s4 = _record_safely(conn, account, k, o, from_states=("reserved",), attempt=attempt)
     _audit("resend", t.kind, status=o.state, refusal=refused, mode="same")
     extra = {x: v for x, v in (o.extra or {}).items() if x in ("busy_thread", "retry_after_ms", "reason", "ack")}
-    extra = {**extra, **({"resend_refusal": refused} if refused else {})}
+    extra = {**extra, **({"resend_refusal": refused} if refused else {}), **({"files": bf.send_files_view(files)} if files else {})}
     if s4 is None:
         return {**_unrecorded(k, tid, o, extra), "resent": o.state == "accepted"}
     return {"send": send_view(s4, tid, extra), "resent": o.state == "accepted"}
@@ -1478,7 +1524,7 @@ def history_around_supported() -> bool:
 
 @router.post("/history")
 def history(body: HistoryBody, settings: Settings = Depends(get_settings), call: ServiceCall = Depends(gate)):
-    _account_id, tid, _t = _owned_read(settings, call, body.tid)
+    account_id, tid, _t = _owned_read(settings, call, body.tid)
     if body.around is not None:
         # B6 (E2): ownership was checked above (another account's tid is a 404 whatever else is in the body)
         if body.before:
@@ -1496,7 +1542,11 @@ def history(body: HistoryBody, settings: Settings = Depends(get_settings), call:
     if a.status != 200 or not isinstance(a.body, dict):
         raise _engine_fail(a)
     msgs = a.body.get("messages") if isinstance(a.body.get("messages"), list) else []
-    out = {"tid": tid, "messages": bc.history_rows(msgs, thread=True), "earlier": bm.cursor(a.body.get("earlier")),
+    rows = bc.history_rows(msgs, thread=True)
+    if settings.files_on:  # B7: doc-<n>.<ext> -> the original name (+ file_id, extract) from basht_files; flag off: never read
+        from . import basht_files as bf
+        bf.name_history(settings, account_id, rows)
+    out = {"tid": tid, "messages": rows, "earlier": bm.cursor(a.body.get("earlier")),
            "found": a.body.get("found") is not False}
     if body.around is not None:
         later = a.body.get("later")
@@ -1670,6 +1720,8 @@ def search(body: SearchBody, settings: Settings = Depends(get_settings), call: S
     q = arabic_query.clean(body.q)
     if not q or (body.from_ms is not None and body.to_ms is not None and body.from_ms > body.to_ms):
         raise _no(400, "bad_request")
+    if body.types is not None:
+        return _search_typed(body, q, account, settings, call)
     _capable(engine_call=True)
     v2 = search_v2_active(settings)
     sources = [x for x in SEARCH_SOURCES if x in (body.sources if body.sources else SEARCH_SOURCES) and (v2 or x == "app")]
@@ -1703,6 +1755,24 @@ def search(body: SearchBody, settings: Settings = Depends(get_settings), call: S
                          "snippet": bc._short(r.get("snippet"), 300) or ""})  # noqa: SLF001
     audit_log.record("basht.thread.search", status="ok", results=len(out_rows))
     return {"results": out_rows[: body.limit], "truncated": a.body.get("truncated") is True or len(out_rows) > body.limit}
+
+
+def _search_typed(body: SearchBody, q: str, account: UUID, settings: Settings, call: ServiceCall) -> dict[str, Any]:
+    """B7: a search with `types`. "messages" is the search above, unchanged, each row marked type "message"; "files" is the name search
+    of app/basht_files.py (database only: no engine call at all, so it works whatever the engine supports), rows type "file"
+    {file_id, name, kind, tid, at}, after the messages. "files" while BASHT_FILES is off contributes nothing (never an error)."""
+    out: dict[str, Any] = {"results": [], "truncated": False}
+    if "messages" in body.types:
+        out = search(body.model_copy(update={"types": None}), settings, call)
+        out = {**out, "results": [{"type": "message", **r} for r in out["results"]]}
+    if "files" in body.types and settings.files_on:
+        from . import basht_files as bf
+        # inside the owner's RLS scope and owner check (_scoped), as every thread route
+        rows = bf.search_names(settings, account, q, limit=body.limit + 1, from_ms=body.from_ms, to_ms=body.to_ms)
+        out["truncated"] = out["truncated"] or len(rows) > body.limit
+        out["results"] = out["results"] + rows[: body.limit]
+        audit_log.record("basht.file.search", status="ok", results=min(len(rows), body.limit))
+    return out
 
 
 # ── per-conversation settings, restore, legacy reset ──────────────────────────────────────────────────────────────────────────

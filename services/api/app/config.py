@@ -33,6 +33,13 @@ class Settings:
     basht_read_state: bool = False  # B6-2: read marks per conversation (migration 0008) and `unread` in the list
     basht_search_v2: bool = False   # B6-1: search across app conversations + main + the owner's direct WhatsApp, Arabic query variants
     basht_sync: bool = False        # B6-3: announces that the live feed carries what the app needs to sync devices (sync_v1)
+    # BASHT batch 7: documents and the file library (app/basht_files.py, migration 0009). ON only for the exact value "on", default OFF,
+    # and only together with BASHT_THREADS (see `files_on`). Off: every /files route is 404 and table basht_files is never read or written.
+    basht_files: bool = False
+
+    @property
+    def files_on(self) -> bool:
+        return self.basht_threads and self.basht_files
 
     @property
     def is_production(self) -> bool:
@@ -72,4 +79,5 @@ def get_settings() -> Settings:
         basht_read_state=os.environ.get("BASHT_READ_STATE") == "on",
         basht_search_v2=os.environ.get("BASHT_SEARCH_V2") == "on",
         basht_sync=os.environ.get("BASHT_SYNC") == "on",
+        basht_files=os.environ.get("BASHT_FILES") == "on",
     )

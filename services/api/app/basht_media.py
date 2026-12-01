@@ -114,6 +114,7 @@ class ImageIn(BaseModel):
 class SendMediaBody(BaseModel):
     message: str = Field("", max_length=bc.MAX_MESSAGE)
     images: list[ImageIn] = Field(min_length=1, max_length=MAX_IMAGES)
+    files: Any = None  # B7: never on the legacy path (bc.refuse_files)
 
 
 def _decoded_size(data: str) -> int:
@@ -122,6 +123,7 @@ def _decoded_size(data: str) -> int:
 
 @router.post("/send-media")
 def send_media(body: SendMediaBody, _: ServiceCall = Depends(owner_service_call_media)):
+    bc.refuse_files(body.files)
     msg = body.message.strip()
     total = 0
     for img in body.images:

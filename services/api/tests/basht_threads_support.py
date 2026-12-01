@@ -84,8 +84,11 @@ class Engine:
 
     def __call__(self, req, timeout):
         path = req.full_url.removeprefix(URL + "/app/v1")
-        call = {"method": req.get_method(), "path": path, "body": json.loads(req.data) if req.data else None, "timeout": timeout,
-                "auth": req.get_header("Authorization")}
+        data, stream = req.data, None
+        if data is not None and not isinstance(data, (bytes, bytearray)):
+            stream, data = data, None  # B7: a streamed body (an iterator of chunks): the route's handler consumes it, like the engine would
+        call = {"method": req.get_method(), "path": path, "body": json.loads(data) if data else None, "timeout": timeout,
+                "auth": req.get_header("Authorization"), "stream": stream, "headers": dict(req.header_items())}
         with self.lock:
             self.calls.append(call)
         for method, rx, handler in self.routes:
@@ -95,11 +98,11 @@ class Engine:
                 out = handler(call)
                 if isinstance(out, BaseException):
                     raise out
-                status, body = out
+                status, body, *rest = out
                 raw = body if isinstance(body, bytes) else json.dumps(body).encode()
                 if status >= 400:
                     raise HTTPError(req.full_url, status, "x", {}, io.BytesIO(raw))
-                return _Res(raw, status)
+                return _Res(raw, status, *rest)
         raise URLError(f"unexpected engine call {call['method']} {path}")
 
 
