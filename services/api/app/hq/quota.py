@@ -38,15 +38,20 @@ CLASSES = ("C0", "C1", "C2", "C3", "C4")
 RUN_KINDS = ("interactive", "task", "background", "dev")
 LEVELS = ("ok", "warn", "throttle", "critical", "exhausted")
 EXCERPT_MAX = 400
+CORROBORATION_WINDOW = timedelta(minutes=15)
 
 # ── classification (pure) ──────────────────────────────────────────────────────────────────────────────────────────────
 _NOT_QUOTA = re.compile(r"context[ _-]?overflow|prompt (?:is )?too (?:large|long)|context (?:window|length) exceeded|"
-                        r"maximum context length|output limit|max_tokens", re.I)
+                        r"maximum context length|output (?:token )?limit|max_tokens|context limit|tool[ _-]?call limit|"
+                        r"max(?:imum)? (?:turns|iterations|steps|tool calls)|turn limit|recursion limit|run ceiling", re.I)
+# P3-R H1: per-minute throughput limits (TPM / RPM) are transient, never a usage-window exhaustion
+_THROUGHPUT = re.compile(r"tokens? per min|requests? per min|\bTPM\b|\bRPM\b|per[- ]minute", re.I)
 _LIMIT = re.compile(
     r"hit your (?:(?P<w1>5[- ]hour|five[- ]hour|weekly|daily|monthly|session|opus|sonnet)\s+)?(?:usage\s+)?limit|"
     r"(?P<w2>5[- ]hour|weekly|daily|monthly)\s+(?:usage\s+)?(?:limit|window)|"
     r"usage (?:limit|window|cap)\s*(?:reached|exhausted|exceeded|hit)?|"
-    r"codex usage limit|quota (?:exceeded|exhausted|reached)|insufficient[_ ]quota|limit reached|"
+    r"codex usage limit|quota (?:exceeded|exhausted|reached)|insufficient[_ ]quota|"
+    r"(?:usage|plan|subscription|weekly|daily|monthly|5[- ]hour|session) limit (?:reached|exceeded|exhausted)|"
     r"rate[_ ]limit[_ ]exceeded.*(?:usage|plan|subscription)|exceeded your (?:current )?(?:quota|plan)", re.I)
 _TRANSIENT = re.compile(r"\b429\b|rate[_ ]?limit|too many requests|overloaded|\b529\b", re.I)
 _MONTHS = {m: i for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1)}
@@ -80,7 +85,22 @@ def _zone(name: str | None):
         return None
 
 
+_MAX_SPAN = {"5h": timedelta(hours=6), "daily": timedelta(hours=26), "weekly": timedelta(days=8), "monthly": timedelta(days=31)}
+
+
 def parse_reset(text: str, now: datetime, window: str, default_seconds: int) -> tuple[datetime, str]:
+    """P3-R M8: never raises; the instant is clamped to (now, now + the window's maximum span] (unknown window: 8 days)."""
+    try:
+        at, src = _parse_reset(text, now, window, default_seconds)
+    except (OverflowError, ValueError, ZeroDivisionError):
+        at, src = now + _WINDOW_SPAN.get(window, timedelta(seconds=default_seconds)), "default"
+    cap = now + _MAX_SPAN.get(window, timedelta(days=8))
+    if at <= now:
+        at, src = now + _WINDOW_SPAN.get(window, timedelta(seconds=default_seconds)), "default"
+    return min(at, cap), src
+
+
+def _parse_reset(text: str, now: datetime, window: str, default_seconds: int) -> tuple[datetime, str]:
     """The absolute reset instant: provider wording first, then Retry-After, then the window default. Always in the future."""
     m = _RESET_IN.search(text)
     if m:
@@ -126,6 +146,8 @@ def classify(excerpt: str, *, now: datetime | None = None, default_seconds: int 
             else "openai" if re.search(r"codex|chatgpt|openai|gpt-", text, re.I) else None)
     if _NOT_QUOTA.search(text):
         return {"kind": "not_quota", "window": None, "provider_hint": hint}
+    if _THROUGHPUT.search(text):
+        return {"kind": "transient", "window": None, "provider_hint": hint}
     lm = _LIMIT.search(text)
     if lm:
         w = _window(lm, text)
@@ -202,11 +224,12 @@ def _effective(conn: psycopg.Connection, p: Principal, pool: dict, s: dict, now:
             "capacity_source": pool["capacity_source"], "used_pct": pct, "dev_pct": dev_pct}
 
 
-def _transition(conn: psycopg.Connection, p: Principal, pool_id: str, kind: str, reset_at: datetime | None, reason: str) -> dict:
+def _transition(conn: psycopg.Connection, p: Principal, pool_id: str, kind: str, reset_at: datetime | None, reason: str,
+                *, calibrate: bool = False) -> dict:
     from .store import audit
 
-    r = conn.execute("SELECT pool_id, state, exhausted_until, changed FROM hq.quota_apply_signal(%s, %s, %s, %s, %s)",
-                     (pool_id, kind, reset_at, reason, p.short_ref)).fetchone()
+    r = conn.execute("SELECT pool_id, state, exhausted_until, changed FROM hq.quota_apply_signal(%s, %s, %s, %s, %s, %s)",
+                     (pool_id, kind, reset_at, reason, p.short_ref, calibrate)).fetchone()
     out = {"pool_id": r[0], "state": r[1], "exhausted_until": r[2], "changed": bool(r[3])}
     if out["changed"]:
         notify = out["state"] in ("exhausted", "critical") or (out["state"] == "ok" and kind in ("probe_ok", "owner_reset"))
@@ -242,12 +265,26 @@ def signal(conn: psycopg.Connection, p: Principal, *, agent_id: str, kind: str, 
             return {**result, "recorded": False}          # transient / not quota / other: never changes a pool
         if pool is None:
             raise _err(422, "quota_pool_unknown", provider=provider)
+        trusted = p.is_owner or agent_id == "main"
+        if not p.is_owner:
+            # P3-R H2: an agent can only report on a pool its own class uses
+            r = conn.execute("SELECT pools FROM hq.quota_agent_classes WHERE agent_id = %s", (agent_id,)).fetchone()
+            if r is None or pool not in list(r[0]):
+                raise _err(403, "quota_pool_not_used_by_agent", pool_id=pool)
         digest = hashlib.sha256((excerpt or "").encode()).hexdigest()
         conn.execute("INSERT INTO hq.quota_signals (pool_id, kind, agent_id, run_kind, window_kind, reset_at, reset_source,"
                      " excerpt_sha256, principal) VALUES (%s, 'limit', %s, %s, %s, %s, %s, %s, %s)",
                      (pool, agent_id, run_kind, c["window"], c["reset_at"], c["reset_source"], digest, p.short_ref))
-        t = _transition(conn, p, pool, "limit", c["reset_at"], f"{c['window']} limit ({c['reset_source']})")
-        return {**result, "recorded": True, "reset_at": c["reset_at"], "reset_source": c["reset_source"], **t}
+        reset_at, why, corroborated = c["reset_at"], f"{c['window']} limit ({c['reset_source']})", True
+        if not trusted:
+            # P3-R H2: one specialist's word cannot exhaust a shared pool for long. Uncorroborated, the exhaustion lasts at most
+            # CORROBORATION_WINDOW; corroborated by a second distinct agent (or BASHT / the owner) in that window, the parsed reset holds.
+            n = conn.execute("SELECT hq.quota_limit_reporters(%s, %s)", (pool, CORROBORATION_WINDOW)).fetchone()[0]
+            if n < 2:
+                reset_at, why, corroborated = min(reset_at, now + CORROBORATION_WINDOW), why + " uncorroborated", False
+        calibrate = trusted and c["window"] in ("5h", "daily")     # P3-R M1: only BASHT / owner observations, short windows
+        t = _transition(conn, p, pool, "limit", reset_at, why, calibrate=calibrate)
+        return {**result, "recorded": True, "reset_at": reset_at, "reset_source": c["reset_source"], "corroborated": corroborated, **t}
     if kind in ("probe_ok", "probe_fail"):
         pool = pool_id or pool_for_provider(pools, provider)
         if pool is None:

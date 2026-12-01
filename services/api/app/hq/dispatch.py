@@ -55,7 +55,10 @@ def delegate(conn: psycopg.Connection, p: Principal, *, tenant: str, title: str,
     task = r["task"]
     conn.execute("INSERT INTO hq.task_dispatches (tenant_id, task_id, agent_id, brief, requested_by) VALUES (%s, %s, %s, %s, %s)"
                  " ON CONFLICT (tenant_id, task_id) DO NOTHING", (tenant, task["task_id"], assignee, brief.strip(), p.short_ref))
-    d = _one(conn, "SELECT status, reason, attempts FROM hq.task_dispatches WHERE tenant_id = %s AND task_id = %s", (tenant, task["task_id"]))
+    d = _one(conn, "SELECT status, reason, attempts, brief FROM hq.task_dispatches WHERE tenant_id = %s AND task_id = %s",
+             (tenant, task["task_id"]))
+    if d is not None and d.pop("brief") != brief.strip():
+        raise _err(409, "idempotency_key_reused_with_different_request", tenant=tenant)     # P3-R M6: never silently drop a new brief
     if r["created"]:
         audit(conn, p, "task.delegate", "pending", tenant=tenant, task=task["task_id"], detail={"assignee": assignee})
     return {"created": r["created"], "task": task, "dispatch": d}
@@ -66,11 +69,20 @@ def _hook_target(gateway: str) -> tuple[str | None, str | None]:
     return os.environ.get(f"HQ_HOOKS_URL_{suffix}"), os.environ.get(f"HQ_HOOKS_TOKEN_{suffix}")
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """P3-R M2: a redirect would re-send the hooks bearer to another location: refuse it (counted as a gateway failure)."""
+    def redirect_request(self, *args, **kwargs):  # noqa: ANN002, ANN003
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}))
+
+
 def _http_post(url: str, token: str, body: dict) -> tuple[int, str]:
     req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
                                  headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=HOOK_TIMEOUT_S) as r:            # noqa: S310 - owner-configured gateway URL
+        with _OPENER.open(req, timeout=HOOK_TIMEOUT_S) as r:                      # noqa: S310 - owner-configured gateway URL
             return r.status, ""
     except urllib.error.HTTPError as e:
         return e.code, "http_error"
@@ -94,7 +106,7 @@ def dispatch_pending(conn: psycopg.Connection, p: Principal, *, limit: int = 20)
     from .store import _all, audit, bind_session, preflight_reasons, require_owner
 
     require_owner(p)
-    rows = _all(conn, "SELECT d.tenant_id, d.task_id, d.agent_id, d.brief, d.attempts, t.title, t.state, a.trust_domain, a.readiness"
+    rows = _all(conn, "SELECT d.tenant_id, d.task_id, d.agent_id, d.brief, d.attempts, t.title, t.state, t.assignee, a.trust_domain, a.readiness"
                       " FROM hq.task_dispatches d JOIN hq.tasks t USING (tenant_id, task_id) JOIN hq.agents a ON a.agent_id = d.agent_id"
                       " WHERE d.status = 'pending' ORDER BY d.updated_at LIMIT %s FOR UPDATE OF d SKIP LOCKED", (limit,))
     out = []
@@ -107,25 +119,44 @@ def dispatch_pending(conn: psycopg.Connection, p: Principal, *, limit: int = 20)
                          (status, reason, session_key, 1 if attempt else 0, *key))
             out.append({"tenant_id": key[0], "task_id": str(key[1]), "agent_id": r["agent_id"], "status": status, "reason": reason})
 
+        n_before = len(out)
+        try:
+            with conn.transaction():                                   # P3-R H3: one row's failure never aborts the sweep
+                _dispatch_one(conn, p, r, mark, audit, bind_session, preflight_reasons, quota_mod)
+        except Exception as exc:  # noqa: BLE001 - any per-row failure is recorded on that row only
+            del out[n_before:]                                         # its savepoint was rolled back
+            code = getattr(exc, "code", None) or type(exc).__name__
+            with conn.transaction():
+                mark("failed" if r["attempts"] + 1 >= MAX_ATTEMPTS else "pending", f"error:{code}"[:200], None, attempt=True)
+    return {"processed": len(out), "results": out}
+
+
+def _dispatch_one(conn, p, r, mark, audit, bind_session, preflight_reasons, quota_mod) -> None:  # noqa: ANN001
+    if True:  # (kept indented as one block: the gates in wake-up order)
         if r["state"] not in ("assigned", "in_progress"):
             mark("cancelled", f"task_{r['state']}")
-            continue
+            return
+        if r["assignee"] != r["agent_id"]:                              # P3-R H3: reassigned after delegation
+            mark("cancelled", "reassigned")
+            return
         if r["readiness"] not in WAKEABLE_READINESS or r["trust_domain"] is None:
             mark("blocked", f"agent_readiness_{r['readiness']}")
-            continue
+            return
         stops = preflight_reasons(conn, r["agent_id"], r["tenant_id"], r["task_id"])
         if stops:
             mark("pending", "gate:" + ",".join(sorted(stops))[:200])                 # a hold / kill switch: retried next sweep
-            continue
+            return
         q = quota_mod.route(conn, p, agent_id=r["agent_id"], run_kind="task")
         if q["action"] in ("defer", "deny"):
             mark("pending", f"quota:{q['reason']}"[:200])
-            continue
+            return
         url, token = _hook_target(r["trust_domain"])
         if not url or not token:
             mark("pending", "hooks_not_configured")
-            continue
-        session_key = f"hook:hq:{str(r['task_id'])[:8]}-{secrets.token_hex(4)}"
+            return
+        # deterministic per task: a re-wake (retry, or a sweep whose commit failed after the hook was sent) reuses the SAME bound
+        # persistent session instead of opening a second one (bind_session is idempotent for the same task)
+        session_key = f"hook:hq:{str(r['task_id']).replace('-', '')[:20]}"
         bind_session(conn, p, agent_id=r["agent_id"], session_key=session_key, tenant=r["tenant_id"], task_id=r["task_id"], ttl_seconds=None,
                      gateway=r["trust_domain"])
         status, why = SENDER(url, token, {"agentId": r["agent_id"], "sessionKey": session_key, "message": _message(r),
@@ -138,7 +169,6 @@ def dispatch_pending(conn: psycopg.Connection, p: Principal, *, limit: int = 20)
             mark("failed" if failed else "pending", f"gateway_{status or why}", None, attempt=True)
             audit(conn, p, "task.dispatch", "failed" if failed else "retry", tenant=r["tenant_id"], task=r["task_id"],
                   detail={"agent": r["agent_id"], "gateway_status": status, "why": why})
-    return {"processed": len(out), "results": out}
 
 
 def submit_report(conn: psycopg.Connection, p: Principal, *, tenant: str, task_id: UUID, summary: str, artifacts: list[str],
@@ -155,6 +185,10 @@ def submit_report(conn: psycopg.Connection, p: Principal, *, tenant: str, task_i
         raise _err(404, "task_not_found", tenant=tenant, task=task_id)
     if task["assignee"] != p.agent_id:
         raise _err(403, "not_assignee", tenant=tenant, task=task_id)
+    from .store import preflight_reasons
+    stops = [x for x in preflight_reasons(conn, p.agent_id, tenant, task_id) if x.startswith(("oversight_hold", "kill_switch"))]
+    if stops:                                                          # P3-R M7: a hold / kill switch placed after the wake-up applies
+        raise _err(423, "held", tenant=tenant, task=task_id, reasons=sorted(stops))
     row = _one(conn, "INSERT INTO hq.task_reports (tenant_id, task_id, agent_id, summary, artifacts, outcome) VALUES (%s, %s, %s, %s, %s, %s)"
                      " RETURNING report_id, created_at", (tenant, task_id, p.agent_id, summary.strip(), Jsonb(artifacts), outcome))
     _event(conn, p, tenant, task_id, "report", {"outcome": outcome, "report_id": row["report_id"]})

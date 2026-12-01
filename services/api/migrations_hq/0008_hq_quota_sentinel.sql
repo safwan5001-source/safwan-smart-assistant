@@ -95,7 +95,8 @@ CREATE TRIGGER quota_signals_no_truncate BEFORE TRUNCATE ON hq.quota_signals FOR
 
 -- ── the only path that changes a pool's exhaustion ─────────────────────────────────────────────────────────────────────
 -- Returns the pool row after the change and whether the stored state changed (for one alert per transition).
-CREATE FUNCTION hq.quota_apply_signal(p_pool text, p_kind text, p_reset_at timestamptz, p_reason text, p_by text)
+CREATE FUNCTION hq.quota_apply_signal(p_pool text, p_kind text, p_reset_at timestamptz, p_reason text, p_by text,
+                                      p_calibrate boolean DEFAULT false)
 RETURNS TABLE (pool_id text, state text, exhausted_until timestamptz, changed boolean)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 AS $$
@@ -125,7 +126,7 @@ BEGIN
     -- Calibration (only on the FIRST limit of an exhaustion, never over an owner-set capacity): the tokens visible to the CP in
     -- the window before the hit. Usage the CP cannot see (unreported development) makes this LOWER than the real capacity, so
     -- thresholds trip EARLIER, never later. Ignored below 50k tokens (a hit right after someone else drained the window).
-    IF cur.state <> 'exhausted' AND cur.capacity_source <> 'owner' THEN
+    IF p_calibrate AND cur.state <> 'exhausted' AND cur.capacity_source <> 'owner' THEN
       SELECT u.model_tokens + u.dev_tokens INTO used FROM hq.quota_window_usage(p_pool) u;
       IF used >= 50000 THEN
         calib := CASE WHEN cur.capacity_tokens IS NULL THEN used ELSE (cur.capacity_tokens + used) / 2 END;
@@ -177,6 +178,14 @@ AS $$
     FROM p
 $$;
 
+-- P3-R H2: how many DISTINCT agents reported a limit on this pool recently (agents cannot read each other's signals: RLS).
+CREATE FUNCTION hq.quota_limit_reporters(p_pool text, p_window interval) RETURNS integer
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $$
+  SELECT count(DISTINCT s.agent_id)::integer FROM hq.quota_signals s
+   WHERE s.pool_id = p_pool AND s.kind = 'limit' AND s.agent_id IS NOT NULL AND s.created_at > pg_catalog.now() - p_window
+$$;
+
 -- ── row-level security ─────────────────────────────────────────────────────────────────────────────────────────────────
 ALTER TABLE hq.quota_pools ENABLE ROW LEVEL SECURITY;
 CREATE POLICY quota_pools_read ON hq.quota_pools FOR SELECT TO safwan_app USING (true);
@@ -204,5 +213,7 @@ GRANT UPDATE (warn_pct, throttle_pct, critical_pct, dev_share_p1_pct, dev_share_
   ON hq.quota_settings TO safwan_app;
 GRANT SELECT, INSERT ON hq.quota_signals TO safwan_app;
 
-REVOKE ALL ON FUNCTION hq.quota_apply_signal(text, text, timestamptz, text, text), hq.quota_window_usage(text) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION hq.quota_apply_signal(text, text, timestamptz, text, text), hq.quota_window_usage(text) TO safwan_app;
+REVOKE ALL ON FUNCTION hq.quota_apply_signal(text, text, timestamptz, text, text, boolean), hq.quota_window_usage(text),
+  hq.quota_limit_reporters(text, interval) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION hq.quota_apply_signal(text, text, timestamptz, text, text, boolean), hq.quota_window_usage(text),
+  hq.quota_limit_reporters(text, interval) TO safwan_app;

@@ -141,3 +141,40 @@ def test_delegation_dispatch_wake_report_review_loop(hq, monkeypatch):
     assert [x["outcome"] for x in reps] == ["completed"]
     assert ok(hq.agent("main", f"{P}/tasks/transition", {"tenant_id": "alpha", "task_id": task["task_id"], "to_state": "done"},
                        auto_session=False))["state"] == "done"
+
+
+def test_r_dispatch_sweep_isolation_reassignment_replay_and_holds(hq, monkeypatch, owner_sql):
+    """P3-R H3 / M6 / M7: one bad delegation never blocks the others; a reassigned task is cancelled, not woken; a replayed delegate
+    with a different brief is refused; a hold placed after the wake-up blocks the report; the session key is stable per task."""
+    from app.hq import dispatch
+
+    seed(hq)
+    sent = []
+    monkeypatch.setattr(dispatch, "SENDER", lambda url, token, body: (sent.append(body) or (200, "")))
+    monkeypatch.setenv("HQ_HOOKS_URL_TDA", "http://127.0.0.1:9/hooks/agent")
+    monkeypatch.setenv("HQ_HOOKS_TOKEN_TDA", "lab-hooks-token-0123456789abcdef")
+    for a in ("mizan", "rawaj", "mimar"):
+        ok(hq.owner(f"{P}/agents/readiness", {"agent_id": a, "readiness": "lab"}))
+        ok(hq.owner(f"{P}/tenants/access", {"agent_id": a, "tenant_id": "alpha", "access": "write"}))
+    key = "dlg-" + uuid.uuid4().hex[:12]
+    dl = lambda assignee, brief="b", k=None: hq.agent("main", f"{P}/tasks/delegate", {"tenant_id": "alpha", "title": "t-" + assignee,
+        "assignee": assignee, "brief": brief, "idempotency_key": k or ("dlg-" + uuid.uuid4().hex[:12])}, auto_session=False)
+    a = ok(dl("mizan", k=key))["task"]
+    assert code(dl("mizan", brief="a different brief", k=key)) == "idempotency_key_reused_with_different_request"   # M6
+    b = ok(dl("rawaj"))["task"]
+    c = ok(dl("mimar"))["task"]
+    # reassign a's task to rawaj before the sweep; drop mimar's class row (an agent seeded after 0008 would have none)
+    ok(hq.owner(f"{P}/tasks/transition", {"tenant_id": "alpha", "task_id": a["task_id"], "to_state": "in_progress", "assignee": "rawaj"}))
+    owner_sql.execute("DELETE FROM hq.quota_agent_classes WHERE agent_id = 'mimar'")
+    res = {x["task_id"]: x for x in ok(hq.owner(f"{P}/tasks/dispatch", {}))["results"]}
+    assert res[a["task_id"]]["status"] == "cancelled" and res[a["task_id"]]["reason"] == "reassigned"
+    assert res[c["task_id"]]["status"] == "pending" and res[c["task_id"]]["reason"].startswith("error:")
+    assert res[b["task_id"]]["status"] == "woken", res[b["task_id"]]["reason"]          # the others still woke (H3)
+    sk = sent[-1]["sessionKey"]
+    assert sk == "hook:hq:" + b["task_id"].replace("-", "")[:20]
+    # M7: a hold placed after the wake-up blocks the report
+    ok(hq.agent("rawaj", f"{P}/tasks/transition", {"session_key": sk, "to_state": "in_progress"}, auto_session=False))
+    ok(hq.agent("haseen", f"{P}/oversight/holds", {"scope_kind": "task", "tenant_id": "alpha", "task_id": b["task_id"],
+                                                    "reason": "check", "evidence_refs": ["e:1"], "ttl_seconds": 3600}, auto_session=False))
+    r = hq.agent("rawaj", f"{P}/tasks/report", {"session_key": sk, "summary": "done", "outcome": "completed"}, auto_session=False)
+    assert r.status_code == 423 and code(r) == "held"

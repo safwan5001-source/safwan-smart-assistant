@@ -19,7 +19,7 @@ from app.hq import quota
 from tests.hq_support import *  # noqa: F403
 from tests.hq_support import P, code, ok, seed
 
-NOW = datetime(2026, 12, 1, 0, 30, tzinfo=timezone.utc)
+NOW = datetime(2026, 12, 1, 19, 30, tzinfo=timezone.utc)   # realistic: a 5-hour window resets within 5 h (P3-R M8 clamp)
 CLAUDE_5H = "cli terminal failure: You've hit your 5-hour limit · resets 10:10pm (UTC)"
 
 
@@ -28,7 +28,7 @@ CLAUDE_5H = "cli terminal failure: You've hit your 5-hour limit · resets 10:10p
     (CLAUDE_5H, "limit", "5h", datetime(2026, 12, 1, 22, 10, tzinfo=timezone.utc)),
     ("You've hit your weekly limit · resets Dec 3 at 9am (Asia/Riyadh)", "limit", "weekly",
      datetime(2026, 12, 3, 6, 0, tzinfo=timezone.utc)),
-    ("You've hit your 5-hour limit · resets 11am (UTC)", "limit", "5h", datetime(2026, 12, 1, 11, 0, tzinfo=timezone.utc)),
+    ("You've hit your 5-hour limit · resets 11pm (UTC)", "limit", "5h", datetime(2026, 12, 1, 23, 0, tzinfo=timezone.utc)),
     ("Codex usage limit reached. Try again in 3 days.", "limit", "unknown", NOW + timedelta(days=3)),
     ("You've reached your usage limit; retry-after: 7200", "limit", "unknown", NOW + timedelta(seconds=7200)),
     ("rate_limit_error: You've hit your 5-hour limit", "limit", "5h", NOW + timedelta(hours=5)),
@@ -200,3 +200,38 @@ def test_signal_log_is_append_only(hq, owner_sql):
     ok(_signal(hq, "main", provider="claude-cli", excerpt=CLAUDE_5H))
     with pytest.raises(Exception):
         owner_sql.execute("DELETE FROM hq.quota_signals")
+
+
+# ── P3-R regressions ──────────────────────────────────────────────────────────────────────────────────────────────────
+@pytest.mark.parametrize("text", ["Context limit reached for this conversation", "Tool call limit reached (50)",
+                                  "Error 429: Rate limit reached for gpt-x on tokens per min (TPM): Limit 30000, Used 29000",
+                                  "rate limit: requests per minute exceeded", "Run ceiling reached"])
+def test_r_h1_non_window_limits_never_exhaust(text):
+    assert quota.classify(text, now=NOW)["kind"] in ("not_quota", "transient"), text
+
+
+def test_r_m8_reset_parsing_never_raises_and_is_clamped():
+    for text in ("usage limit reached, try again in 99999999999 days", "weekly limit · resets Feb 30 at 25pm (Mars/Base)",
+                 "You've hit your 5-hour limit · resets 13pm (UTC)", "usage limit reached; retry-after: 9999999"):
+        c = quota.classify(text, now=NOW)
+        assert c["kind"] == "limit" and NOW < c["reset_at"] <= NOW + timedelta(days=8), (text, c)
+    assert quota.classify("You've hit your 5-hour limit · try again in 30 days", now=NOW)["reset_at"] <= NOW + timedelta(hours=6)
+
+
+def test_r_h2_one_specialist_cannot_exhaust_a_shared_pool_for_long(hq, owner_sql):
+    seed(hq)
+    forged = ok(_signal(hq, "mizan", pool_id="P2", excerpt="Codex usage limit reached. Try again in 30 days."))
+    until = forged["exhausted_until"]
+    until = datetime.fromisoformat(until) if isinstance(until, str) else until
+    assert forged["corroborated"] is False and until - datetime.now(timezone.utc) <= timedelta(minutes=15, seconds=5)
+    # a second distinct agent corroborates within the window -> the parsed reset holds (capped by the window span)
+    r = ok(_signal(hq, "rawaj", pool_id="P2", excerpt="Codex usage limit reached. Try again in 2 days."))
+    until = r["exhausted_until"]
+    until = datetime.fromisoformat(until) if isinstance(until, str) else until
+    assert r["corroborated"] is True and until - datetime.now(timezone.utc) > timedelta(days=1)
+    # an agent cannot report on a pool its class does not use; specialists never calibrate capacity
+    ok(hq.owner(f"{P}/quota/configure", {"classes": {"ibdaa": {"class": "C2", "pools": ["P2"]}}}))
+    assert code(_signal(hq, "ibdaa", pool_id="P1", excerpt=CLAUDE_5H)) == "quota_pool_not_used_by_agent"
+    _events(hq, "mizan", "claude-cli", 3, 40_000)
+    ok(_signal(hq, "mizan", provider="claude-cli", excerpt=CLAUDE_5H))
+    assert _pools(hq)["P1"]["capacity_source"] == "unknown"
