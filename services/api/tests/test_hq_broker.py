@@ -115,7 +115,9 @@ def test_every_route_outside_the_allowlist_refuses_the_broker_before_body_valida
                              "hq_effect_confirm", "hq_effect_unknown", "hq_effect_fail", "hq_effect_retry", "hq_effect_get",
                              "hq_approval_consume", "hq_usage", "hq_broker_event",
                              # P2 Track C: cross-task duplicate check / legacy proposal path, egress grant check
-                             "hq_business_check", "hq_business_legacy_reserve", "hq_business_legacy_resolve", "hq_egress_check"}
+                             "hq_business_check", "hq_business_legacy_reserve", "hq_business_legacy_resolve", "hq_egress_check",
+                             # Phase 3 (P2-R M7): the persistent search meter
+                             "hq_search_consume"}
     refused = 0
     for route in hq_router.routes:
         method = sorted(route.methods)[0]

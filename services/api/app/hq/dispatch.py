@@ -1,0 +1,176 @@
+"""Phase 3, organisational operation (HQ track 0010): delegation, the control plane's wake-up dispatcher, task reports.
+
+  POST /tasks/delegate   BASHT (`main`, TD-A coordinator) or the owner: create an ASSIGNED task for a specialist with a written brief
+                         (idempotent by key). It does NOT wake anyone: the task waits for the dispatcher. BASHT can never delegate to
+                         an overseer (miyar / haseen) or to itself — the oversight path stays owner-only (R4 L5).
+  POST /tasks/dispatch   OWNER principal only (the BASHT app's scheduled dispatcher): for each pending delegation, re-check the gates
+                         at wake-up time — task still assigned / in progress, agent readiness, oversight holds and kill switches
+                         (hq.preflight), and the quota sentinel for a `task` run — then bind a fresh `hook:hq:` session to exactly
+                         that task (hq.bind_session, owner-only since 0002) and POST the gateway's /hooks/agent for the agent's trust
+                         domain (deliver=false). A gate that is closed leaves the delegation pending with the reason (it is retried
+                         by the next sweep); a gateway refusal counts an attempt (failed after 5).
+  POST /tasks/report     the ASSIGNEE, from its bound session only: the result (summary + artifact references + outcome). A
+                         `completed` report moves an in-progress task to `review`, where BASHT (or the owner) closes it.
+  POST /tasks/reports    owner, BASHT (tenants it can read) or the assignee: the reports of a task, oldest first.
+"""
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import urllib.error
+import urllib.request
+from typing import Any, Callable
+from uuid import UUID
+
+import psycopg
+
+from .auth import Principal
+
+NOT_DELEGABLE_BY_MAIN = ("main", "miyar", "haseen")
+WAKEABLE_READINESS = ("active", "restricted", "lab")
+MAX_ATTEMPTS = 5
+HOOK_TIMEOUT_S = 5
+
+
+def _err(status: int, code: str, **extra: Any):
+    from .store import HQError
+    return HQError(status, code, **extra)
+
+
+def _coordinator(p: Principal) -> bool:
+    return p.is_owner or (p.is_gateway_agent and p.gateway == "TD-A" and p.agent_id == "main")
+
+
+def delegate(conn: psycopg.Connection, p: Principal, *, tenant: str, title: str, assignee: str, brief: str, idempotency_key: str,
+             parent_task_id: UUID | None = None) -> dict:
+    from .store import _one, audit, create_task
+
+    if not _coordinator(p):
+        raise _err(403, "owner_or_coordinator_only", tenant=tenant)
+    if not p.is_owner and assignee in NOT_DELEGABLE_BY_MAIN:
+        raise _err(403, "not_delegable_by_main", tenant=tenant)
+    r = create_task(conn, p, tenant=tenant, title=title, idempotency_key=idempotency_key, assignee=assignee,
+                    parent_task_id=parent_task_id)
+    task = r["task"]
+    conn.execute("INSERT INTO hq.task_dispatches (tenant_id, task_id, agent_id, brief, requested_by) VALUES (%s, %s, %s, %s, %s)"
+                 " ON CONFLICT (tenant_id, task_id) DO NOTHING", (tenant, task["task_id"], assignee, brief.strip(), p.short_ref))
+    d = _one(conn, "SELECT status, reason, attempts FROM hq.task_dispatches WHERE tenant_id = %s AND task_id = %s", (tenant, task["task_id"]))
+    if r["created"]:
+        audit(conn, p, "task.delegate", "pending", tenant=tenant, task=task["task_id"], detail={"assignee": assignee})
+    return {"created": r["created"], "task": task, "dispatch": d}
+
+
+def _hook_target(gateway: str) -> tuple[str | None, str | None]:
+    suffix = "TDA" if gateway == "TD-A" else "TDB"
+    return os.environ.get(f"HQ_HOOKS_URL_{suffix}"), os.environ.get(f"HQ_HOOKS_TOKEN_{suffix}")
+
+
+def _http_post(url: str, token: str, body: dict) -> tuple[int, str]:
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
+                                 headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=HOOK_TIMEOUT_S) as r:            # noqa: S310 - owner-configured gateway URL
+            return r.status, ""
+    except urllib.error.HTTPError as e:
+        return e.code, "http_error"
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return 0, "unreachable"
+
+
+SENDER: Callable[[str, str, dict], tuple[int, str]] = _http_post     # replaced in tests
+
+
+def _message(row: dict) -> str:
+    return (f"BASHT HQ task {row['task_id']} (tenant {row['tenant_id']}) delegated by BASHT: {row['title']}\n\n"
+            f"Brief:\n{row['brief']}\n\n"
+            "Work only on this task. Update its status with hq__task_update, hand your result back with hq__task_report "
+            "(outcome completed / partial / blocked / needs_owner). Ask BASHT through the report if anything is unclear; "
+            "never act outside your permissions.")
+
+
+def dispatch_pending(conn: psycopg.Connection, p: Principal, *, limit: int = 20) -> dict:
+    from . import quota as quota_mod
+    from .store import _all, audit, bind_session, preflight_reasons, require_owner
+
+    require_owner(p)
+    rows = _all(conn, "SELECT d.tenant_id, d.task_id, d.agent_id, d.brief, d.attempts, t.title, t.state, a.trust_domain, a.readiness"
+                      " FROM hq.task_dispatches d JOIN hq.tasks t USING (tenant_id, task_id) JOIN hq.agents a ON a.agent_id = d.agent_id"
+                      " WHERE d.status = 'pending' ORDER BY d.updated_at LIMIT %s FOR UPDATE OF d SKIP LOCKED", (limit,))
+    out = []
+    for r in rows:
+        key = (r["tenant_id"], r["task_id"])
+
+        def mark(status: str, reason: str | None, session_key: str | None = None, attempt: bool = False) -> None:
+            conn.execute("UPDATE hq.task_dispatches SET status = %s, reason = %s, session_key = coalesce(%s, session_key),"
+                         " attempts = attempts + %s, updated_at = now() WHERE tenant_id = %s AND task_id = %s",
+                         (status, reason, session_key, 1 if attempt else 0, *key))
+            out.append({"tenant_id": key[0], "task_id": str(key[1]), "agent_id": r["agent_id"], "status": status, "reason": reason})
+
+        if r["state"] not in ("assigned", "in_progress"):
+            mark("cancelled", f"task_{r['state']}")
+            continue
+        if r["readiness"] not in WAKEABLE_READINESS or r["trust_domain"] is None:
+            mark("blocked", f"agent_readiness_{r['readiness']}")
+            continue
+        stops = preflight_reasons(conn, r["agent_id"], r["tenant_id"], r["task_id"])
+        if stops:
+            mark("pending", "gate:" + ",".join(sorted(stops))[:200])                 # a hold / kill switch: retried next sweep
+            continue
+        q = quota_mod.route(conn, p, agent_id=r["agent_id"], run_kind="task")
+        if q["action"] in ("defer", "deny"):
+            mark("pending", f"quota:{q['reason']}"[:200])
+            continue
+        url, token = _hook_target(r["trust_domain"])
+        if not url or not token:
+            mark("pending", "hooks_not_configured")
+            continue
+        session_key = f"hook:hq:{str(r['task_id'])[:8]}-{secrets.token_hex(4)}"
+        bind_session(conn, p, agent_id=r["agent_id"], session_key=session_key, tenant=r["tenant_id"], task_id=r["task_id"], ttl_seconds=None,
+                     gateway=r["trust_domain"])
+        status, why = SENDER(url, token, {"agentId": r["agent_id"], "sessionKey": session_key, "message": _message(r),
+                                          "deliver": False, "name": "BASHT HQ"})
+        if 200 <= status < 300:
+            mark("woken", None, session_key)
+            audit(conn, p, "task.dispatch", "woken", tenant=r["tenant_id"], task=r["task_id"], detail={"agent": r["agent_id"]})
+        else:
+            failed = r["attempts"] + 1 >= MAX_ATTEMPTS
+            mark("failed" if failed else "pending", f"gateway_{status or why}", None, attempt=True)
+            audit(conn, p, "task.dispatch", "failed" if failed else "retry", tenant=r["tenant_id"], task=r["task_id"],
+                  detail={"agent": r["agent_id"], "gateway_status": status, "why": why})
+    return {"processed": len(out), "results": out}
+
+
+def submit_report(conn: psycopg.Connection, p: Principal, *, tenant: str, task_id: UUID, summary: str, artifacts: list[str],
+                  outcome: str) -> dict:
+    from psycopg.types.json import Jsonb
+
+    from .store import _one, _event, audit, transition_task
+
+    if p.is_broker or p.is_owner:
+        raise _err(403, "assignee_only", tenant=tenant, task=task_id)
+    task = _one(conn, "SELECT assignee, state FROM hq.tasks WHERE tenant_id = %s AND task_id = %s AND hq.agent_can_access(tenant_id, 'read')",
+                (tenant, task_id))
+    if task is None:
+        raise _err(404, "task_not_found", tenant=tenant, task=task_id)
+    if task["assignee"] != p.agent_id:
+        raise _err(403, "not_assignee", tenant=tenant, task=task_id)
+    row = _one(conn, "INSERT INTO hq.task_reports (tenant_id, task_id, agent_id, summary, artifacts, outcome) VALUES (%s, %s, %s, %s, %s, %s)"
+                     " RETURNING report_id, created_at", (tenant, task_id, p.agent_id, summary.strip(), Jsonb(artifacts), outcome))
+    _event(conn, p, tenant, task_id, "report", {"outcome": outcome, "report_id": row["report_id"]})
+    audit(conn, p, "task.report", outcome, tenant=tenant, task=task_id, detail={"report_id": row["report_id"], "artifacts": len(artifacts)})
+    moved = None
+    if outcome == "completed" and task["state"] == "in_progress":
+        moved = transition_task(conn, p, tenant=tenant, task_id=task_id, to_state="review", note="report submitted")["state"]
+    elif outcome == "needs_owner" and task["state"] in ("assigned", "in_progress"):
+        moved = transition_task(conn, p, tenant=tenant, task_id=task_id, to_state="escalated", note="needs owner decision")["state"]
+    return {"report_id": row["report_id"], "created_at": row["created_at"], "task_state": moved or task["state"]}
+
+
+def list_reports(conn: psycopg.Connection, p: Principal, *, tenant: str, task_id: UUID) -> list[dict]:
+    from .store import _all
+
+    if p.is_broker:
+        raise _err(403, "broker_route_forbidden", tenant=tenant)
+    return _all(conn, "SELECT report_id, agent_id, summary, artifacts, outcome, created_at FROM hq.task_reports"
+                      " WHERE tenant_id = %s AND task_id = %s ORDER BY report_id", (tenant, task_id))

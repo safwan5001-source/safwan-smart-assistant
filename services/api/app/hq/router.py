@@ -31,6 +31,8 @@ from . import business as biz
 from . import egress as egress_mod
 from . import knowledge_import as kimport
 from . import quota as quota_mod
+from . import org as org_mod
+from . import dispatch as dispatch_mod
 from . import store
 from . import usage as meter
 from .auth import BROKER_ROUTES, Principal, require_hq_principal  # noqa: F401 - BROKER_ROUTES names endpoints below
@@ -1151,4 +1153,62 @@ def hq_quota_configure(body: QuotaConfigureIn, p: Principal = Depends(require_hq
         if not re.fullmatch(AGENT, k) or not all(re.fullmatch(POOL, x) for x in v["pools"]):
             raise HTTPException(status_code=422, detail={"code": "quota_class_invalid"})
     return _run(p, lambda c, pp: quota_mod.configure(c, pp, settings=settings, pools=pools, classes=classes))
+
+
+# ── Phase 3: organisational status board ───────────────────────────────────────────────────────────────────────────────
+@router.post("/org/status")
+def hq_org_status(p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: org_mod.status(c, pp))
+
+
+# ── Phase 3: delegation, dispatcher, reports (HQ track 0010) ───────────────────────────────────────────────────────────
+class DelegateIn(_M):
+    tenant_id: str = Field(pattern=TENANT)
+    title: str = Field(min_length=1, max_length=300)
+    assignee: str = Field(pattern=AGENT)
+    brief: str = Field(min_length=1, max_length=4000)
+    idempotency_key: str = Field(pattern=r"^[A-Za-z0-9_.:-]{8,128}$")
+    parent_task_id: UUID | None = None
+
+
+@router.post("/tasks/delegate")
+def hq_task_delegate(body: DelegateIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: dispatch_mod.delegate(c, pp, tenant=body.tenant_id, title=body.title, assignee=body.assignee,
+                                                        brief=body.brief, idempotency_key=body.idempotency_key,
+                                                        parent_task_id=body.parent_task_id))
+
+
+class DispatchIn(_M):
+    limit: int = Field(default=20, ge=1, le=100)
+
+
+@router.post("/tasks/dispatch")
+def hq_task_dispatch(body: DispatchIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: dispatch_mod.dispatch_pending(c, pp, limit=body.limit))
+
+
+class ReportIn(TaskRef):
+    summary: str = Field(min_length=1, max_length=8000)
+    artifacts: list[str] = Field(default_factory=list, max_length=20)
+    outcome: Literal["completed", "partial", "blocked", "needs_owner"]
+
+
+@router.post("/tasks/report")
+def hq_task_report(body: ReportIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    if any(len(a) > 300 for a in body.artifacts):
+        raise HTTPException(status_code=422, detail={"code": "artifact_ref_too_long"})
+
+    def run(c: psycopg.Connection, pp: Principal) -> dict:
+        s = _scope(c, pp, body, need_task=True)                    # the assignee's BOUND session decides tenant and task
+        return dispatch_mod.submit_report(c, pp, tenant=s.tenant, task_id=s.task_uuid, summary=body.summary,
+                                          artifacts=body.artifacts, outcome=body.outcome)
+    return _run(p, run)
+
+
+@router.post("/tasks/reports")
+def hq_task_reports(body: TaskRef, p: Principal = Depends(require_hq_principal)) -> dict:
+    def run(c: psycopg.Connection, pp: Principal) -> list[dict]:
+        s = _scope(c, pp, body, need_task=True)
+        return dispatch_mod.list_reports(c, pp, tenant=s.tenant, task_id=s.task_uuid)
+    return {"reports": _run(p, run)}
 

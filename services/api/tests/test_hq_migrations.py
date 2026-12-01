@@ -205,8 +205,9 @@ def test_hq_runner_cli_refuses_without_owner_url(monkeypatch, capsys):
     assert main([]) == 2
 
 
-def test_upgrade_from_0007_to_0009_preserves_data(fresh_db, tmp_path):
-    """Phase 3 upgrade path: a database at HQ 0007 with live data takes 0008 (quota sentinel) and 0009 (search meter) in place;
+def test_upgrade_from_0007_to_latest_preserves_data(fresh_db, tmp_path):
+    """Phase 3 upgrade path: a database at HQ 0007 with live data takes 0008 (quota sentinel), 0009 (search meter) and 0010
+    (delegation / dispatcher / reports) in place;
     existing rows survive, the new seeds land, and a second run is a no-op."""
     old = tmp_path / "hq0007"
     old.mkdir()
@@ -218,10 +219,11 @@ def test_upgrade_from_0007_to_0009_preserves_data(fresh_db, tmp_path):
         assert migrate_hq(conn, old)[-1] == "0007"
         conn.execute("INSERT INTO hq.tenants (tenant_id, display_name) VALUES ('upgrade-t', 'Upgrade tenant')")
         before = conn.execute("SELECT count(*) FROM hq.audit_events").fetchone()[0]
-        assert migrate_hq(conn) == ["0008", "0009"]
+        assert migrate_hq(conn) == [v for v in HQ_VERSIONS if v > "0007"] and "0010" in HQ_VERSIONS
         assert conn.execute("SELECT count(*) FROM hq.tenants WHERE tenant_id = 'upgrade-t'").fetchone()[0] == 1
         assert conn.execute("SELECT count(*) FROM hq.audit_events").fetchone()[0] >= before
         assert conn.execute("SELECT pool_id FROM hq.quota_pools WHERE NOT allowed").fetchall() == [("P3",)]
         assert conn.execute("SELECT class FROM hq.quota_agent_classes WHERE agent_id = 'main'").fetchone()[0] == "C0"
         assert conn.execute("SELECT value FROM hq.limits WHERE name = 'search_queries_per_agent_per_day'").fetchone()[0] == 150
+        assert conn.execute("SELECT to_regclass('hq.task_dispatches'), to_regclass('hq.task_reports')").fetchone() == ("hq.task_dispatches", "hq.task_reports")
         assert migrate_hq(conn) == []
