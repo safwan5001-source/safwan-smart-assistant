@@ -37,13 +37,13 @@ export const THREAD_CODES: Record<string, number> = {
   bad_request: 400, command_not_allowed: 400, owner_session_required: 403, forbidden: 403, not_found: 404, threads_unavailable: 404,
   thread_limit: 409, tid_taken: 409, version_conflict: 409, pin_limit: 409, legacy_not_hideable: 409, not_active: 409, thread_archived: 409,
   busy: 409, conflict: 409, resend_not_allowed: 409, not_abandonable: 409, unresolved_sends: 409, not_started: 409, use_legacy_reset: 409,
-  link_down: 409, archived: 409, too_large: 413, rate_limited: 429,
+  link_down: 409, archived: 409, too_large: 413, rate_limited: 429, not_supported: 409,
   unknown_model: 400, model_unavailable: 400, model_not_selectable: 400, unsupported_level: 400, fast_mode_unsupported: 400, rejected: 400,
   model_control_unavailable: 400,
 };
 /** Allow-listed `reason`s (bad_request reasons, resend refusals, send reasons). Anything else is dropped. */
 const REASONS = new Set(["bad_tid", "bad_client_msg_id", "bad_message", "too_many_images", "unsupported_image", "bad_image", "image_too_large",
-  "images_too_large", "bad_cursor", "nothing_to_change", "version_required", "auto_titles_off", "refusal_final", "window", "session_changed",
+  "images_too_large", "bad_cursor", "around_and_before", "nothing_to_change", "version_required", "auto_titles_off", "refusal_final", "window", "session_changed",
   "reconcile_incomplete", "already_received", "other_thread", "precheck_failed", "state", "closed", "attempts", "successor_taken", "engine",
   "already_sent", "no_answer", "unexpected_answer", "ack_lost", "ack_timeout", "not_written", "precheck_refused", "unrecorded",
   // review b43: B1 «no record of this id in this conversation» (the only proof of "never sent"), m9 a refused title
@@ -374,8 +374,11 @@ export async function handleBashtThreads(req: Request, route: string, ctx: Threa
     // B6-3: the window around one message (a search hit), ids only. An API that does not know `around` answers the newest page; the
     // browser notices the message is not in it and pages back instead (features/chat/use-basht jumpTo).
     if (around !== null && (before !== null || !MSG.test(around))) return err("bad_request", 400);
+    // E2 (history_around): with it the API answers ONE window centred on the message and adds `later` (the newest row id of the window
+    // while newer rows exist: asking `around` for it again continues downward); an API/engine without it answers 409 not_supported
     return api("history", { tid, limit: 50, ...(before ? { before } : around ? { around } : {}) }, (j) => ok({ tid, messages: historyRows(j.messages),
-      earlier: typeof j.earlier === "string" && HISTORY_CURSOR.test(j.earlier) ? j.earlier : null, found: j.found !== false }), { timeoutMs: 35_000 });
+      earlier: typeof j.earlier === "string" && HISTORY_CURSOR.test(j.earlier) ? j.earlier : null, found: j.found !== false,
+      ...(around ? { later: typeof j.later === "string" && MSG.test(j.later) ? j.later : null } : {}) }), { timeoutMs: 35_000 });
   }
   if (rest === "media" && req.method === "GET") {
     const u = new URL(req.url);

@@ -19,6 +19,9 @@
 // B6: `/events` is a real LONG POLL (honours `after` and `wait`, wakes when `eng.emit(type, thread)` adds a record); `eng.restartFeed(epoch)`
 // starts a new ring (a new `epoch`, ids from 1); `extraSessions: true` adds the owner's READABLE conversations (BASHT's main session and
 // the direct WhatsApp chat, plus a WhatsApp GROUP that must never be offered) with history by key incl. `around` — `eng.seedKey(key, rows)`.
+// E2: the thread history route speaks `?around=<id>&limit=N` (feature history.around.v1): a window of N rows centred on the message with
+// the cursors `earlier` ("before<index>", as the `before` pages) and `later` (the newest row id of the window while newer rows exist), or
+// found:false. `eng.state.aroundFails = true` makes the engine refuse `around` (500): the web falls back to paging.
 import { createServer } from "node:https";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -28,7 +31,7 @@ import { REPLY_FIXTURES, RICH_MODELS, streamChunks } from "./chat-fixtures.mjs";
 const BOOT = "a1b2c3d4e5f6";
 const SHA = "26d12d45c4d872bcecd9f959972a9367121c9dd93cfe6a61522811aa9db766cc";
 const FEATURES = ["voice.speak.v2", "voice.transcribe.v1", "voice.status.v1", "signing.v1", "history.images.v1", "media.inline.v1", "media.guard.v1",
-  "runs.runId.v1", "errorCode.rate_limited.v1", "sessions.multi.v1", "send.ws.v1", "events.thread.v1"];
+  "runs.runId.v1", "errorCode.rate_limited.v1", "sessions.multi.v1", "send.ws.v1", "events.thread.v1", "history.around.v1"];
 const TID = /^(?:legacy|[0-9a-f]{32})$/;
 
 export const MAIN_KEY = "agent:main:main";
@@ -130,6 +133,15 @@ export async function startFakeEngine({ certDir, token, threads = true, replyMs 
     return { messages: rows.slice(start, end), hasMore: start > 0, nextOffset: null, earlier: start > 0 ? `before${String(start).padStart(6, "0")}` : null };
   };
 
+  /** E2: `?around=<id>&limit=N` over a thread's rows: N rows centred on the message (floor(N/2) before it), `earlier` / `later` cursors. */
+  const aroundPage = (rows, id, limitRaw) => {
+    const n = Math.max(3, Math.min(100, Number(limitRaw) || 25));
+    const i = rows.findIndex((r) => r.id === id);
+    if (i < 0) return { messages: [], earlier: null, later: null, found: false };
+    const start = Math.max(0, i - Math.floor(n / 2)), end = Math.min(rows.length, start + n);
+    return { messages: rows.slice(start, end), earlier: start > 0 ? `before${String(start).padStart(6, "0")}` : null, later: end < rows.length ? rows[end - 1].id : null, found: true };
+  };
+
   const routes = [
     ["GET", /^\/healthz$/, () => [200, { ok: true, gateway: "ready" }]],
     ["GET", /^\/app\/v1\/status$/, () => [200, { ok: true, engine: { version: "2026.11.1" }, wrapper: { commit: "abc1234" }, features: state.features,
@@ -193,7 +205,14 @@ export async function startFakeEngine({ certDir, token, threads = true, replyMs 
       const t = state.threads.get(tid);
       return [tid, !t ? { exists: false } : { exists: true, archived: t.archived, archiveReason: t.archived ? "age-retention" : null, lastActivityAt: t.lastActivityAt, hasActiveRun: busyIn() === tid }];
     })) }]],
-    ["GET", /^\/app\/v1\/threads\/([^/]+)\/history/, (m, _b, req) => [200, { ok: true, thread: m[1], ...(rich ? page(thread(m[1]).rows, req.url) : { messages: thread(m[1]).rows, earlier: null }), found: true }]],
+    ["GET", /^\/app\/v1\/threads\/([^/]+)\/history/, (m, _b, req) => {
+      const q = new URL(req.url, "https://x").searchParams;
+      if (q.has("around")) {
+        if (state.aroundFails) return [500, { ok: false, error: "boom" }];
+        return [200, { ok: true, thread: m[1], ...aroundPage(thread(m[1]).rows, q.get("around"), q.get("limit")) }];
+      }
+      return [200, { ok: true, thread: m[1], ...(rich ? page(thread(m[1]).rows, req.url) : { messages: thread(m[1]).rows, earlier: null }), found: true }];
+    }],
     ["POST", /^\/app\/v1\/threads\/search$/, (_m, b) => [200, { ok: true, truncated: false, results: (b?.tids ?? []).flatMap((tid) => (state.threads.get(tid)?.rows ?? [])
       .filter((r) => typeof b.q === "string" && r.text.includes(b.q)).map((r) => ({ tid, messageId: r.id, role: r.role, at: r.at, snippet: r.text.slice(0, 120) }))) }]],
     ["GET", /^\/app\/v1\/threads\/([^/]+)\/model$/, (m) => { const t = thread(m[1]);

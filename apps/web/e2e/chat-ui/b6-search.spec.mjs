@@ -128,7 +128,7 @@ test("states: none, indexing, truncated, error with retry; the count is announce
   await page.unroute("**/api/basht/threads/search");
 });
 
-test("an app hit older than the newest page opens its conversation AT that message (the earlier pages are read back)", async ({ owner, page }) => {
+test("an app hit older than the newest page opens its conversation AT that message (one `around` window; b6-around.spec covers the paging fallback)", async ({ owner, page }) => {
   const tid = await seed(owner);
   await openChat(page, owner.web, tid);
   await openSearch(page);

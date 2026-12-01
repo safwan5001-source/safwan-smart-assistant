@@ -10,6 +10,7 @@
 // `/events` is NOT faked: the real API relays the fake engine's real long poll. Test data only; nothing here is a service.
 //
 //   const shim = await startB6Shim({ api, engine });  shim.url · shim.state · shim.stop()
+//   shim.state.caps.history_around = false   (E2) the web then never asks `around`: it pages back with `before`
 //   shim.state.caps.sync_v1 = false      switch a capability off (re-read by the page on its next engine-status read)
 //   shim.state.indexing / .truncate      what the next searches say
 //   shim.state.failSearch = n            the next n searches fail (an engine outage: 502)
@@ -22,7 +23,7 @@ const LIMIT = 25;
 
 export async function startB6Shim({ api, engine }) {
   const base = new URL(api);
-  const state = { caps: { search_v2: true, sync_v1: true, read_state: true }, reads: new Map(), indexing: false, truncate: false, failSearch: 0, searchDelayMs: 0,
+  const state = { caps: { search_v2: true, sync_v1: true, read_state: true, history_around: true }, reads: new Map(), indexing: false, truncate: false, failSearch: 0, searchDelayMs: 0,
     searches: [], readCalls: [], eventCalls: 0 };
 
   const body = (req) => new Promise((resolve) => { const c = []; req.on("data", (d) => c.push(d)); req.on("end", () => resolve(Buffer.concat(c))); });

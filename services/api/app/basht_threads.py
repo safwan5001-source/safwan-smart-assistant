@@ -770,6 +770,8 @@ class RunRef(TidBody):
 class HistoryBody(TidBody):
     limit: int = Field(50, ge=1, le=100)
     before: str | None = Field(None, pattern=r"^[A-Za-z0-9_-]{6,100}(?:\.[A-Za-z0-9_-]{6,100})?$")
+    # B6 (E2): a window centred on this message (a search hit). Shape-checked in the route (400 bad_cursor, not a 422); never with `before`.
+    around: str | None = Field(None, max_length=200)
 
 
 class MediaBody(TidBody):
@@ -1467,18 +1469,39 @@ def _owned_read(settings: Settings, call: ServiceCall, tid_raw: str) -> tuple[UU
     return account, tid, t
 
 
+def history_around_supported() -> bool:
+    """The engine's (cached) /status advertises history.around.v1. Nothing else: no flag (it is only used when the app asks)."""
+    raw, failed, _fresh, _age = bc._engine_status_raw()  # noqa: SLF001
+    feats = raw.get("features") if not failed and isinstance(raw, dict) and isinstance(raw.get("features"), list) else []
+    return bc.HISTORY_AROUND in feats
+
+
 @router.post("/history")
 def history(body: HistoryBody, settings: Settings = Depends(get_settings), call: ServiceCall = Depends(gate)):
     _account_id, tid, _t = _owned_read(settings, call, body.tid)
-    q = f"/threads/{tid}/history?limit={body.limit}" + (f"&before={body.before}" if body.before else "")
-    a = engine_json("GET", q, timeout=30.0)
+    if body.around is not None:
+        # B6 (E2): ownership was checked above (another account's tid is a 404 whatever else is in the body)
+        if body.before:
+            raise _no(400, "bad_request", reason="around_and_before")
+        if not MSG_ID_RE.fullmatch(body.around):
+            raise _no(400, "bad_request", reason="bad_cursor")
+        if not history_around_supported():
+            raise _no(409, "not_supported")  # an older engine: the app keeps paging back with `before`
+        a = engine_json("GET", f"/threads/{tid}/history?around={body.around}&limit={body.limit}", timeout=30.0)
+    else:
+        q = f"/threads/{tid}/history?limit={body.limit}" + (f"&before={body.before}" if body.before else "")
+        a = engine_json("GET", q, timeout=30.0)
     if a.status == 400 and _err(a) == "bad_request" and a.body.get("reason") == "bad_cursor":
         raise _no(400, "bad_request", reason="bad_cursor")  # review M-9: the owner's cursor, not an outage
     if a.status != 200 or not isinstance(a.body, dict):
         raise _engine_fail(a)
     msgs = a.body.get("messages") if isinstance(a.body.get("messages"), list) else []
-    return {"tid": tid, "messages": bc.history_rows(msgs, thread=True), "earlier": bm.cursor(a.body.get("earlier")),
-            "found": a.body.get("found") is not False}
+    out = {"tid": tid, "messages": bc.history_rows(msgs, thread=True), "earlier": bm.cursor(a.body.get("earlier")),
+           "found": a.body.get("found") is not False}
+    if body.around is not None:
+        later = a.body.get("later")
+        out["later"] = later if isinstance(later, str) and MSG_ID_RE.fullmatch(later) else None  # a plain message id, never a ledger cursor
+    return out
 
 
 @router.post("/media")

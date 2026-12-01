@@ -92,6 +92,7 @@ export const THREAD_ERROR_TEXT: Record<string, string> = {
   command_not_allowed: "لا تُرسل إلى باشت من هنا رسالة تبدأ بـ «/» أو «!».",
   resend_not_allowed: "لا يمكن إعادة إرسال هذه الرسالة. انسخ النص إلى المسودة إن أردت إرسالها من جديد.",
   not_abandonable: "لم تعد هذه الرسالة بحاجة إلى قرار.",
+  not_supported: "هذا الإصدار لا يفتح الرسالة مباشرة؛ تُقرأ الرسائل السابقة.",
   unresolved_sends: "في المحادثة الأساسية رسالة لم يتأكد وصولها بعد. راجعها أولًا ثم أعد الضبط.",
   not_started: "هذه المحادثة لم تبدأ بعد؛ أرسل أول رسالة ثم غيّر الإعداد.",
   use_legacy_reset: "إعادة ضبط المحادثة الأساسية من قائمتها فقط.",
@@ -228,11 +229,11 @@ export function createThreadsClient(fetchImpl: Fetch = (...a) => fetch(...a)) {
     },
     stop: async (tid: string, runId: string) => obj(await call(`/${tid}/runs/${runId}/stop`, post({}))).aborted === true,
     /** `opts` as a string is `before` (the older cursor). B6: `around` asks for the window of a message (a search hit). */
-    history: async (tid: string, opts?: string | HistoryOpts | null): Promise<{ messages: BashtMessage[]; earlier: string | null }> => {
+    history: async (tid: string, opts?: string | HistoryOpts | null): Promise<{ messages: BashtMessage[]; earlier: string | null; later?: string | null; found?: boolean }> => {
       const o = typeof opts === "string" ? { before: opts } : opts ?? {};
       const q = o.before ? `?before=${encodeURIComponent(o.before)}` : o.around ? `?around=${encodeURIComponent(o.around)}` : "";
       const j = obj(await call(`/${tid}/history${q}`));
-      return { messages: Array.isArray(j.messages) ? (j.messages as BashtMessage[]) : [], earlier: str(j.earlier, 210) };
+      return { messages: Array.isArray(j.messages) ? (j.messages as BashtMessage[]) : [], earlier: str(j.earlier, 210), later: str(j.later, 100), found: j.found !== false };
     },
     state: async (tids: string[]): Promise<Record<string, ThreadEngineState>> => {
       const j = obj(obj(await call(`/state?tids=${tids.join(",")}`)).threads);

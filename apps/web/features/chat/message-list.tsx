@@ -14,7 +14,7 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import Icon from "@/components/icon";
 import { anchorCorrection, countNew, prependedCount, focusKey, focusTarget, isAtBottom, jumpBehavior, jumpVisible, newFocusScroll, nextScroll, pickAnchor, positions, type Anchor } from "@/lib/chat-scroll";
-import { EarlierButton } from "./chat-extras";
+import { EarlierButton, LaterButton } from "./chat-extras";
 
 export type MessageListHandle = { toBottom: () => void };
 export type MessageListProps = {
@@ -27,6 +27,11 @@ export type MessageListProps = {
   /** A search hit to scroll to once (B1). */
   focusId: string | null; focusReq: number;
   hasEarlier: boolean; loadingOlder: boolean; onLoadEarlier: () => void;
+  /** E2: a search window with rows BELOW it still to read (`later`): they load by themselves near the bottom (no jump to the end, no
+   *  «new» count), a failure stops the automatic reads and the button below the log tries again; «أحدث الرسائل» then leaves the window. */
+  hasLater?: boolean; loadingLater?: boolean; laterFailed?: boolean; onLoadLater?: () => void; onLatest?: () => void;
+  /** A search window is on screen: rows landing at its end are not «new» (they were always there). */
+  windowed?: boolean;
   /** What the hidden status region says (a reply started / ended …). */
   announce: string;
   children: ReactNode;
@@ -34,10 +39,15 @@ export type MessageListProps = {
 
 const reduced = () => typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-const MessageList = forwardRef<MessageListHandle, MessageListProps>(function MessageList({ listKey, rows, ready, focusId, focusReq, hasEarlier, loadingOlder, onLoadEarlier, announce, children }, ref) {
+const MessageList = forwardRef<MessageListHandle, MessageListProps>(function MessageList({ listKey, rows, ready, focusId, focusReq, hasEarlier, loadingOlder, onLoadEarlier, hasLater = false, loadingLater = false, laterFailed = false, onLoadLater, onLatest, windowed = false, announce, children }, ref) {
   const log = useRef<HTMLDivElement>(null);
   const inner = useRef<HTMLDivElement>(null);
   const top = useRef<HTMLDivElement>(null);
+  const bottom = useRef<HTMLDivElement>(null);
+  const hasLaterRef = useRef(hasLater);
+  hasLaterRef.current = hasLater;
+  const windowedRef = useRef(windowed);
+  windowedRef.current = windowed;
   const stick = useRef(true);
   const anchor = useRef<Anchor | null>(null);
   const keyRef = useRef(listKey);
@@ -129,7 +139,7 @@ const MessageList = forwardRef<MessageListHandle, MessageListProps>(function Mes
     // stay first while an older ENGINE page lands below it, and that page was then counted as «new»
     const ids = [...(log.current?.querySelectorAll<HTMLElement>('article[id^="m-"]') ?? [])].map((a) => a.id);
     const before = prependedCount(ids, firstId.current); // an older page landed above: not «new»
-    setNewRows((n) => countNew(n, rowsRef.current, rows, stick.current, before));
+    setNewRows((n) => (windowedRef.current ? 0 : countNew(n, rowsRef.current, rows, stick.current, before)));
     rowsRef.current = rows;
     firstId.current = ids[0] ?? null;
   }, [rows]);
@@ -154,13 +164,24 @@ const MessageList = forwardRef<MessageListHandle, MessageListProps>(function Mes
     return () => io.disconnect();
   }, [hasEarlier, ready, loadingOlder, onLoadEarlier]);
 
+  // E2: rows below a search window load by themselves near the bottom (the same margin as the top). The log never FOLLOWS them (stick is
+  // off while some are still to come), so the reading position stays put; a failed read is not retried by itself (laterFailed)
+  useEffect(() => {
+    const el = bottom.current, root = log.current;
+    if (!el || !root || typeof IntersectionObserver === "undefined" || !hasLater || laterFailed || !onLoadLater) return;
+    const io = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting) && ready && !loadingLater && !restore.current) onLoadLater(); },
+      { root, rootMargin: "0px 0px 600px 0px" });
+    io.observe(el);
+    return () => io.disconnect();
+  }, [hasLater, laterFailed, ready, loadingLater, onLoadLater, rows]);
+
   const onScroll = () => {
     const el = log.current; if (!el) return;
     // while a conversation is being put back where it was read, scroll events come from the switch itself (rows swapping, the
     // browser clamping): they must not overwrite the remembered position
     if (restore.current) return;
     const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
-    stick.current = isAtBottom(el.scrollHeight, el.scrollTop, el.clientHeight);
+    stick.current = isAtBottom(el.scrollHeight, el.scrollTop, el.clientHeight) && !hasLaterRef.current; // not «at the end» while rows below are still to come
     const wasUp = userUp.current;
     if (!stick.current) userUp.current = true;
     // Codex P2: a conversation that opened with the top already within the margin (a position restored near the top) got its only
@@ -174,6 +195,7 @@ const MessageList = forwardRef<MessageListHandle, MessageListProps>(function Mes
 
   const goLatest = () => {
     const el = log.current; if (!el) return;
+    if (hasLaterRef.current && onLatest) { onLatest(); return; } // a search window with rows below: the newest message is not in it — leave it
     const n = newRows;
     toBottom(jumpBehavior(el.scrollHeight - el.scrollTop - el.clientHeight, el.clientHeight, reduced()));
     if (n) setSaid(n === 1 ? "رسالة جديدة واحدة" : `${n} رسائل جديدة`);
@@ -185,6 +207,8 @@ const MessageList = forwardRef<MessageListHandle, MessageListProps>(function Mes
         <div ref={top} className="log-top" aria-hidden="true" />
         {hasEarlier && ready && <EarlierButton onClick={onLoadEarlier} busy={loadingOlder} />}
         <div ref={inner} className="log-inner">{children}</div>
+        {hasLater && ready && <LaterButton onClick={() => onLoadLater?.()} busy={loadingLater} failed={laterFailed} />}
+        <div ref={bottom} className="log-bottom" aria-hidden="true" />
       </div>
       <div className="jump-dock">
         {jump && (

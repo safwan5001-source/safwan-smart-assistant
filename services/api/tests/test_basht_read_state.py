@@ -185,7 +185,7 @@ def status(client) -> dict:
 
 
 def test_capabilities_show_read_state_only_with_its_flag(client, threads_env, monkeypatch):
-    assert status(client)["capabilities"] == {"search_v2": False, "sync_v1": False, "read_state": False}
+    assert status(client)["capabilities"] == {"search_v2": False, "sync_v1": False, "read_state": False, "history_around": False}
     monkeypatch.setenv("BASHT_READ_STATE", "on")
     assert status(client)["capabilities"]["read_state"] is True
     monkeypatch.setenv("BASHT_THREADS", "off")
@@ -196,10 +196,10 @@ def test_sync_and_search_capabilities_need_their_flag_and_the_engine(client, thr
     from app import basht_chat as bc
     monkeypatch.setenv("BASHT_SYNC", "on")
     monkeypatch.setenv("BASHT_SEARCH_V2", "on")
-    assert status(client)["capabilities"] == {"search_v2": False, "sync_v1": True, "read_state": False}  # engine lacks search.scope.v2
+    assert status(client)["capabilities"] == {"search_v2": False, "sync_v1": True, "read_state": False, "history_around": False}  # engine lacks search.scope.v2
     threads_env.features = [*ALL_FEATURES, "search.scope.v2"]
     bc.reset_limits()
-    assert status(client)["capabilities"] == {"search_v2": True, "sync_v1": True, "read_state": False}
+    assert status(client)["capabilities"] == {"search_v2": True, "sync_v1": True, "read_state": False, "history_around": False}
     monkeypatch.delenv("BASHT_SEARCH_V2")
     assert status(client)["capabilities"]["search_v2"] is False  # the engine has it, the flag is off
     threads_env.features = [f for f in ALL_FEATURES if f != "events.thread.v1"]
