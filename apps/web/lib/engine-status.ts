@@ -22,6 +22,16 @@ export const KNOWN_FEATURES = ["voice.speak.v2", "voice.transcribe.v1", "voice.s
 export const THREAD_FEATURES = ["sessions.multi.v1", "send.ws.v1"] as const;
 export const threadsSupported = (s: { reachable: boolean; features: readonly string[] } | null | undefined): boolean =>
   !!s && s.reachable && THREAD_FEATURES.every((f) => s.features.includes(f));
+/**
+ * B6: what the API offers on top of the engine (its /status `capabilities`, present only when the requirement holds AND its flag is on:
+ * BASHT_SEARCH_V2 / BASHT_SYNC / BASHT_READ_STATE). Absent = off: the app behaves exactly as before B6.
+ */
+export const CAPABILITY_KEYS = ["search_v2", "sync_v1", "read_state"] as const;
+export type CapabilityKey = (typeof CAPABILITY_KEYS)[number];
+export type Capabilities = Partial<Record<CapabilityKey, true>>;
+/** The three B6 switches as booleans (all false while the status is unknown or older). */
+export const b6Caps = (s: { capabilities?: Capabilities } | null | undefined) =>
+  ({ searchV2: s?.capabilities?.search_v2 === true, syncV1: s?.capabilities?.sync_v1 === true, readState: s?.capabilities?.read_state === true });
 export const ATTACHMENT_KEYS = ["maxImages", "maxImageBytes", "maxTotalImageBytes", "maxFileBytes", "maxInlineBytes"] as const;
 export type AttachmentKey = (typeof ATTACHMENT_KEYS)[number];
 /** Spoken-voice failure tokens (the shared voice contract; lib/basht-client.ts VOICE_REASONS must equal this list, a test checks it). */
@@ -59,6 +69,8 @@ export type EngineStatus = {
   /** B4 (the API passes these only with its flag on): the write link's permission profile (D-B4-10) and the thread block —
    *  the write link's state and whether the D-B4-9 resume guard is configured (null = the engine could not tell). */
   writeLinkProfile?: "A" | "B";
+  /** B6: the API's search / sync / read-state capabilities (only the ones that are on). */
+  capabilities?: Capabilities;
   threads?: { writeLink?: LinkState; resumeGuard?: { configured: boolean | null } };
 };
 
@@ -125,6 +137,12 @@ export function parseEngineStatus(j: unknown): EngineStatus {
   const sg = obj(o.signing);
   if (sg) out.signing = { mode: oneOf(SIGNING_MODES, sg.mode) ?? "unknown", active: typeof sg.active === "boolean" ? sg.active : null };
   if (o.writeLinkProfile === "A" || o.writeLinkProfile === "B") out.writeLinkProfile = o.writeLinkProfile;
+  const cap = obj(o.capabilities);
+  if (cap) {
+    const c: Capabilities = {};
+    for (const k of CAPABILITY_KEYS) if (cap[k] === true) c[k] = true; // only an explicit `true` turns a capability on
+    if (Object.keys(c).length) out.capabilities = c;
+  }
   const th = obj(o.threads);
   if (th) {
     const t: NonNullable<EngineStatus["threads"]> = {};
@@ -158,6 +176,7 @@ export function engineStatusWire(s: EngineStatus): Record<string, unknown> {
     ...(s.runs ? { runs: { active: s.runs.active, total: s.runs.total, approvalsPending: s.runs.approvalsPending, complete: s.runs.complete } } : {}),
     ...(s.signing.mode !== "unknown" || s.signing.active !== null ? { signing: { ...(s.signing.mode !== "unknown" ? { mode: s.signing.mode } : {}), ...(s.signing.active !== null ? { active: s.signing.active } : {}) } } : {}),
     ...(s.writeLinkProfile ? { writeLinkProfile: s.writeLinkProfile } : {}),
+    ...(s.capabilities ? { capabilities: s.capabilities } : {}),
     ...(s.threads ? { threads: s.threads } : {}),
   };
 }

@@ -16,6 +16,9 @@
 // `rich: true` (B5, the chat-ui tests): a catalog of several providers with thinking levels and fast mode, per-conversation settings
 // that the reads reflect (model / thinking / fast, as the engine does), and history paged by `limit` + an `earlier` cursor.
 // `eng.seed(tid, rows)` puts rows into a conversation's history (test data). The defaults (no `rich`) are unchanged.
+// B6: `/events` is a real LONG POLL (honours `after` and `wait`, wakes when `eng.emit(type, thread)` adds a record); `eng.restartFeed(epoch)`
+// starts a new ring (a new `epoch`, ids from 1); `extraSessions: true` adds the owner's READABLE conversations (BASHT's main session and
+// the direct WhatsApp chat, plus a WhatsApp GROUP that must never be offered) with history by key incl. `around` — `eng.seedKey(key, rows)`.
 import { createServer } from "node:https";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -28,7 +31,11 @@ const FEATURES = ["voice.speak.v2", "voice.transcribe.v1", "voice.status.v1", "s
   "runs.runId.v1", "errorCode.rate_limited.v1", "sessions.multi.v1", "send.ws.v1", "events.thread.v1"];
 const TID = /^(?:legacy|[0-9a-f]{32})$/;
 
-export async function startFakeEngine({ certDir, token, threads = true, replyMs = 1200, rich = false }) {
+export const MAIN_KEY = "agent:main:main";
+export const WA_OWNER_KEY = "agent:main:whatsapp:direct:+966500000000";
+export const WA_GROUP_KEY = "agent:main:whatsapp:group:120363000000000000@g.us";
+
+export async function startFakeEngine({ certDir, token, threads = true, replyMs = 1200, rich = false, extraSessions = false }) {
   execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", join(certDir, "engine-key.pem"), "-out", join(certDir, "engine-cert.pem"),
     "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"], { stdio: "ignore" });
   const state = {
@@ -39,7 +46,16 @@ export async function startFakeEngine({ certDir, token, threads = true, replyMs 
     approvals: [],      // bridge-shaped pending approvals
     events: [],
     seq: 0,
+    evSeq: 1000,          // B6: the feed's record ids (a new ring restarts them)
+    epoch: "abcdef01",    // B6: the feed's epoch (changes when the engine restarts)
+    waiters: new Set(),   // B6: long polls waiting for a record
+    keyRows: new Map(),   // B6: rows of the owner's readable conversations by engine key (main, WhatsApp)
   };
+  const wake = () => { for (const w of [...state.waiters]) w(); };
+  /** B6: one record into the feed; wakes the long polls. */
+  const emit = (type, thread = null, extra = {}) => { const e = { id: ++state.evSeq, type, at: Date.now(), session: "app", seen: false, ...(thread ? { thread } : {}), ...extra }; state.events.push(e); wake(); return e; };
+  /** B6: the engine restarted: a new ring (new epoch, ids start over). */
+  const restartFeed = (epoch) => { state.epoch = epoch; state.events = []; state.evSeq = 0; wake(); };
   const thread = (tid) => { if (!state.threads.has(tid)) state.threads.set(tid, { rows: [], archived: false, started: false, lastActivityAt: null, settings: { model: null, thinking: null, fast: null } }); return state.threads.get(tid); };
   const rowId = () => `row${String(++state.seq).padStart(6, "0")}`;
   const busyIn = () => { for (const r of state.runs.values()) if (r.status === "running") return r.tid; return null; };
@@ -63,7 +79,7 @@ export async function startFakeEngine({ certDir, token, threads = true, replyMs 
       const st = t.settings;
       t.rows.push({ id: rowId(), role: "assistant", text: reply, at: Date.now(), media: [], runId: k, ...(rich ? splitModel(st.model ?? RICH_DEFAULT) : { provider: "mock", model: "echo" }) });
       t.lastActivityAt = Date.now();
-      state.events.push({ id: 1000 + state.events.length, type: "chat.final", at: Date.now(), session: "app", seen: false, thread: tid });
+      emit("chat.final", tid);
     }, ms);
     return run;
   };
@@ -101,20 +117,53 @@ export async function startFakeEngine({ certDir, token, threads = true, replyMs 
     return { messages: rows.slice(start, end), earlier: start > 0 ? `before${String(start).padStart(6, "0")}` : null };
   };
 
+  /** B6: history of a readable conversation by key: the newest `limit` rows, a window `around` one id, or the page before a cursor. */
+  const keyPage = (rows, q) => {
+    const limit = Math.max(1, Math.min(100, Number(q.get("limit")) || 50));
+    const around = q.get("around"), before = /^before(\d{6})$/.exec(q.get("before") ?? "");
+    let start, end;
+    if (around) {
+      const i = rows.findIndex((r) => r.id === around);
+      if (i < 0) return { messages: [], hasMore: false, nextOffset: null, earlier: null };
+      start = Math.max(0, i - 10); end = Math.min(rows.length, i + 11);
+    } else { end = before ? Number(before[1]) : rows.length; start = Math.max(0, end - limit); }
+    return { messages: rows.slice(start, end), hasMore: start > 0, nextOffset: null, earlier: start > 0 ? `before${String(start).padStart(6, "0")}` : null };
+  };
+
   const routes = [
     ["GET", /^\/healthz$/, () => [200, { ok: true, gateway: "ready" }]],
     ["GET", /^\/app\/v1\/status$/, () => [200, { ok: true, engine: { version: "2026.11.1" }, wrapper: { commit: "abc1234" }, features: state.features,
       attachments: { maxImages: 8, maxImageBytes: 6291456 }, link: { state: "up", pendingApprovals: state.approvals.length }, voice: { speak: "unconfigured", reason: "no_tts_config" },
       runs: { active: busyIn() ? 1 : 0, total: busyIn() ? 1 : 0, approvalsPending: state.approvals.length, complete: true }, signing: { mode: "off", active: false }, writeLinkProfile: "A" }]],
-    ["GET", /^\/app\/v1\/sessions$/, () => [200, { sessions: [{ key: "agent:main:app:owner", label: "التطبيق", channel: "app", updatedAt: Date.now(), writable: true }] }]],
+    ["GET", /^\/app\/v1\/sessions$/, () => [200, { sessions: [{ key: "agent:main:app:owner", label: "التطبيق", channel: "app", updatedAt: Date.now(), writable: true },
+      ...(extraSessions ? [{ key: MAIN_KEY, label: "الرئيسية", channel: "main", updatedAt: Date.now() - 5000, writable: false },
+        { key: WA_OWNER_KEY, label: "واتساب", channel: "whatsapp", updatedAt: Date.now() - 4000, writable: false },
+        { key: WA_GROUP_KEY, label: "مجموعة العمل", channel: "whatsapp", updatedAt: Date.now() - 1000, writable: false }] : [])] }]],
     ["GET", /^\/app\/v1\/approvals$/, () => [200, { approvals: state.approvals, partial: false, link: { state: "up", since: Date.now() } }]],
     ["GET", /^\/app\/v1\/approvals\/history/, () => [200, { items: [] }]],
     ["POST", /^\/app\/v1\/approvals\/([^/]+)$/, (m, b) => { const a = state.approvals.find((x) => x.id === decodeURIComponent(m[1])); state.approvals = state.approvals.filter((x) => x !== a);
       return a ? [200, { applied: true, approval: { id: a.id, kind: a.kind, decision: b?.decision, status: "resolved", session: "app" } }] : [404, { ok: false, error: "not_found" }]; }],
-    ["GET", /^\/app\/v1\/events/, () => [200, { events: state.events, epoch: "abcdef01", latest: state.events.length ? state.events.at(-1).id : 0, link: { state: "up" } }]],
+    ["GET", /^\/app\/v1\/events/, async (_m, _b, req, res) => {
+      const q = new URL(req.url, "https://x").searchParams;
+      const after = Number(q.get("after")) || 0, wait = Math.min(Number(q.get("wait")) || 0, 25);
+      const view = () => ({ events: state.events.filter((e) => e.id > after).slice(0, 200), epoch: state.epoch, latest: state.events.length ? state.events.at(-1).id : 0, link: { state: "up" } });
+      if (view().events.length || !wait) return [200, view()];
+      await new Promise((resolve) => {
+        const done = () => { clearTimeout(t); state.waiters.delete(done); res.off("close", done); resolve(); };
+        const t = setTimeout(done, wait * 1000);
+        state.waiters.add(done);
+        res.on("close", done); // (the RESPONSE closes when the caller goes away; the request's own 'close' fires as soon as it was read)
+      });
+      return [200, view()];
+    }],
     ["GET", /^\/app\/v1\/models$/, () => [200, rich ? { models: RICH_MODELS, fetchedAt: Date.now() } : { models: [{ id: "mock/echo", name: "Echo", provider: "mock", providerName: "Mock", available: true, contextWindow: 8000, reasoning: false, input: ["text", "image"], selectable: true }], fetchedAt: Date.now() }]],
     ["GET", /^\/app\/v1\/model$/, () => [200, { model: { id: "mock/echo", provider: "mock", source: "default" }, thinking: { level: null, default: null, levels: [] }, fast: { supported: false, enabled: null } }]],
-    ["GET", /^\/app\/v1\/history\?/, () => [200, { messages: thread("legacy").rows, hasMore: false, nextOffset: null, earlier: null }]],
+    ["GET", /^\/app\/v1\/history\?/, (_m, _b, req) => {
+      const q = new URL(req.url, "https://x").searchParams;
+      const key = q.get("key") ?? "";
+      if (state.keyRows.has(key)) return [200, keyPage(state.keyRows.get(key), q)];
+      return [200, { messages: thread("legacy").rows, hasMore: false, nextOffset: null, earlier: null }];
+    }],
     // ── B4 threads ──
     ["POST", /^\/app\/v1\/threads\/([^/]+)\/send$/, (m, b, req) => {
       const tid = m[1], k = b?.clientMsgId, message = typeof b?.message === "string" ? b.message : "";
@@ -172,7 +221,7 @@ export async function startFakeEngine({ certDir, token, threads = true, replyMs 
       for (const [method, rx, h] of routes) {
         const m = rx.exec(path);
         if (method !== req.method || !m) continue;
-        const out = h(m, body, req);
+        const out = await h(m, body, req, res);
         if (out === null) return; // the connection was dropped on purpose
         if (/\/send$/.test(path) && /#hold/.test(body?.message ?? "")) await new Promise((r) => setTimeout(r, 8000));
         res.writeHead(out[0], { "content-type": "application/json" });
@@ -186,7 +235,9 @@ export async function startFakeEngine({ certDir, token, threads = true, replyMs 
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const port = server.address().port;
   /** Test data: rows put straight into a conversation's history (oldest first). Marks the conversation started. */
+  /** B6: rows of a readable conversation (main, WhatsApp) by engine key, oldest first. */
+  const seedKey = (key, rows) => { state.keyRows.set(key, rows.map((r) => ({ id: rowId(), media: [], ...r }))); };
   const seed = (tid, rows) => { const t = thread(tid); t.started = true; for (const r of rows) t.rows.push({ id: rowId(), media: [], ...r }); t.lastActivityAt = Date.now(); };
-  return { url: `https://localhost:${port}`, caFile: join(certDir, "engine-cert.pem"), state, thread, seed, sendCalls, boot: BOOT,
+  return { url: `https://localhost:${port}`, caFile: join(certDir, "engine-cert.pem"), state, thread, seed, seedKey, emit, restartFeed, sendCalls, boot: BOOT,
     stop: () => new Promise((r) => { server.closeAllConnections(); server.close(() => r()); }) };
 }

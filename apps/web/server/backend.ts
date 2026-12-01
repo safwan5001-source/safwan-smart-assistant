@@ -65,6 +65,8 @@ export type CallOptions = {
   /** Raw bytes instead of a JSON body (a BASHT voice note): sent as-is with its own content type, signed over the same bytes. */
   rawBody?: { bytes: Uint8Array; type: string };
   timeoutMs?: number; maxBytes?: number; env?: Env; fetchImpl?: typeof fetch; now?: () => number;
+  /** B6: the caller's own abort (a browser that went away during a long poll): the upstream request is torn down at once. */
+  signal?: AbortSignal;
 };
 /** Content types a raw body may carry (the voice note's MIME type, no parameters). */
 const RAW_TYPE = /^audio\/[a-z0-9.+-]{1,40}$/;
@@ -84,6 +86,8 @@ export async function callBackend(opts: CallOptions): Promise<BackendResult> {
     ...signedHeaders(cfg.secret, { method, target, body, account: opts.account, now: opts.now }) };
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), opts.timeoutMs ?? 3000);
+  const onAbort = () => ctl.abort();
+  if (opts.signal?.aborted) ctl.abort(); else opts.signal?.addEventListener("abort", onAbort, { once: true });
   try {
     const res = await (opts.fetchImpl ?? fetch)(url, { method, headers, body: body.length ? (body as BodyInit) : undefined, redirect: "manual", cache: "no-store", signal: ctl.signal });
     if (res.status >= 300 && res.status < 400) { await discard(res); return { kind: "rejected", status: res.status }; }
@@ -96,6 +100,7 @@ export async function callBackend(opts: CallOptions): Promise<BackendResult> {
     return { kind: "unreachable" };
   } finally {
     clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", onAbort);
     ctl.abort(); // no-op once the body is fully read; otherwise tears down whatever is still streaming
   }
 }

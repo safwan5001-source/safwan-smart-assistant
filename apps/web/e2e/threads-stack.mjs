@@ -26,8 +26,9 @@ async function waitHttp(url, label, ms = 60_000) {
   throw new Error(`${label} did not start`);
 }
 
-/** `rich` (B5): the fake engine's rich mode (fake-engine.mjs). `webEnv`: extra environment for `next start` (non-secret). */
-export async function startThreadsStack({ dsn, threads = true, apiThreads = true, rich = false, webEnv: extraWebEnv = {} }) {
+/** `rich` (B5): the fake engine's rich mode (fake-engine.mjs). `b6` (B6): the readable conversations in the fake engine + the B6 API test double
+ *  (b6-shim.mjs: capabilities, unread, search v2) between the BFF and the real API. `webEnv`: extra environment for `next start` (non-secret). */
+export async function startThreadsStack({ dsn, threads = true, apiThreads = true, rich = false, b6 = false, webEnv: extraWebEnv = {} }) {
   if (!existsSync(join(here, "..", ".next", "BUILD_ID"))) throw new Error("run `pnpm build:web` first");
   const py = process.env.PYTHON ?? join(root, "services", "api", ".venv", "bin", "python");
   const children = [], cleanups = [];
@@ -51,7 +52,7 @@ export async function startThreadsStack({ dsn, threads = true, apiThreads = true
 
   // ── the fake engine ──
   const TOKEN = secret(), SERVICE_SECRET = secret(), OWNER_CODE = secret() + "-Owner-Code-0123456789";
-  const engine = await startFakeEngine({ certDir: tmp, token: TOKEN, threads, rich });
+  const engine = await startFakeEngine({ certDir: tmp, token: TOKEN, threads, rich, extraSessions: b6 });
   cleanups.push(() => engine.stop());
 
   // ── API: development mode (memory nonce store), runtime role, owner login, flag on; no proxy variables at all ──
@@ -72,9 +73,17 @@ export async function startThreadsStack({ dsn, threads = true, apiThreads = true
     await waitHttp(`${api}/health`, "API (restarted)");
   };
 
+  // ── B6: the test double of the API's new routes sits in front of the real API ──
+  let shim = null;
+  if (b6) {
+    const { startB6Shim } = await import("./b6-shim.mjs");
+    shim = await startB6Shim({ api, engine });
+    cleanups.push(() => shim.stop());
+  }
+
   // ── web (BFF): next start, unified owner login on ──
   const webPort = await freePort();
-  const webEnv = { PATH: process.env.PATH, HOME: process.env.HOME, BACKEND_URL: api, SERVICE_AUTH_SECRET: SERVICE_SECRET, OWNER_AUTH: "on", HEALTH_CACHE_MS: "0", ...extraWebEnv };
+  const webEnv = { PATH: process.env.PATH, HOME: process.env.HOME, BACKEND_URL: shim ? shim.url : api, SERVICE_AUTH_SECRET: SERVICE_SECRET, OWNER_AUTH: "on", HEALTH_CACHE_MS: "0", ...extraWebEnv };
   start("web", join(root, "apps", "web", "node_modules", ".bin", "next"), ["start", "-p", String(webPort), "-H", "127.0.0.1"], { cwd: join(root, "apps", "web"), env: webEnv });
   const web = `http://127.0.0.1:${webPort}`;
   await waitHttp(`${web}/api/health`, "web");
@@ -91,5 +100,5 @@ export async function startThreadsStack({ dsn, threads = true, apiThreads = true
     await tick(300);
     for (const f of cleanups.reverse()) { try { await f(); } catch { /* best effort */ } }
   };
-  return { web, api, engine, login, sql, restartApi, ownerCode: OWNER_CODE, logs: () => Object.fromEntries(children.map((c) => [c.label, c.logOf().slice(-4000)])), stop };
+  return { web, api, engine, shim, login, sql, restartApi, ownerCode: OWNER_CODE, logs: () => Object.fromEntries(children.map((c) => [c.label, c.logOf().slice(-4000)])), stop };
 }

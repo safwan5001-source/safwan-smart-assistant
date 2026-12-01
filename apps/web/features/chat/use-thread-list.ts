@@ -15,7 +15,13 @@ const FOCUS_MIN_MS = 1500;
 export const RECHECK_MS = 60_000;
 export type ThreadListApi = ReturnType<typeof useThreadList>;
 
-export function useThreadList(enabled: boolean, client: ThreadsClient = threadsClient) {
+/**
+ * `unreadOn` (B6-4, the `read_state` capability): the API says which conversations have activity the owner has not read (`unread`).
+ * Opening one clears it at once on screen (optimistic), then `threads/read` confirms it; the mark is monotonic — it only ever moves
+ * forward, a stale answer is ignored, and activity that arrives AFTER the mark shows as unread again. Without the capability nothing
+ * here changes: no dot, no call.
+ */
+export function useThreadList(enabled: boolean, client: ThreadsClient = threadsClient, unreadOn = false) {
   const [tab, setTab] = useState<ThreadTab>("active");
   const [lists, setLists] = useState<Record<ThreadTab, BashtThread[] | null>>({ active: null, archived: null, hidden: null });
   const [cursors, setCursors] = useState<Record<ThreadTab, string | null>>({ active: null, archived: null, hidden: null });
@@ -25,6 +31,10 @@ export function useThreadList(enabled: boolean, client: ThreadsClient = threadsC
   const [busy, setBusy] = useState(false);
   const gens = useRef<Record<ThreadTab, number>>({ active: 0, archived: 0, hidden: 0 });
   const lastRead = useRef(0);
+  /** B6-4: per conversation, the activity time (the API's own clock) that had been seen when the owner opened it. Monotonic. */
+  const [seen, setSeen] = useState<Record<string, number>>({});
+  const seenRef = useRef<Record<string, number>>({});
+  const readSeq = useRef<Record<string, number>>({});
 
   const readState = useCallback(async (threads: BashtThread[]) => {
     const tids = threads.slice(0, 100).map((t) => t.tid);
@@ -98,8 +108,30 @@ export function useThreadList(enabled: boolean, client: ThreadsClient = threadsC
     return r;
   }), [act, client]);
   const markRead = useCallback((t: BashtThread) => { void client.patch(t.tid, { read: true }).catch(() => {}); }, [client]);
+  /** Is there activity in `t` the owner has not seen? (the server's word, minus what this device already marked read) */
+  const isUnread = useCallback((t: BashtThread) => unreadOn && t.unread === true && (t.lastActivityAt ?? 0) > (seen[t.tid] ?? -1), [unreadOn, seen]);
+  /**
+   * Marks a conversation read: optimistic at once, then `threads/read`. A failed call takes the mark back ONLY if no newer mark of the
+   * same conversation was made meanwhile (a stale answer never undoes a newer one). The server never moves a mark backwards either.
+   */
+  const markReadNow = useCallback((t: BashtThread) => {
+    if (!unreadOn) return;
+    const activity = t.lastActivityAt ?? 0;
+    if (!t.unread || (seenRef.current[t.tid] ?? -1) >= activity) return; // nothing new to mark
+    const prev = seenRef.current[t.tid];
+    const seq = (readSeq.current[t.tid] ?? 0) + 1;
+    readSeq.current[t.tid] = seq;
+    seenRef.current = { ...seenRef.current, [t.tid]: activity };
+    setSeen(seenRef.current);
+    client.read(t.tid).catch(() => {
+      if (readSeq.current[t.tid] !== seq) return; // a newer mark exists: this failure is stale
+      const next = { ...seenRef.current };
+      if (prev === undefined) delete next[t.tid]; else next[t.tid] = prev;
+      seenRef.current = next; setSeen(next);
+    });
+  }, [client, unreadOn]);
   const pinnedCount = (lists.active ?? []).filter((t) => t.pinned).length;
 
   return { tab, setTab, lists, engine, available, error, busy, byTid, reload, refreshAll, more: (w: ThreadTab) => reload(w, true), hasMore: (w: ThreadTab) => cursors[w] !== null,
-    create, rename, pin, archive, hide, restoreEngine, markRead, pinnedCount };
+    create, rename, pin, archive, hide, restoreEngine, markRead, pinnedCount, isUnread, markReadNow, unreadOn };
 }

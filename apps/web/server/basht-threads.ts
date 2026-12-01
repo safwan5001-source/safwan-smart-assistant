@@ -74,7 +74,9 @@ export function threadView(v: unknown): Record<string, unknown> | null {
   if (!tid) return null;
   return { tid, legacy: tid === "legacy", title: text(t.title, 200), titleSource: t.title_source === "owner" || t.title_source === "auto" ? t.title_source : "default",
     pinned: t.pinned === true, pinnedAt: num(t.pinned_at), archived: t.archived === true, archivedAt: num(t.archived_at), hidden: t.hidden === true,
-    hiddenAt: num(t.hidden_at), lastActivityAt: num(t.last_activity_at), lastReadAt: num(t.last_read_at), createdAt: num(t.created_at), version: num(t.version) ?? 1 };
+    hiddenAt: num(t.hidden_at), lastActivityAt: num(t.last_activity_at), lastReadAt: num(t.last_read_at), createdAt: num(t.created_at), version: num(t.version) ?? 1,
+    // B6-4 (the API's read_state): present only when the API says it; an older API has no such field and the row is exactly as before
+    ...(typeof t.unread === "boolean" ? { unread: t.unread } : {}) };
 }
 export function sendView(v: unknown): Record<string, unknown> | null {
   const s = obj(v);
@@ -126,6 +128,24 @@ const settingsView = (v: unknown) => {
       levels: (Array.isArray(th.levels) ? th.levels : []).filter((x): x is string => typeof x === "string" && LEVEL.test(x)).slice(0, 16) },
     fast: { enabled: typeof f.enabled === "boolean" ? f.enabled : null } };
 };
+
+/** B6: the sources a global search may ask for (the API/engine decide what each one means; never a key from the browser). */
+const SOURCES = new Set(["app", "main", "whatsapp_owner"]);
+/** Search hits in the fixed shape the browser reads. A hit that does not fit the contract is DROPPED (an `app` hit needs a tid, the
+ *  others have none; a source outside the three is never shown), so nothing out of scope can reach the screen even from a newer API. */
+export function searchHits(v: unknown): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  for (const raw of Array.isArray(v) ? v : []) {
+    const r = obj(raw);
+    const source = typeof r.source === "string" && SOURCES.has(r.source) ? r.source : r.source === undefined ? "app" : null; // an API from before B6: app only
+    if (!source || typeof r.message_id !== "string" || !MSG.test(r.message_id)) continue;
+    if (source === "app" ? !tidOr(r.tid) : r.tid !== null && r.tid !== undefined) continue;
+    out.push({ source, tid: source === "app" ? r.tid : null, messageId: r.message_id, role: r.role === "assistant" ? "assistant" : "user", at: num(r.at) ?? 0, snippet: text(r.snippet, 400) });
+  }
+  return out.slice(0, 25);
+}
+/** The pre-B6 hit shape (tid, messageId, role, at, snippet): app hits only. */
+const legacyHits = (v: unknown) => searchHits(v).filter((h) => h.source === "app").map(({ source: _s, ...h }) => h);
 
 export type ThreadsCtx = {
   deps: Deps & { fetchImpl?: typeof fetch };
@@ -242,12 +262,39 @@ export async function handleBashtThreads(req: Request, route: string, ctx: Threa
     // the account's unsettled sends in its visible conversations (a read; the API keeps no text)
     return api("sends/pending", { limit: 100 }, (j) => ok({ sends: (Array.isArray(j.sends) ? j.sends : []).map(sendView).filter(Boolean) }));
   }
-  if (parts.length === 1 && parts[0] === "search" && req.method === "GET") {
-    const q = (new URL(req.url).searchParams.get("q") ?? "").trim();
+  if (parts.length === 1 && parts[0] === "search" && (req.method === "POST" || req.method === "GET")) {
+    // B6 (review m-d): the query travels in the BODY. The GET ?q= form is a COMPATIBILITY SHIM for a page cached before this release
+    // (old scripts only ask {q}; the answer keeps their shape: app hits with a tid). The new client never sends it. Removed one release
+    // after the cache of the previous script is gone. Neither form logs the query, and nothing but fixed fields leaves this function.
+    const legacy = req.method === "GET";
+    const data = legacy ? { q: new URL(req.url).searchParams.get("q") } : await ctx.readJsonCapped(req, 8192);
+    if (!data) return err("bad_request", 400);
+    const q = (typeof data.q === "string" ? data.q : "").trim();
     if (!q || q.length > 200) return err("bad_request", 400);
-    return api("search", { q }, (j) => ok({ results: (Array.isArray(j.results) ? j.results : []).map(obj).filter((r) => tidOr(r.tid) && typeof r.message_id === "string" && MSG.test(r.message_id))
-      .map((r) => ({ tid: r.tid, messageId: r.message_id, role: r.role === "assistant" ? "assistant" : "user", at: num(r.at) ?? 0, snippet: text(r.snippet, 300) })),
-      truncated: j.truncated === true }), { timeoutMs: 35_000 });
+    const body: Record<string, unknown> = { q };
+    if (!legacy) {
+      const sources = data.sources;
+      if (sources !== undefined) {
+        if (!Array.isArray(sources) || sources.length === 0 || sources.length > 3 || !sources.every((x) => typeof x === "string" && SOURCES.has(x))) return err("bad_request", 400);
+        body.sources = [...new Set(sources as string[])];
+      }
+      for (const [k, apiKey] of [["from_ms", "from_ms"], ["to_ms", "to_ms"]] as const) {
+        if (data[k] === undefined) continue;
+        if (num(data[k]) === null) return err("bad_request", 400);
+        body[apiKey] = data[k];
+      }
+      if (typeof body.from_ms === "number" && typeof body.to_ms === "number" && body.from_ms > body.to_ms) return err("bad_request", 400);
+    }
+    return api("search", body, (j) => ok({ results: legacy ? legacyHits(j.results) : searchHits(j.results), truncated: j.truncated === true,
+      ...(legacy ? {} : { indexing: j.indexing === true }) }), { timeoutMs: 35_000 });
+  }
+  if (parts.length === 1 && parts[0] === "read" && write) {
+    // B6-4: mark a conversation read (monotonic on the server; the browser never names a time that moves it backwards)
+    const data = await ctx.readJson(req);
+    const tid = typeof data?.tid === "string" ? data.tid : "";
+    if (!data || !TID.test(tid)) return err("bad_request", 400);
+    if (data.upto_ms !== undefined && num(data.upto_ms) === null) return err("bad_request", 400);
+    return api("read", { tid, ...(data.upto_ms !== undefined ? { upto_ms: data.upto_ms } : {}) }, (j) => ok({ tid: tidOr(j.tid) ?? tid, lastReadAt: num(j.last_read_at), unread: j.unread === true }));
   }
   if (parts.length === 2 && parts[0] === "legacy" && parts[1] === "reset" && write) {
     return api("legacy/reset", {}, (j) => ok({ at: num(j.at), earlier: j.earlier === true }), { timeoutMs: 70_000 });
@@ -321,9 +368,13 @@ export async function handleBashtThreads(req: Request, route: string, ctx: Threa
     return err("not_found", 404);
   }
   if (rest === "history" && req.method === "GET") {
-    const before = new URL(req.url).searchParams.get("before");
+    const u = new URL(req.url);
+    const before = u.searchParams.get("before"), around = u.searchParams.get("around");
     if (before !== null && !HISTORY_CURSOR.test(before)) return err("bad_request", 400);
-    return api("history", { tid, limit: 50, ...(before ? { before } : {}) }, (j) => ok({ tid, messages: historyRows(j.messages),
+    // B6-3: the window around one message (a search hit), ids only. An API that does not know `around` answers the newest page; the
+    // browser notices the message is not in it and pages back instead (features/chat/use-basht jumpTo).
+    if (around !== null && (before !== null || !MSG.test(around))) return err("bad_request", 400);
+    return api("history", { tid, limit: 50, ...(before ? { before } : around ? { around } : {}) }, (j) => ok({ tid, messages: historyRows(j.messages),
       earlier: typeof j.earlier === "string" && HISTORY_CURSOR.test(j.earlier) ? j.earlier : null, found: j.found !== false }), { timeoutMs: 35_000 });
   }
   if (rest === "media" && req.method === "GET") {

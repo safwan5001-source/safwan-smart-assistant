@@ -108,7 +108,7 @@ export const test = base.extend({
         return t.thread.tid;
       },
     };
-    await provide({ api, web: stack.web, engine: stack.engine });
+    await provide({ api, web: stack.web, engine: stack.engine, shim: stack.shim, stack });
   },
 });
 

@@ -145,10 +145,16 @@ export async function handleBashtExtras(req: Request, route: string, ctx: Extras
   if (req.method === "POST" && route === "new") {
     return relay("/internal/v1/basht/new", "POST", {}, (j) => ({ at: typeof j.at === "number" ? j.at : null, earlier: j.earlier === true }), 70_000);
   }
-  if (req.method === "GET" && route === "search") {
-    const q = (new URL(req.url).searchParams.get("q") ?? "").trim();
+  // B6 (review m-d): the search text travels in the BODY (POST). The GET ?q= form below is a COMPATIBILITY SHIM for a page cached
+  // before this release (a service-worker/browser cache can still hold the old script for a while): the new client never uses it.
+  // It is removed once no such client can exist (one release later); it answers with a `Deprecation` header meanwhile.
+  if (route === "search" && (req.method === "GET" || req.method === "POST")) {
+    const raw = req.method === "GET" ? new URL(req.url).searchParams.get("q") : (await readJsonCapped(req, 4096))?.q;
+    const q = (typeof raw === "string" ? raw : "").trim();
     if (!q || q.length > 200) return err("bad_request", 400);
-    return relay("/internal/v1/basht/search", "POST", { q }, (j) => ({ results: Array.isArray(j.results) ? j.results : [] }), 35_000);
+    const res = await relay("/internal/v1/basht/search", "POST", { q }, (j) => ({ results: Array.isArray(j.results) ? j.results : [] }), 35_000);
+    if (req.method === "GET") res.headers.set("Deprecation", "true");
+    return res;
   }
   return null;
 }

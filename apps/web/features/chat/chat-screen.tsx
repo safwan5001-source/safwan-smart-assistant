@@ -38,7 +38,11 @@ import { APP_SESSION_KEY, useBashtConversation, useBashtThread } from "./use-bas
 import ThreadList, { ArchivedBanner, BusyElsewhere, PendingSendBubble, ResumedTag, THREAD_TEXT } from "./thread-list";
 import { useThreadList } from "./use-thread-list";
 import { useEngineStatus } from "@/lib/engine-status-store";
-import { threadsSupported } from "@/lib/engine-status";
+import { b6Caps, threadsSupported } from "@/lib/engine-status";
+import { useBashtSync } from "./use-basht-sync";
+import { isReadonlySource, pickSourceKey } from "@/lib/global-search";
+import { openChatsSearch } from "@/lib/search-event";
+import type { SyncEvent } from "@/lib/basht-sync";
 import { isTid, LEGACY_TID, LEGACY_TITLE, ThreadError, threadMediaKey, threadsClient } from "@/lib/basht-threads";
 import ApprovalInlineCard from "./approval-inline-card";
 import MessageMedia, { LiveImages } from "./message-media";
@@ -96,6 +100,18 @@ type Item = TimelineItem<Message, BashtMessage, PendingLocal>;
  *  message (h2 under the conversation's h1). */
 function MsgHeading({ who, at }: { who: string; at: number }) {
   return <h2 className="sr-only">{who}{at > 0 ? `، ${formatTime(at)}` : ""}</h2>;
+}
+
+/** Is the page visible right now? (false while the phone is locked or the app is in the background). */
+function usePageVisible(): boolean {
+  const [v, setV] = useState(true);
+  useEffect(() => {
+    const on = () => setV(document.visibilityState !== "hidden");
+    on();
+    document.addEventListener("visibilitychange", on);
+    return () => document.removeEventListener("visibilitychange", on);
+  }, []);
+  return v;
 }
 
 export default function ChatScreen() {
@@ -177,7 +193,10 @@ export default function ChatScreen() {
   const capKnown = !bashtOn || engineSnap.at > 0;
   const [tid, setTid] = useState<string>(LEGACY_TID); // the conversation open in the writable view
   const threadHook = useBashtThread(threadsCap, threadsCap && view.kind === "main" ? tid : null);
-  const threadList = useThreadList(threadsCap && threadHook.gate === "open");
+  // B6: three capabilities of the API (its /status; absent = off, and the screen is exactly what it was): sync_v1 (live sync across
+  // devices), read_state (unread dots), search_v2 (the global search over app / main / WhatsApp conversations)
+  const caps = b6Caps(engineSnap.status);
+  const threadList = useThreadList(threadsCap && threadHook.gate === "open", threadsClient, threadsCap && caps.readState);
   const threadsOn = threadsCap && threadList.available !== false; // no owner session / an engine without threads: the legacy UI
   const engineKey = view.kind === "main" ? (threadsOn ? threadMediaKey(tid) : APP_SESSION_KEY) : view.kind === "engine" ? view.key : null;
   const legacyHook = useBashtConversation(bashtOn, bashtOn && capKnown ? (threadsOn ? (view.kind === "engine" ? view.key : null) : engineKey) : null);
@@ -185,6 +204,34 @@ export default function ChatScreen() {
   const openThread = threadList.byTid(tid);
   const listRef = useRef(threadList);
   listRef.current = threadList;
+  // B6-2 (sync_v1): while the page is visible and online, other devices' changes arrive by a long poll. A conversation event refreshes the
+  // list; one for the OPEN conversation re-reads its newest page (merged by message id, the reading position kept by the message list's
+  // anchor); a new engine run (epoch) or a gap re-reads both; coming back to the page re-reads the open conversation.
+  const syncOn = threadsOn && caps.syncV1 && threadHook.gate === "open";
+  const viewRef = useRef(view); viewRef.current = view;
+  const tidNow = useRef(tid); tidNow.current = tid;
+  useBashtSync(syncOn, {
+    onEvents: (events: SyncEvent[]) => {
+      // a conversation changed: a turn ended (chat.final / chat.error), or a conversation event. A streaming delta is not a change to re-read
+      // (the turn's own device follows it; other devices see the whole answer when it ends)
+      const mine = events.filter((e) => (e.type.startsWith("chat.") && e.type !== "chat.delta") || e.type.startsWith("thread."));
+      if (!mine.length) return;
+      void listRef.current.reload("active");
+      if (viewRef.current.kind === "main" && mine.some((e) => e.thread === tidNow.current)) void threadHook.syncLatest();
+    },
+    onResync: (reason) => {
+      if (reason !== "visible") void listRef.current.reload("active"); // (coming back also re-reads the list by its own focus handler)
+      if (viewRef.current.kind === "main") void threadHook.syncLatest();
+    },
+  });
+  // B6-4 (read_state): the conversation that is open on a visible page is being read: its unread mark clears at once (optimistic) and
+  // `threads/read` confirms. A reply that lands meanwhile is read the same way; a hidden page marks nothing.
+  const pageVisible = usePageVisible();
+  useEffect(() => {
+    if (!threadList.unreadOn || view.kind !== "main" || !pageVisible || !openThread || threadHook.gate !== "open") return;
+    threadList.markReadNow(openThread);
+  }, [threadList.unreadOn, view.kind, pageVisible, openThread, threadHook.gate]); // eslint-disable-line react-hooks/exhaustive-deps -- markReadNow is stable per capability
+
   const threadEngine = threadsOn ? threadList.engine[tid] : undefined;
   const autoArchived = threadsOn && !!threadEngine && !threadEngine.unknown && threadEngine.archived;
   const ownerArchived = threadsOn && !!openThread?.archived;
@@ -239,15 +286,35 @@ export default function ChatScreen() {
     if (!cParam || !threadsOn || threadHook.gate !== "open") return;
     router.replace("/chat", { scroll: false });
     if (!isTid(cParam)) { setNotice("المحادثة غير متاحة."); return; }
+    // B6-3: «&m=<message id>» (a search hit): open the conversation and then scroll to that message (the `around` window)
+    const hit = /^[A-Za-z0-9_-]{6,100}$/.test(params.get("m") ?? "") ? params.get("m")! : null;
+    const open = (t: string) => { goThread(t); if (hit) setJump({ key: threadMediaKey(t), id: hit }); };
     // review I3: the same switch as a tap in the list (draft, photos, voice note and voice session stay with their conversation)
-    if (cParam === LEGACY_TID) { goThread(LEGACY_TID); return; }
-    threadsClient.get(cParam).then(() => goThread(cParam),
+    if (cParam === LEGACY_TID) { open(LEGACY_TID); return; }
+    threadsClient.get(cParam).then(() => open(cParam),
       (e: unknown) => {
         // a deleted conversation: «المحذوفة مؤخرًا» is opened (on a phone, the list sheet) and says why (§12, review m8)
         if (e instanceof ThreadError && e.extra.hidden) { threadList.setTab("hidden"); setListNotice(THREAD_TEXT.hiddenOpened); setNotice(THREAD_TEXT.hiddenOpened); if (!desktop) setSheet(true); }
         else setNotice(e instanceof Error ? e.message : "المحادثة غير متاحة.");
       });
   }, [cParam, threadsOn, threadHook.gate]); // eslint-disable-line react-hooks/exhaustive-deps
+  // B6-3 «?r=main|whatsapp_owner&m=<message id>» (a global search hit in the owner's main session or own WhatsApp chat): a READ-ONLY viewer of
+  // that conversation through the readable-key history route (the `around` window). The key comes from the owner's readable list
+  // (GET /sessions), never from the address; with no such conversation nothing opens and the screen says so. There is no composer there.
+  const rParam = params.get("r"), mParam = params.get("m");
+  useEffect(() => {
+    if (rParam && !isReadonlySource(rParam)) { router.replace("/chat", { scroll: false }); return; } // anything but the two sources opens nothing
+    if (!rParam || !isReadonlySource(rParam) || !bashtOn || (threadsOn ? threadHook.gate : basht.gate) !== "open") return;
+    const hit = /^[A-Za-z0-9_-]{6,100}$/.test(mParam ?? "") ? mParam : null;
+    router.replace("/chat", { scroll: false });
+    // (no cleanup that cancels: the address is replaced just above, which re-runs this effect before the list answers)
+    void bashtClient.sessions().then((list) => {
+      const key = pickSourceKey(list, rParam);
+      if (!key) { setNotice("تعذّر فتح هذه المحادثة للقراءة."); return; }
+      go({ kind: "engine", key });
+      if (hit) setJump({ key, id: hit });
+    }, () => setNotice("تعذّر فتح هذه المحادثة للقراءة."));
+  }, [rParam, mParam, bashtOn, threadsOn, threadHook.gate]); // eslint-disable-line react-hooks/exhaustive-deps
   // «?draft=» from the Command Center / voice: prefill only (the user still presses send), then drop it from the URL.
   const draftParam = params.get("draft");
   useEffect(() => {
@@ -731,8 +798,15 @@ export default function ChatScreen() {
         )}
         </>}
         <h2 className="muted" style={{ fontSize: "var(--fs-sm, .85rem)", margin: "8px 4px 0" }}>الأرشيف المحلي</h2>
-        <div className="search"><Icon name="search" size={18} /><input className="input" type="search" aria-label="البحث في المحادثات" placeholder={bashtOn ? "بحث في محادثات باشت والأرشيف" : "بحث في الأرشيف"} value={search} onChange={(e) => setSearch(e.target.value)} /></div>
-        {threadsOn
+        {/* B6-3 (search_v2): the global search over all of the owner's conversations lives in its own dialog; this box then searches the
+            local archive only (and says so) */}
+        <div className="search"><Icon name="search" size={18} /><input className="input" type="search" aria-label="البحث في المحادثات" placeholder={caps.searchV2 ? "بحث في الأرشيف المحلي" : bashtOn ? "بحث في محادثات باشت والأرشيف" : "بحث في الأرشيف"} value={search} onChange={(e) => setSearch(e.target.value)} /></div>
+        {caps.searchV2 && bashtOn && basht.gate === "open" && (
+          <button type="button" className="btn btn-sm gs-open" style={{ justifySelf: "start", minHeight: 44 }} onClick={() => { setSheet(false); openChatsSearch(); }}>
+            <Icon name="search" size={16} />بحث في كل المحادثات
+          </button>
+        )}
+        {caps.searchV2 ? null : threadsOn
           ? <BashtSearchResults query={search} enabled={threadHook.gate === "open"} search={threadSearch} onPick={(h) => { goThread(h.key.slice("thread:".length)); setJump({ key: h.key, id: h.message_id }); }} />
           : <BashtSearchResults query={search} enabled={bashtOn && basht.gate === "open"} onPick={(h) => { go(h.key === APP_SESSION_KEY ? { kind: "main" } : { kind: "engine", key: h.key }); setJump({ key: h.key, id: h.message_id }); }} />}
         <div className="seg" role="group" aria-label="نوع القائمة">

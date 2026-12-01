@@ -170,7 +170,8 @@ export function createBashtClient(fetchImpl: Fetch = (...a) => fetch(...a), opts
     sendMedia: async (message: string, images: BashtImage[]) => (await call<{ runId: string }>("send-media", post({ message, images }))).runId,
     /** B1: «محادثة جديدة» — the engine starts a fresh context; earlier messages stay readable. */
     newConversation: () => call<{ at: number | null; earlier: boolean }>("new", post({})),
-    search: async (q: string) => (await call<{ results: BashtHit[] }>(`search?q=${encodeURIComponent(q)}`)).results,
+    /** B6 (m-d): the query travels in the body (POST), never in a URL. The BFF still answers the old GET for pages cached before this. */
+    search: async (q: string) => (await call<{ results: BashtHit[] }>("search", post({ q }))).results,
     send: async (message: string) => (await call<{ runId: string }>("send", post({ message }))).runId,
     run: (id: string) => call<BashtRun>(`runs/${id}`),
     stop: async (id: string) => { await call(`runs/${id}/stop`, post({})); },

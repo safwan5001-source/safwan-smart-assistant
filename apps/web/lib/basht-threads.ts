@@ -37,6 +37,8 @@ export type BashtThread = {
   tid: string; legacy: boolean; title: string; titleSource: "default" | "owner" | "auto";
   pinned: boolean; pinnedAt: number | null; archived: boolean; archivedAt: number | null; hidden: boolean; hiddenAt: number | null;
   lastActivityAt: number | null; lastReadAt: number | null; createdAt: number | null; version: number;
+  /** B6 (read_state capability only; absent otherwise): there is activity in this conversation the owner has not read yet. */
+  unread?: boolean;
 };
 /** What the engine says about one conversation (the visible page only, cached 15 s by the API). */
 export type ThreadEngineState = { unknown: boolean; exists: boolean; archived: boolean; archiveReason: string | null; lastActivityAt: number | null; hasActiveRun: boolean;
@@ -61,6 +63,15 @@ export type SendView = {
 export type ThreadRun = { status: "running" | "done" | "error" | "stopped" | "unknown"; text: string; failed: boolean; errorCode?: string; steps: BashtStep[];
   state: SendState | null; interrupted: boolean; resumed: { runId: string; text: string } | null; located: boolean };
 export type ThreadHit = { tid: string; messageId: string; role: "user" | "assistant"; at: number; snippet: string };
+/** B6-3: where a global search hit lives. `app` = an independent conversation of the app (has a tid); the other two are the owner's
+ *  own readable engine conversations (read-only here): BASHT's main session and the owner's direct WhatsApp chat. Never a group. */
+export const SEARCH_SOURCES = ["app", "main", "whatsapp_owner"] as const;
+export type SearchSource = (typeof SEARCH_SOURCES)[number];
+export type GlobalHit = { source: SearchSource; tid: string | null; messageId: string; role: "user" | "assistant"; at: number; snippet: string };
+export type GlobalSearchBody = { q: string; sources?: SearchSource[]; fromMs?: number; toMs?: number };
+export type GlobalSearchResult = { results: GlobalHit[]; truncated: boolean; indexing: boolean };
+export type ReadAnswer = { tid: string; lastReadAt: number | null; unread: boolean };
+export type HistoryOpts = { before?: string | null; around?: string | null };
 
 // ── texts ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 export const THREAD_ERROR_TEXT: Record<string, string> = {
@@ -121,7 +132,16 @@ export function parseThread(v: unknown): BashtThread | null {
   const src = o.titleSource === "owner" || o.titleSource === "auto" ? o.titleSource : "default";
   return { tid: o.tid, legacy: o.tid === LEGACY_TID, title: str(o.title, 200) ?? (o.tid === LEGACY_TID ? LEGACY_TITLE : "محادثة"), titleSource: src,
     pinned: o.pinned === true, pinnedAt: num(o.pinnedAt), archived: o.archived === true, archivedAt: num(o.archivedAt), hidden: o.hidden === true,
-    hiddenAt: num(o.hiddenAt), lastActivityAt: num(o.lastActivityAt), lastReadAt: num(o.lastReadAt), createdAt: num(o.createdAt), version: num(o.version) ?? 1 };
+    hiddenAt: num(o.hiddenAt), lastActivityAt: num(o.lastActivityAt), lastReadAt: num(o.lastReadAt), createdAt: num(o.createdAt), version: num(o.version) ?? 1,
+    ...(typeof o.unread === "boolean" ? { unread: o.unread } : {}) };
+}
+/** One global-search hit as the BFF sends it; anything that does not fit the contract is dropped (never repaired). */
+export function parseGlobalHit(v: unknown): GlobalHit | null {
+  const o = obj(v);
+  const source = (SEARCH_SOURCES as readonly unknown[]).includes(o.source) ? (o.source as SearchSource) : null;
+  if (!source || typeof o.messageId !== "string" || !/^[A-Za-z0-9_-]{6,100}$/.test(o.messageId)) return null;
+  if (source === "app" ? !isTid(o.tid) : o.tid !== null && o.tid !== undefined) return null; // only an app hit has a conversation id
+  return { source, tid: source === "app" ? (o.tid as string) : null, messageId: o.messageId, role: o.role === "assistant" ? "assistant" : "user", at: num(o.at) ?? 0, snippet: str(o.snippet, 400) ?? "" };
 }
 export function parseSend(v: unknown, recorded = true): SendView | null {
   const o = obj(v);
@@ -207,18 +227,33 @@ export function createThreadsClient(fetchImpl: Fetch = (...a) => fetch(...a)) {
         located: j.located !== false };
     },
     stop: async (tid: string, runId: string) => obj(await call(`/${tid}/runs/${runId}/stop`, post({}))).aborted === true,
-    history: async (tid: string, before?: string | null): Promise<{ messages: BashtMessage[]; earlier: string | null }> => {
-      const j = obj(await call(`/${tid}/history${before ? `?before=${encodeURIComponent(before)}` : ""}`));
+    /** `opts` as a string is `before` (the older cursor). B6: `around` asks for the window of a message (a search hit). */
+    history: async (tid: string, opts?: string | HistoryOpts | null): Promise<{ messages: BashtMessage[]; earlier: string | null }> => {
+      const o = typeof opts === "string" ? { before: opts } : opts ?? {};
+      const q = o.before ? `?before=${encodeURIComponent(o.before)}` : o.around ? `?around=${encodeURIComponent(o.around)}` : "";
+      const j = obj(await call(`/${tid}/history${q}`));
       return { messages: Array.isArray(j.messages) ? (j.messages as BashtMessage[]) : [], earlier: str(j.earlier, 210) };
     },
     state: async (tids: string[]): Promise<Record<string, ThreadEngineState>> => {
       const j = obj(obj(await call(`/state?tids=${tids.join(",")}`)).threads);
       return Object.fromEntries(Object.entries(j).filter(([k]) => isTid(k)).map(([k, v]) => [k, parseEngineState(v)]));
     },
+    /** B6 (m-d): the query travels in the BODY, never in a URL (it would reach access logs and the browser history). */
     search: async (q: string): Promise<ThreadHit[]> => {
-      const j = obj(await call(`/search?q=${encodeURIComponent(q)}`));
+      const j = obj(await call("/search", post({ q })));
       return (Array.isArray(j.results) ? j.results : []).map(obj).filter((r) => isTid(r.tid) && typeof r.messageId === "string")
         .map((r) => ({ tid: r.tid as string, messageId: r.messageId as string, role: r.role === "assistant" ? "assistant" : "user", at: num(r.at) ?? 0, snippet: str(r.snippet, 300) ?? "" }));
+    },
+    /** B6-3: the global search (behind the `search_v2` capability): sources and dates in the body. */
+    searchAll: async (b: GlobalSearchBody, signal?: AbortSignal): Promise<GlobalSearchResult> => {
+      const body = { q: b.q, ...(b.sources ? { sources: b.sources } : {}), ...(b.fromMs !== undefined ? { from_ms: b.fromMs } : {}), ...(b.toMs !== undefined ? { to_ms: b.toMs } : {}) };
+      const j = obj(await call("/search", { ...post(body), ...(signal ? { signal } : {}) }));
+      return { results: (Array.isArray(j.results) ? j.results : []).map(parseGlobalHit).filter((h): h is GlobalHit => !!h), truncated: j.truncated === true, indexing: j.indexing === true };
+    },
+    /** B6-4: marks a conversation read (monotonic on the server: it never moves back). `uptoMs` defaults to now, on the server. */
+    read: async (tid: string, uptoMs?: number): Promise<ReadAnswer> => {
+      const j = obj(await call("/read", post({ tid, ...(uptoMs !== undefined ? { upto_ms: uptoMs } : {}) })));
+      return { tid: isTid(j.tid) ? j.tid : tid, lastReadAt: num(j.lastReadAt), unread: j.unread === true };
     },
     modelState: async (tid: string) => modelStateOf(await call(`/${tid}/model`)),
     setModel: async (tid: string, model: string) => { await call(`/${tid}/model`, post({ model })); },
