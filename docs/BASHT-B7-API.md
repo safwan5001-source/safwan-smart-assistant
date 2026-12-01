@@ -28,8 +28,7 @@ and the engine's `attachments.files`; office kinds only with `files_office`), pl
 B6 one. Extract warning codes that pass through (closed list, CONTRACT §2.3 + review): `text_truncated`, `pages_truncated`,
 `rows_truncated`, `sheets_truncated`, `scanned_unreadable`, `scanned_images_only`, `ocr_used`, `not_utf8_text`, `formulas_uncached`,
 `hidden_content`, `external_links_ignored`, `dde_neutralised`, **`transcoded`** (non-UTF-8 text such as Windows-1256 or UTF-16 Arabic
-CSV converted to UTF-8 for the model; the original is kept). `extract.sendBytes` (the size of the derived text the engine will send,
-when it reports it) is kept too.
+CSV converted to UTF-8 for the model; the original is kept). `extract.sendBytes` (the engine's `file.sendBytes`: the bytes the file puts into the chat.send frame, for every kind) is kept too.
 
 ## 2. Routes (internal, signed, with an acting account; owner only, like every thread route)
 
@@ -60,8 +59,10 @@ Order of checks: signature (with the declared hash, nonce claimed) → flag → 
 → 30 uploads/min/process (429 `rate_limited`) → a free upload slot (429 `busy`, `retry_after_ms: 2000`) → the body.
 While the body streams: the first ≤ 4 KiB are checked **before anything is forwarded** (415 `unsupported_type` with `reason`):
 `%PDF-` = pdf; `PK\x03\x04` only when the name ends `.docx/.xlsx/.pptx` (else `archive`); the OLE header only for `.xls` (else
-`legacy_office`); PNG/JPEG/GIF/WebP = `image` (photos keep their own path); NUL bytes, UTF-16 or invalid UTF-8 = `binary`; text that
-starts like HTML/SVG/XML = `markup`; text named `.pdf` or as an Office file = `mismatch`; anything else is UTF-8 text. The engine decides
+`legacy_office`); PNG/JPEG/GIF/WebP = `image` (photos keep their own path); text that starts like HTML/SVG/XML = `markup`; text named
+`.pdf` or as an Office file = `mismatch`. A file **named as text** (txt/md/csv/json…) may be UTF-8, UTF-16 with a BOM, or 8-bit text
+without NUL bytes (e.g. Windows-1256): the engine transcodes it to UTF-8 (`transcoded`) or refuses it. Anything else must be UTF-8
+without NUL bytes, else `binary`. The engine decides
 the exact kind from the whole body. Then count + hash; a body longer or shorter than `Content-Length`: 400 `length_mismatch`; a body
 whose hash is not the signed one: 400 `digest_mismatch`; a client that goes away: 400 `incomplete`; past 120 s: 408 `request_timeout`.
 In each of these the engine never receives the body whole and no row is written.
@@ -95,7 +96,7 @@ text). With files the text is capped at **7,000** UTF-16 characters (the engine 
 | 404 | `file_not_found` | not this account's (RLS) or no such file |
 | 409 | `file_unavailable` / `deleted`, `failed`, `sent`, `expired`, `other_send` | deleted, failed, already sent with another message, staged past `expires_at`; on a same-id resend: not this send's own file any more |
 | 400 | `message_too_long_with_files` (`limit: 7000`, `reason` in words) | text over 7,000 characters with files |
-| 413 | `too_large` / `files_too_large` | what goes into the frame is over 18,874,368 bytes: native files (pdf/txt/md/csv/json) by their size, Office files and OCR-read PDFs by their DERIVED text (`extract.sendBytes` when the engine reports it, else the engine's derived-text cap of 184,096 bytes), plus the message's photos (decoded) |
+| 413 | `too_large` / `files_too_large` | what goes into the frame is over 18,874,368 bytes: each file by its `sendBytes` (native files by what is sent — their size, or their UTF-8 copy when transcoded; Office files and OCR-read PDFs by their DERIVED text), plus the message's photos (decoded). `sendBytes` is the engine's `file.sendBytes` from the upload answer, kept with the row in `extract.sendBytes` (not re-read at send time); only when an older engine omits it: native files by their size, derived ones by the engine's derived-text cap (184,096 bytes) |
 | 409 | `thread_archived` | as for any send |
 
 In the reservation transaction (under the account's send lock, RLS) the files are locked, checked and bound: `state = sent`,

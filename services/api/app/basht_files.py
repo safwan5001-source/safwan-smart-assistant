@@ -109,9 +109,9 @@ EXTRACT_WARNINGS = ("text_truncated", "pages_truncated", "rows_truncated", "shee
                     "ocr_used", "not_utf8_text", "formulas_uncached", "hidden_content", "external_links_ignored", "dde_neutralised",
                     "transcoded")  # transcoded: non-UTF-8 text (Windows-1256, UTF-16…) converted to UTF-8 for the model; original kept
 EXTRACT_COUNTS = ("pages", "pagesRead", "chars", "charsRead", "sheets", "rows", "slides", "sendBytes")
-# Review B7-5: the bytes a file adds to a chat.send frame. Native kinds: their size. A file the engine sends as a DERIVED text (Office, or a
-# PDF read by OCR): `sendBytes` from the engine's upload answer (file.sendBytes or extract.sendBytes); until the engine reports it, the
-# bound of the engine's own cap on a derived text (lab L10: 60,000 UTF-16 units, at most 3 bytes each in UTF-8, + its truncation line).
+# The bytes a file adds to a chat.send frame: the engine's `sendBytes` (file.sendBytes, else extract.sendBytes, of the upload answer) for
+# every kind; only when it is absent: native kinds by size, derived ones (Office, OCR-read PDF) by the bound of the engine's own cap on a
+# derived text (lab L10: 60,000 UTF-16 units, at most 3 bytes each in UTF-8, + its truncation line).
 DERIVED_MAX_BYTES = 60_000 * 3 + 4096
 TEXT_LAYERS = ("full", "partial", "none")
 
@@ -322,15 +322,24 @@ def sniff(first: bytes, ext: str | None, complete: bool) -> str:
         return "ole"
     if first.startswith(_IMAGE_MAGIC) or (first[:4] == b"RIFF" and first[8:12] == b"WEBP"):
         raise refuse("image")  # photos keep the image path
-    if first.startswith((b"\xff\xfe", b"\xfe\xff")) or b"\x00" in first:
-        raise refuse("binary")
-    probe = first[3:] if first.startswith(b"\xef\xbb\xbf") else first
-    try:
-        probe.decode("utf-8")
-    except UnicodeDecodeError as e:
-        # a multi-byte character cut at the end of the window is not an error (unless the body ends there)
-        if complete or e.start < len(probe) - 3 or e.reason != "unexpected end of data":
-            raise refuse("binary") from None
+    # A file NAMED as text (txt/md/csv/json…) may be in another encoding: the engine transcodes Windows-1256 / UTF-16 text to UTF-8
+    # (Extract warning `transcoded`, original kept). Such a file passes here as UTF-16 with a BOM, or as 8-bit text without NUL bytes;
+    # the engine decides whether it is text. Anything not named as text must be UTF-8.
+    named_text = ext is not None and EXT_HINTS.get(ext) in TEXT_KINDS
+    if first.startswith((b"\xff\xfe", b"\xfe\xff")):
+        if not named_text:
+            raise refuse("binary")
+        probe = first[2:].decode("utf-16-le" if first.startswith(b"\xff\xfe") else "utf-16-be", errors="ignore").encode()
+    else:
+        if b"\x00" in first:
+            raise refuse("binary")
+        probe = first[3:] if first.startswith(b"\xef\xbb\xbf") else first
+        try:
+            probe.decode("utf-8")
+        except UnicodeDecodeError as e:
+            # a multi-byte character cut at the end of the window is not an error (unless the body ends there)
+            if not named_text and (complete or e.start < len(probe) - 3 or e.reason != "unexpected end of data"):
+                raise refuse("binary") from None
     if _MARKUP.match(probe):
         raise refuse("markup")  # html, svg, xml: never
     if ext in OFFICE_KINDS or ext == "pdf":
@@ -783,14 +792,17 @@ def parse_ids(v: Any) -> list[UUID]:
 
 
 def send_bytes(f: FileRow) -> int:
-    """What this file adds to the chat.send frame (review B7-5): its own size, or its derived text's for Office / OCR-read files."""
+    """What this file adds to the chat.send frame: the engine's `file.sendBytes` WHENEVER the upload answer carried it, for every kind
+    (native: its size, or its UTF-8 copy's when `transcoded`; Office / OCR-read PDF: the derived doc-<n>.md after the engine's cut). It is
+    kept with the row (extract.sendBytes, written once at upload; never re-read from the engine at send time). Absent (an older engine):
+    native kinds by their size, derived ones by the engine's derived-text cap."""
     ex = f.extract if isinstance(f.extract, dict) else {}
-    derived = f.kind in OFFICE_KINDS or "ocr_used" in (ex.get("warnings") or [])
-    if not derived:
-        return f.size
     sb = ex.get("sendBytes")
     if isinstance(sb, int) and not isinstance(sb, bool) and sb >= 0:
         return sb
+    derived = f.kind in OFFICE_KINDS or "ocr_used" in (ex.get("warnings") or [])
+    if not derived:
+        return f.size
     return min(f.size, DERIVED_MAX_BYTES)
 
 

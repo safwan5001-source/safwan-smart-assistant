@@ -149,8 +149,10 @@ def test_a_body_that_is_not_what_was_signed_never_reaches_the_engine_whole(clien
     (b"<!DOCTYPE html><html><script>x</script>", "a.html", "markup"),
     (b"  <svg xmlns='x'/>", "a.txt", "markup"),
     (b"MZ\x90\x00\x03\x00", "a.txt", "binary"),
-    (b"\xff\xfeh\x00i\x00", "a.txt", "binary"),           # UTF-16
-    (b"abc \xc3\x28 def", "a.txt", "binary"),              # invalid UTF-8
+    (b"\xff\xfeh\x00i\x00", "a.bin", "binary"),           # UTF-16, not named as text
+    (b"\xff\xfe<\x00h\x00t\x00m\x00l\x00>\x00", "a.txt", "markup"),  # UTF-16 html is still html
+    (b"abc \xc3\x28 def", "README", "binary"),             # invalid UTF-8, not named as text
+    (b"MZ\x90\x00\x03\x00", "a.csv", "binary"),
     (b"just text", "a.pdf", "mismatch"),
     (b"just text", "a.docx", "mismatch"),
 ])
@@ -164,13 +166,14 @@ def test_the_first_bytes_decide_before_anything_is_forwarded(client, files_env, 
 @pytest.mark.parametrize("data,name,ext", [
     (PDF, "a.pdf", "pdf"), (TEXT, "ملاحظات.txt", "txt"), (b"# t\n", "a.md", "md"), (b"a,b\n1,2\n", "a.csv", "csv"),
     (b'{"a": 1}', "a.json", "json"), (b"PK\x03\x04" + b"\0" * 50, "a.docx", "docx"), (b"PK\x03\x04" + b"\0" * 50, "a.XLSX", "xlsx"),
-    (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\0" * 50, "a.xls", "xls"), ("نص عربي".encode()[:-1] + b"", "cut.txt", "txt"),
+    (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\0" * 50, "a.xls", "xls"), ("نص عربي".encode()[:-1] + b"", "cut", None),
     (b"\xef\xbb\xbfwith bom", "bom.txt", "txt"), (b"no extension", "README", None),
+    ("سطر,عمود\n".encode("cp1256"), "ar.csv", "csv"), ("نص".encode("utf-16"), "u16.txt", "txt"),  # transcoded by the engine
 ])
 def test_accepted_classes_are_forwarded_with_their_extension_hint(client, files_env, data, name, ext):
     engine, store = files_env
-    if name == "cut.txt":
-        r = upload(client, data, name)  # a body that ENDS in a cut character is not UTF-8 text
+    if name == "cut":
+        r = upload(client, data, name)  # not named as text, and a body that ENDS in a cut character is not UTF-8
         assert r.status_code == 415
         return
     j = up(client, data, name)
@@ -870,3 +873,26 @@ def test_engine_files_usage_is_passed_through_only_with_files_v1(client, files_e
     engine.features = [f for f in engine.features if f != "files.v1"]
     bc.reset_limits()
     assert "files" not in status(client)
+
+
+def test_sendbytes_counts_for_every_kind_like_the_engine(client, files_env, pg_owner):
+    """Three Windows-1256 texts of 6,000,000 bytes: 18,000,000 by size (under 18 MiB), but the engine sends their UTF-8 copies
+    (~12,000,000 bytes each): the API refuses exactly as the engine does. One alone passes."""
+    engine, store = files_env
+    t = new_thread(client)
+    body = ("ب" * 3_000_000 + "\n" * 2_999_999 + ",").encode("cp1256")
+    assert len(body) == 6_000_000
+    utf8 = len(body.decode("cp1256").encode("utf-8"))
+    store.tamper = {"sendBytes": utf8}
+    store.extract = {"kind": "csv", "truncated": False, "warnings": ["transcoded"]}
+    ids = [up(client, body, f"جدول {i}.csv")["id"] for i in range(3)]
+    assert all(frow(pg_owner, i)["extract"]["sendBytes"] == utf8 for i in ids)
+    r = send(client, t["tid"], K(1), "x", files=ids)
+    assert r.status_code == 413 and r.json()["detail"]["reason"] == "files_too_large"
+    assert _no_reservation(pg_owner)
+    assert send(client, t["tid"], K(2), "x", files=[ids[0]]).status_code == 200
+    # sendBytes wins for a native kind even when it is SMALLER than the size (e.g. 0 for a file that cannot be sent is the engine's call)
+    pdfs = [up(client, PDF, f"{i}.pdf")["id"] for i in range(3)]
+    pg_owner.execute("UPDATE basht_files SET size = 7000000, extract = jsonb_set(extract, '{sendBytes}', '1000') WHERE id = ANY(%s)",
+                     ([UUID(x) for x in pdfs],))
+    assert send(client, t["tid"], K(3), "x", files=pdfs).status_code == 200

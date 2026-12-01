@@ -81,3 +81,8 @@ items marked **WEB** or **ENG-1** need that package's agreement (or a v2 of the 
 28. `POST /files/list` accepts `kinds: [...]` (1..8 of the closed list) besides `kind`.
 29. `/engine-status` `files` passes the engine's `/status` `files.usage = {count, bytes}` and `files.stagedCount` (or
     `files.usage.stagedCount`) through, only while `files_v1`; absent or malformed = omitted.
+30. **Settled with ENG-1:** the engine returns `file.sendBytes` for every kind (upload 201, idempotent repeat, `GET /files/:id/meta`). The
+    API uses it for every file whenever present (stored in `extract.sendBytes` at upload, not re-read at send time); the size / derived-cap
+    fallback is only for an engine that omits it. Same rule and wording as the engine's `docs/BASHT_FILES.md` "Message total".
+31. First-bytes check aligned with the engine's transcoding: a file named as text may be UTF-16 (BOM) or 8-bit non-UTF-8 text without NUL
+    (Windows-1256); only files not named as text must be UTF-8.
