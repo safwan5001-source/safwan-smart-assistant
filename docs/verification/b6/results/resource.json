@@ -1,0 +1,229 @@
+{
+  "machine": {
+    "loadavg": "0.58 0.86 0.88 1/168 19025",
+    "cpus": 4
+  },
+  "startedAt": "2026-12-01T15:32:37.889Z",
+  "poll": {
+    "devices": 3,
+    "seconds": 120,
+    "baseline": {
+      "apiThreads": 2,
+      "connections": []
+    },
+    "apiThreads": {
+      "max": 5,
+      "min": 2
+    },
+    "pgConnections": {
+      "maxTotal": 0,
+      "maxActive": 0,
+      "maxIdleInTransaction": 0
+    },
+    "concurrentApiCalls": {
+      "n": 79,
+      "p50": 20,
+      "p95": 37,
+      "max": 63,
+      "min": 16,
+      "nonOk": 0
+    },
+    "polls": {
+      "count": 21,
+      "byStatus": {
+        "200": 21
+      },
+      "medianMs": 20034
+    },
+    "note": "apiThreads rises by one per poll in flight: the API's /events is a synchronous endpoint (one anyio worker thread blocks in the engine long poll); PostgreSQL connections are not held during the wait",
+    "samples": [
+      {
+        "t": 4,
+        "threads": 2,
+        "total": 0,
+        "active": 0,
+        "idleInTx": 0
+      },
+      {
+        "t": 10012,
+        "threads": 5,
+        "total": 0,
+        "active": 0,
+        "idleInTx": 0
+      },
+      {
+        "t": 20022,
+        "threads": 5,
+        "total": 0,
+        "active": 0,
+        "idleInTx": 0
+      },
+      {
+        "t": 30031,
+        "threads": 5,
+        "total": 0,
+        "active": 0,
+        "idleInTx": 0
+      },
+      {
+        "t": 40038,
+        "threads": 5,
+        "total": 0,
+        "active": 0,
+        "idleInTx": 0
+      },
+      {
+        "t": 50046,
+        "threads": 5,
+        "total": 0,
+        "active": 0,
+        "idleInTx": 0
+      },
+      {
+        "t": 60055,
+        "threads": 5,
+        "total": 0,
+        "active": 0,
+        "idleInTx": 0
+      },
+      {
+        "t": 70064,
+        "threads": 5,
+        "total": 0,
+        "active": 0,
+        "idleInTx": 0
+      },
+      {
+        "t": 80074,
+        "threads": 5,
+        "total": 0,
+        "active": 0,
+        "idleInTx": 0
+      },
+      {
+        "t": 90082,
+        "threads": 5,
+        "total": 0,
+        "active": 0,
+        "idleInTx": 0
+      },
+      {
+        "t": 100091,
+        "threads": 5,
+        "total": 0,
+        "active": 0,
+        "idleInTx": 0
+      },
+      {
+        "t": 110101,
+        "threads": 5,
+        "total": 0,
+        "active": 0,
+        "idleInTx": 0
+      }
+    ]
+  },
+  "leak": {
+    "clientsKilledMidPoll": 50,
+    "devices": 10,
+    "freshPollAfterKills": {
+      "ok": 10,
+      "of": 10,
+      "others": []
+    },
+    "control": {
+      "secondConcurrentPoll": "429:busy",
+      "firstPoll": 200,
+      "pollAfterBoth": 200
+    },
+    "timeout": {
+      "poll": 200,
+      "thenFresh": 200
+    },
+    "apiKilledMidPoll": {
+      "poll": "503:unavailable",
+      "thenFresh": 200
+    }
+  },
+  "search": {
+    "conversationsInGateway": 491,
+    "instant": {
+      "gatewayDelayMs": 0,
+      "searches": 20,
+      "perMinute": 20,
+      "latencyMs": {
+        "n": 20,
+        "p50": 53,
+        "p95": 82,
+        "max": 82,
+        "min": 31
+      },
+      "statuses": {
+        "200": 20
+      },
+      "engineSearchCalls": 55,
+      "engineCallsPerSearch": 2.75,
+      "gatewaySessionsSearchCalls": 165,
+      "gatewayCallsPerSearch": 8.25,
+      "maxKeysPerGatewayCall": 200,
+      "distinctVariantsPerSearch": {
+        "n": 20,
+        "p50": 3,
+        "p95": 4,
+        "max": 4,
+        "min": 2
+      }
+    },
+    "slow100": {
+      "gatewayDelayMs": 100,
+      "searches": 40,
+      "perMinute": 20,
+      "latencyMs": {
+        "n": 40,
+        "p50": 958,
+        "p95": 1271,
+        "max": 1272,
+        "min": 640
+      },
+      "statuses": {
+        "200": 40
+      },
+      "engineSearchCalls": 110,
+      "engineCallsPerSearch": 2.75,
+      "gatewaySessionsSearchCalls": 330,
+      "gatewayCallsPerSearch": 8.25,
+      "maxKeysPerGatewayCall": 200,
+      "distinctVariantsPerSearch": {
+        "n": 40,
+        "p50": 3,
+        "p95": 4,
+        "max": 4,
+        "min": 2
+      }
+    }
+  },
+  "logs": {
+    "scanned": {
+      "api": 8391,
+      "web": 139,
+      "engineBridge": 0
+    },
+    "needles": [
+      "query",
+      "snippet",
+      "message",
+      "tid",
+      "clientMsgId",
+      "snippet text",
+      "owner code"
+    ],
+    "foundIn": {},
+    "clean": true,
+    "apiAccessLinesSample": [
+      "INFO:     127.0.0.1:39202 - \"POST /internal/v1/basht/events HTTP/1.1\" 200 OK",
+      "INFO:     127.0.0.1:39208 - \"POST /internal/v1/basht/threads/search HTTP/1.1\" 200 OK",
+      "INFO:     127.0.0.1:39202 - \"POST /internal/v1/basht/threads/search HTTP/1.1\" 200 OK"
+    ]
+  },
+  "finishedAt": "2026-12-01T15:38:57.761Z"
+}

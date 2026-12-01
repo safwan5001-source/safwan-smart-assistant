@@ -15,7 +15,7 @@ import "server-only";
  */
 import { readConfig } from "./backend";
 import { signedHeaders } from "./service-signature";
-import { checkImages, MAX_MEDIA_BYTES, MAX_SEND_MEDIA_BODY } from "./basht-extras";
+import { checkImages, MAX_MEDIA_BYTES, MAX_SEND_MEDIA_BODY, THREAD_MAX_IMAGE_BYTES } from "./basht-extras";
 import type { Deps } from "./basht-chat";
 
 const API = "/internal/v1/basht/threads";
@@ -37,17 +37,19 @@ export const THREAD_CODES: Record<string, number> = {
   bad_request: 400, command_not_allowed: 400, owner_session_required: 403, forbidden: 403, not_found: 404, threads_unavailable: 404,
   thread_limit: 409, tid_taken: 409, version_conflict: 409, pin_limit: 409, legacy_not_hideable: 409, not_active: 409, thread_archived: 409,
   busy: 409, conflict: 409, resend_not_allowed: 409, not_abandonable: 409, unresolved_sends: 409, not_started: 409, use_legacy_reset: 409,
-  link_down: 409, archived: 409, too_large: 413, rate_limited: 429,
+  link_down: 409, archived: 409, too_large: 413, rate_limited: 429, not_supported: 409,
   unknown_model: 400, model_unavailable: 400, model_not_selectable: 400, unsupported_level: 400, fast_mode_unsupported: 400, rejected: 400,
   model_control_unavailable: 400,
 };
 /** Allow-listed `reason`s (bad_request reasons, resend refusals, send reasons). Anything else is dropped. */
 const REASONS = new Set(["bad_tid", "bad_client_msg_id", "bad_message", "too_many_images", "unsupported_image", "bad_image", "image_too_large",
-  "images_too_large", "bad_cursor", "nothing_to_change", "version_required", "auto_titles_off", "refusal_final", "window", "session_changed",
+  "images_too_large", "bad_cursor", "around_and_before", "nothing_to_change", "version_required", "auto_titles_off", "refusal_final", "window", "session_changed",
   "reconcile_incomplete", "already_received", "other_thread", "precheck_failed", "state", "closed", "attempts", "successor_taken", "engine",
   "already_sent", "no_answer", "unexpected_answer", "ack_lost", "ack_timeout", "not_written", "precheck_refused", "unrecorded",
   // review b43: B1 «no record of this id in this conversation» (the only proof of "never sent"), m9 a refused title
-  "no_send", "bad_title"]);
+  "no_send", "bad_title",
+  // B4-sec I-1: a refused TCP connection to the engine (nothing written): a definite not_written
+  "connect_refused"]);
 const SEND_STATES = new Set(["reserved", "accepted", "rejected", "unknown", "superseded", "done", "failed", "stopped", "interrupted", "abandoned"]);
 
 const HEADERS = { "Cache-Control": "no-store", "Content-Type": "application/json; charset=utf-8", "X-Content-Type-Options": "nosniff" } as const;
@@ -60,6 +62,11 @@ const obj = (v: unknown): Record<string, unknown> => (v && typeof v === "object"
 const tidOr = (v: unknown): string | null => (typeof v === "string" && TID.test(v) ? v : null);
 const idOr = (v: unknown): string | null => (typeof v === "string" && UUID.test(v) ? v : null);
 const text = (v: unknown, max: number): string => (typeof v === "string" ? v.slice(0, max) : "");
+/** B4-sec M-3, m-2: a title must show something: at least one character that is not whitespace, a control or format character
+ *  (\p{Cf}), a Default_Ignorable_Code_Point (joiners, bidi marks, variation selectors, Hangul fillers, tags…), a combining mark
+ *  (Mn, Me) or the Braille blank U+2800 (the API's visible_char applies the same rule). It is stored as typed otherwise. */
+const INVISIBLE = /[\s\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\p{Mn}\p{Me}\u115F\u1160\u3164\uFFA0\u2800]/gu;
+const titleOk = (t: string) => !!t && t.length <= MAX_TITLE && t.replace(INVISIBLE, "") !== "";
 
 export function threadView(v: unknown): Record<string, unknown> | null {
   const t = obj(v);
@@ -67,7 +74,9 @@ export function threadView(v: unknown): Record<string, unknown> | null {
   if (!tid) return null;
   return { tid, legacy: tid === "legacy", title: text(t.title, 200), titleSource: t.title_source === "owner" || t.title_source === "auto" ? t.title_source : "default",
     pinned: t.pinned === true, pinnedAt: num(t.pinned_at), archived: t.archived === true, archivedAt: num(t.archived_at), hidden: t.hidden === true,
-    hiddenAt: num(t.hidden_at), lastActivityAt: num(t.last_activity_at), lastReadAt: num(t.last_read_at), createdAt: num(t.created_at), version: num(t.version) ?? 1 };
+    hiddenAt: num(t.hidden_at), lastActivityAt: num(t.last_activity_at), lastReadAt: num(t.last_read_at), createdAt: num(t.created_at), version: num(t.version) ?? 1,
+    // B6-4 (the API's read_state): present only when the API says it; an older API has no such field and the row is exactly as before
+    ...(typeof t.unread === "boolean" ? { unread: t.unread } : {}) };
 }
 export function sendView(v: unknown): Record<string, unknown> | null {
   const s = obj(v);
@@ -108,7 +117,8 @@ const stateRow = (v: unknown) => {
   const s = obj(v);
   if (s.unknown === true) return { unknown: true };
   if (s.exists === false) return { exists: false };
-  return { exists: true, archived: s.archived === true, archiveReason: tok(s.archive_reason), lastActivityAt: num(s.last_activity_at), hasActiveRun: s.has_active_run === true };
+  return { exists: true, archived: s.archived === true, archiveReason: tok(s.archive_reason), lastActivityAt: num(s.last_activity_at), hasActiveRun: s.has_active_run === true,
+    ...(num(s.age_ms) !== null ? { ageMs: num(s.age_ms) } : {}) }; // PR #72: how old the API's cached read is (absent from an older API)
 };
 const settingsView = (v: unknown) => {
   const j = obj(v), m = obj(j.model), th = obj(j.thinking), f = obj(j.fast);
@@ -119,11 +129,32 @@ const settingsView = (v: unknown) => {
     fast: { enabled: typeof f.enabled === "boolean" ? f.enabled : null } };
 };
 
+/** B6: the sources a global search may ask for (the API/engine decide what each one means; never a key from the browser). */
+const SOURCES = new Set(["app", "main", "whatsapp_owner"]);
+/** Search hits in the fixed shape the browser reads. A hit that does not fit the contract is DROPPED (an `app` hit needs a tid, the
+ *  others have none; a source outside the three is never shown), so nothing out of scope can reach the screen even from a newer API. */
+export function searchHits(v: unknown): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  for (const raw of Array.isArray(v) ? v : []) {
+    const r = obj(raw);
+    const source = typeof r.source === "string" && SOURCES.has(r.source) ? r.source : r.source === undefined ? "app" : null; // an API from before B6: app only
+    if (!source || typeof r.message_id !== "string" || !MSG.test(r.message_id)) continue;
+    if (source === "app" ? !tidOr(r.tid) : r.tid !== null && r.tid !== undefined) continue;
+    out.push({ source, tid: source === "app" ? r.tid : null, messageId: r.message_id, role: r.role === "assistant" ? "assistant" : "user", at: num(r.at) ?? 0, snippet: text(r.snippet, 400) });
+  }
+  return out.slice(0, 25);
+}
+/** The pre-B6 hit shape (tid, messageId, role, at, snippet): app hits only. */
+const legacyHits = (v: unknown) => searchHits(v).filter((h) => h.source === "app").map(({ source: _s, ...h }) => h);
+
 export type ThreadsCtx = {
   deps: Deps & { fetchImpl?: typeof fetch };
   account: string | null;
   readJson: (req: Request) => Promise<Record<string, unknown> | undefined>;
   readJsonCapped: (req: Request, max: number) => Promise<Record<string, unknown> | undefined>;
+  /** The browser's own abort (B6): passed to the API call of a SEARCH only, so a search the owner abandoned stops costing engine calls.
+   *  Never passed to a send or any write: an abort there must not cancel work that may already be under way. */
+  signal?: AbortSignal;
 };
 
 /** Bytes of one thread message's media (an image/file), through the API, signed WITH the account; capped, never redirected. */
@@ -162,14 +193,19 @@ async function threadMedia(ctx: ThreadsCtx, body: { tid: string; msg: string; re
   finally { clearTimeout(timer); }
 }
 
+/** Photos refused here, before the API (nothing reserved): a definite refusal, 400 bad_request or 413 too_large with the reason
+ *  (B4-sec M-1: one over the conversation's 6 MiB is answered here, never sent on to come back as an unreadable answer). */
+const imageRefusal = (code: string) => (code === "bad_request" ? err("bad_request", 400) : err("too_large", 413, { reason: code }));
+
 /** Returns a Response for a `threads` route, or null when `route` is not one. */
 export async function handleBashtThreads(req: Request, route: string, ctx: ThreadsCtx): Promise<Response | null> {
   if (route !== "threads" && !route.startsWith("threads/")) return null;
   const parts = route.split("/").slice(1);
   const { deps } = ctx;
   /** One signed call WITH the account. `send`: an unreadable outcome is `outcome_unknown` (it may have reached the engine). */
-  const api = async (p: string, body: unknown, pick: (j: Record<string, unknown>) => Response, o: { timeoutMs?: number; send?: boolean } = {}) => {
-    const r = await deps.callBackend({ path: `${API}/${p}`, method: "POST", body, account: ctx.account, env: deps.env, timeoutMs: o.timeoutMs ?? 20_000, maxBytes: 512 * 1024 });
+  const api = async (p: string, body: unknown, pick: (j: Record<string, unknown>) => Response, o: { timeoutMs?: number; send?: boolean; signal?: AbortSignal } = {}) => {
+    const r = await deps.callBackend({ path: `${API}/${p}`, method: "POST", body, account: ctx.account, env: deps.env, timeoutMs: o.timeoutMs ?? 20_000, maxBytes: 512 * 1024,
+      ...(o.signal ? { signal: o.signal } : {}) });
     if (r.kind === "ok" && r.status === 200) return pick(obj(r.json));
     if (r.kind === "ok") {
       const d = obj(obj(r.json).detail);
@@ -185,6 +221,8 @@ export async function handleBashtThreads(req: Request, route: string, ctx: Threa
         return err(r.status === 422 ? "bad_request" : code, status, extra);
       }
       if (r.status === 404) return err("not_found", 404);
+      // B4-sec M-1: the API answers 413 only BEFORE anything is reserved (its body limit, or its photo check): a definite refusal
+      if (r.status === 413) return err("too_large", 413);
       return o.send ? err("outcome_unknown", 502) : err("unavailable", 502);
     }
     // 401/403 on the internal hop: the session carries no account the API accepts (or a signature problem): never "sent"
@@ -209,7 +247,7 @@ export async function handleBashtThreads(req: Request, route: string, ctx: Threa
       const data = await ctx.readJson(req);
       if (!data) return err("bad_request", 400);
       const title = typeof data.title === "string" ? data.title.trim() : undefined;
-      if (title !== undefined && (!title || title.length > MAX_TITLE)) return err("bad_request", 400);
+      if (title !== undefined && !titleOk(title)) return err("bad_request", 400, { reason: "bad_title" });
       if (data.tid !== undefined && (typeof data.tid !== "string" || !/^[0-9a-f]{32}$/.test(data.tid))) return err("bad_request", 400);
       return api("create", { ...(data.tid ? { tid: data.tid } : {}), ...(title ? { title } : {}) }, (j) => {
         const t = threadView(j.thread); return t ? ok({ thread: t, created: j.created === true }) : err("unavailable", 502);
@@ -228,12 +266,42 @@ export async function handleBashtThreads(req: Request, route: string, ctx: Threa
     // the account's unsettled sends in its visible conversations (a read; the API keeps no text)
     return api("sends/pending", { limit: 100 }, (j) => ok({ sends: (Array.isArray(j.sends) ? j.sends : []).map(sendView).filter(Boolean) }));
   }
-  if (parts.length === 1 && parts[0] === "search" && req.method === "GET") {
-    const q = (new URL(req.url).searchParams.get("q") ?? "").trim();
+  if (parts.length === 1 && parts[0] === "search" && (req.method === "POST" || req.method === "GET")) {
+    // B6 (review m-d): the query travels in the BODY. The GET ?q= form is a COMPATIBILITY SHIM for a page cached before this release
+    // (old scripts only ask {q}; the answer keeps their shape: app hits with a tid). The new client never sends it. Removed one release
+    // after the cache of the previous script is gone. Neither form logs the query, and nothing but fixed fields leaves this function.
+    const legacy = req.method === "GET";
+    const data = legacy ? { q: new URL(req.url).searchParams.get("q") } : await ctx.readJsonCapped(req, 8192);
+    if (!data) return err("bad_request", 400);
+    const q = (typeof data.q === "string" ? data.q : "").trim();
     if (!q || q.length > 200) return err("bad_request", 400);
-    return api("search", { q }, (j) => ok({ results: (Array.isArray(j.results) ? j.results : []).map(obj).filter((r) => tidOr(r.tid) && typeof r.message_id === "string" && MSG.test(r.message_id))
-      .map((r) => ({ tid: r.tid, messageId: r.message_id, role: r.role === "assistant" ? "assistant" : "user", at: num(r.at) ?? 0, snippet: text(r.snippet, 300) })),
-      truncated: j.truncated === true }), { timeoutMs: 35_000 });
+    const body: Record<string, unknown> = { q };
+    if (!legacy) {
+      const sources = data.sources;
+      if (sources !== undefined) {
+        if (!Array.isArray(sources) || sources.length === 0 || sources.length > 3 || !sources.every((x) => typeof x === "string" && SOURCES.has(x))) return err("bad_request", 400);
+        body.sources = [...new Set(sources as string[])];
+      }
+      for (const [k, apiKey] of [["from_ms", "from_ms"], ["to_ms", "to_ms"]] as const) {
+        if (data[k] === undefined) continue;
+        if (num(data[k]) === null) return err("bad_request", 400);
+        body[apiKey] = data[k];
+      }
+      if (typeof body.from_ms === "number" && typeof body.to_ms === "number" && body.from_ms > body.to_ms) return err("bad_request", 400);
+    }
+    const res = await api("search", body, (j) => ok({ results: legacy ? legacyHits(j.results) : searchHits(j.results), truncated: j.truncated === true,
+      ...(legacy ? {} : { indexing: j.indexing === true }) }), { timeoutMs: 35_000, ...(ctx.signal ? { signal: ctx.signal } : {}) });
+    if (legacy) res.headers.set("Deprecation", "true");
+    if (res.status === 429) res.headers.set("Retry-After", "15"); // the browser retries once by itself after this (its cap is 60 s)
+    return res;
+  }
+  if (parts.length === 1 && parts[0] === "read" && write) {
+    // B6-4: mark a conversation read (monotonic on the server; the browser never names a time that moves it backwards)
+    const data = await ctx.readJson(req);
+    const tid = typeof data?.tid === "string" ? data.tid : "";
+    if (!data || !TID.test(tid)) return err("bad_request", 400);
+    if (data.upto_ms !== undefined && num(data.upto_ms) === null) return err("bad_request", 400);
+    return api("read", { tid, ...(data.upto_ms !== undefined ? { upto_ms: data.upto_ms } : {}) }, (j) => ok({ tid: tidOr(j.tid) ?? tid, lastReadAt: num(j.last_read_at), unread: j.unread === true }));
   }
   if (parts.length === 2 && parts[0] === "legacy" && parts[1] === "reset" && write) {
     return api("legacy/reset", {}, (j) => ok({ at: num(j.at), earlier: j.earlier === true }), { timeoutMs: 70_000 });
@@ -252,7 +320,7 @@ export async function handleBashtThreads(req: Request, route: string, ctx: Threa
       if (data.version !== undefined) { if (num(data.version) === null || (data.version as number) < 1) return err("bad_request", 400); body.version = data.version; }
       if (data.title !== undefined) {
         const t = typeof data.title === "string" ? data.title.trim() : "";
-        if (!t || t.length > MAX_TITLE) return err("bad_request", 400);
+        if (!titleOk(t)) return err("bad_request", 400, { reason: "bad_title" });
         body.title = t;
       }
       for (const k of ["pinned", "archived", "hidden", "read"] as const) {
@@ -273,8 +341,8 @@ export async function handleBashtThreads(req: Request, route: string, ctx: Threa
     if (typeof k !== "string" || !UUID.test(k) || message.length > MAX_MESSAGE) return err("bad_request", 400);
     let images: { mime: string; data: string }[] = [];
     if (data.images !== undefined && !(Array.isArray(data.images) && data.images.length === 0)) {
-      const checked = checkImages(data.images);
-      if ("error" in checked) return err(checked.error === "bad_request" ? "bad_request" : "too_large", checked.error === "bad_request" ? 400 : 413);
+      const checked = checkImages(data.images, THREAD_MAX_IMAGE_BYTES);
+      if ("error" in checked) return imageRefusal(checked.error);
       images = checked.images;
     }
     if (!message.trim() && !images.length) return err("bad_request", 400);
@@ -292,8 +360,8 @@ export async function handleBashtThreads(req: Request, route: string, ctx: Threa
       if (message.length > MAX_MESSAGE) return err("bad_request", 400);
       let images: { mime: string; data: string }[] = [];
       if (data.images !== undefined && !(Array.isArray(data.images) && data.images.length === 0)) {
-        const checked = checkImages(data.images);
-        if ("error" in checked) return err("bad_request", 400);
+        const checked = checkImages(data.images, THREAD_MAX_IMAGE_BYTES);
+        if ("error" in checked) return imageRefusal(checked.error);
         images = checked.images;
       }
       return api("sends/resend", { tid, client_msg_id: k, message, ...(images.length ? { images } : {}) }, sendAnswer, { timeoutMs: SEND_MS, send: true });
@@ -307,10 +375,17 @@ export async function handleBashtThreads(req: Request, route: string, ctx: Threa
     return err("not_found", 404);
   }
   if (rest === "history" && req.method === "GET") {
-    const before = new URL(req.url).searchParams.get("before");
+    const u = new URL(req.url);
+    const before = u.searchParams.get("before"), around = u.searchParams.get("around");
     if (before !== null && !HISTORY_CURSOR.test(before)) return err("bad_request", 400);
-    return api("history", { tid, limit: 50, ...(before ? { before } : {}) }, (j) => ok({ tid, messages: historyRows(j.messages),
-      earlier: typeof j.earlier === "string" && HISTORY_CURSOR.test(j.earlier) ? j.earlier : null, found: j.found !== false }), { timeoutMs: 35_000 });
+    // B6-3: the window around one message (a search hit), ids only. An API that does not know `around` answers the newest page; the
+    // browser notices the message is not in it and pages back instead (features/chat/use-basht jumpTo).
+    if (around !== null && (before !== null || !MSG.test(around))) return err("bad_request", 400);
+    // E2 (history_around): with it the API answers ONE window centred on the message and adds `later` (the newest row id of the window
+    // while newer rows exist: asking `around` for it again continues downward); an API/engine without it answers 409 not_supported
+    return api("history", { tid, limit: 50, ...(before ? { before } : around ? { around } : {}) }, (j) => ok({ tid, messages: historyRows(j.messages),
+      earlier: typeof j.earlier === "string" && HISTORY_CURSOR.test(j.earlier) ? j.earlier : null, found: j.found !== false,
+      ...(around ? { later: typeof j.later === "string" && MSG.test(j.later) ? j.later : null } : {}) }), { timeoutMs: 35_000 });
   }
   if (rest === "media" && req.method === "GET") {
     const u = new URL(req.url);

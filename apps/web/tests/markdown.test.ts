@@ -102,10 +102,13 @@ describe("MessageBody — Markdown", () => {
   });
   it("GFM tables scroll inside a labelled region and take the direction of their text", () => {
     const h = html("| البند | المبلغ |\n|---|---:|\n| فاتورة INV-1 | 1,250.00 |");
-    expect(h).toContain('<div class="md-table" role="region" aria-label="جدول" tabindex="0" dir="rtl"><table>');
-    expect(h).toMatch(/<th>البند<\/th>/);
-    expect(h).toMatch(/<td style="text-align:right">1,250.00<\/td>/);
-    expect(html("| Item | Qty |\n|---|---|\n| Railway | 1 |")).toContain('dir="ltr"><table>');
+    // B5 (P2-B5-7): the region is named by the first header and sits in a box that carries the text's direction; numeric cells are
+    // marked LTR; the GFM alignment is kept
+    expect(h).toContain('<figure class="md-tablebox" dir="rtl">');
+    expect(h).toContain('<div class="md-table" role="region" aria-label="جدول: البند" tabindex="0"><table>');
+    expect(h).toMatch(/<th class="first">البند<\/th>/);
+    expect(h).toMatch(/<td class="num" dir="ltr" style="text-align:right">1,250.00<\/td>/);
+    expect(html("| Item | Qty |\n|---|---|\n| Railway | 1 |")).toContain('<figure class="md-tablebox" dir="ltr">');
   });
   it("containers whose text sits in paragraphs still get the right direction (loose lists, quotes)", () => {
     const h = html("- أول\n\n- ثاني\n\n> اقتباس\n>\n> سطر\n\n- First item\n\n- Second");

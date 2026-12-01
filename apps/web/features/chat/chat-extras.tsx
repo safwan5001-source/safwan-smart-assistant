@@ -41,6 +41,17 @@ export function EarlierButton({ onClick, busy }: { onClick: () => void; busy: bo
   );
 }
 
+/** E2: the way to read the rows BELOW a search window by hand (keyboard, VoiceOver, or after a failed read). */
+export function LaterButton({ onClick, busy, failed }: { onClick: () => void; busy: boolean; failed: boolean }) {
+  return (
+    <div className="earlier-row">
+      <button type="button" className="btn btn-sm" onClick={onClick} disabled={busy} aria-busy={busy}>
+        {busy ? <span className="spinner" aria-hidden="true" /> : <Icon name="arrow-down" size={16} />}{failed ? "تعذّر التحميل، أعد المحاولة" : "عرض الرسائل التالية"}
+      </button>
+    </div>
+  );
+}
+
 export function WindowBanner({ onBack }: { onBack: () => void }) {
   return (
     <div className="window-banner" role="status">

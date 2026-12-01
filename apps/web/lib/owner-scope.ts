@@ -18,4 +18,16 @@ export function setOwnerScope(v: unknown): void {
   listeners.forEach((l) => l());
 }
 export const subscribeOwnerScope = (l: () => void): (() => void) => { listeners.add(l); return () => { listeners.delete(l); }; };
-export const resetOwnerScopeForTests = () => { current = null; listeners.clear(); };
+/** The server CONFIRMED a signed-in owner just now (every authenticated status answer, even with the same scope). Drafts resume
+ *  writing on it after a wipe in another tab (lib/drafts, review I-A). */
+const confirmListeners = new Set<() => void>();
+export function confirmOwnerScope(v: unknown): void {
+  setOwnerScope(v);
+  if (current) confirmListeners.forEach((l) => l());
+}
+export const onOwnerConfirmed = (l: () => void): (() => void) => { confirmListeners.add(l); return () => { confirmListeners.delete(l); }; };
+/** The login gate's status check, run on demand (a wipe was seen: who is signed in now?). */
+let checker: (() => void) | null = null;
+export const setOwnerCheck = (f: () => void): (() => void) => { checker = f; return () => { if (checker === f) checker = null; }; };
+export const requestOwnerCheck = (): void => { checker?.(); };
+export const resetOwnerScopeForTests = () => { current = null; listeners.clear(); confirmListeners.clear(); checker = null; };

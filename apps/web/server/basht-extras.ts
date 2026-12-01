@@ -16,6 +16,9 @@ import type { Deps } from "./basht-chat";
 
 export const MAX_IMAGES = 8;
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+/** B4-sec M-1: a photo in an independent conversation goes through the engine's write link: 6 MiB each (the API's thread limit,
+ *  MAX_IMAGE_BYTES in app/basht_threads.py, = the engine hello's maxImageBytes). The legacy send-media keeps its 10 MiB. */
+export const THREAD_MAX_IMAGE_BYTES = 6 * 1024 * 1024;
 export const MAX_IMAGES_TOTAL = 14 * 1024 * 1024;
 export const MAX_SEND_MEDIA_BODY = 19 * 1024 * 1024;
 export const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
@@ -33,7 +36,7 @@ const B64 = /^[A-Za-z0-9+/]+={0,2}$/;
 export const MEDIA_CODES = new Set(["too_many_images", "image_too_large", "images_too_large", "unsupported_image"]);
 
 type Relay = (apiPath: string, method: "GET" | "POST", body?: unknown, pick?: (j: Record<string, unknown>) => unknown, timeoutMs?: number) => Promise<Response>;
-export type ExtrasCtx = { relay: Relay; deps: Deps & { fetchImpl?: typeof fetch } };
+export type ExtrasCtx = { relay: Relay; deps: Deps & { fetchImpl?: typeof fetch }; account?: string | null };
 
 const HEADERS = { "Cache-Control": "no-store", "Content-Type": "application/json; charset=utf-8", "X-Content-Type-Options": "nosniff" } as const;
 const err = (code: string, status: number) => new Response(JSON.stringify({ error: code }), { status, headers: HEADERS });
@@ -59,7 +62,7 @@ export async function readJsonCapped(req: Request, max: number): Promise<Record<
 export const decodedSize = (b64: string) => Math.floor((b64.length * 3) / 4) - (b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0);
 
 /** The photos of one turn, validated (count, type, base64, sizes). Returns the clean list or an error code. */
-export function checkImages(raw: unknown): { images: { mime: string; data: string }[] } | { error: string } {
+export function checkImages(raw: unknown, maxEach = MAX_IMAGE_BYTES): { images: { mime: string; data: string }[] } | { error: string } {
   if (!Array.isArray(raw) || raw.length === 0) return { error: "bad_request" };
   if (raw.length > MAX_IMAGES) return { error: "too_many_images" };
   let total = 0;
@@ -70,7 +73,7 @@ export function checkImages(raw: unknown): { images: { mime: string; data: strin
     if (!IMAGE_TYPES.has(mime)) return { error: "unsupported_image" };
     if (!data || data.length % 4 !== 0 || !B64.test(data)) return { error: "bad_request" };
     const size = decodedSize(data);
-    if (size > MAX_IMAGE_BYTES) return { error: "image_too_large" };
+    if (size > maxEach) return { error: "image_too_large" };
     total += size;
     if (total > MAX_IMAGES_TOTAL) return { error: "images_too_large" };
     images.push({ mime, data });
@@ -79,13 +82,13 @@ export function checkImages(raw: unknown): { images: { mime: string; data: strin
 }
 
 /** One signed API call whose 200 answer is BYTES (a media file), capped; never follows redirects. */
-async function fetchMedia(deps: ExtrasCtx["deps"], body: { key: string; msg: string; ref: string }): Promise<Response> {
+async function fetchMedia(deps: ExtrasCtx["deps"], body: { key: string; msg: string; ref: string }, account: string | null = null): Promise<Response> {
   const cfg = readConfig(deps.env);
   if (!cfg) return err("unavailable", 503);
   const path = "/internal/v1/basht/media";
   const url = new URL(cfg.base.href.replace(/\/+$/, "") + path);
   const json = JSON.stringify(body);
-  const headers = { accept: "*/*", "content-type": "application/json", ...signedHeaders(cfg.secret, { method: "POST", target: url.pathname + url.search, body: json, now: deps.now }) };
+  const headers = { accept: "*/*", "content-type": "application/json", ...signedHeaders(cfg.secret, { method: "POST", target: url.pathname + url.search, body: json, account, now: deps.now }) };
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), 50_000);
   try {
@@ -137,15 +140,21 @@ export async function handleBashtExtras(req: Request, route: string, ctx: Extras
     const u = new URL(req.url);
     const key = u.searchParams.get("key") ?? ""; const msg = u.searchParams.get("msg") ?? ""; const ref = u.searchParams.get("ref") ?? "";
     if (!KEY.test(key) || !MSG.test(msg) || !REF.test(ref)) return err("bad_request", 400);
-    return fetchMedia(ctx.deps, { key, msg, ref });
+    return fetchMedia(ctx.deps, { key, msg, ref }, ctx.account ?? null);
   }
   if (req.method === "POST" && route === "new") {
     return relay("/internal/v1/basht/new", "POST", {}, (j) => ({ at: typeof j.at === "number" ? j.at : null, earlier: j.earlier === true }), 70_000);
   }
-  if (req.method === "GET" && route === "search") {
-    const q = (new URL(req.url).searchParams.get("q") ?? "").trim();
+  // B6 (review m-d): the search text travels in the BODY (POST). The GET ?q= form below is a COMPATIBILITY SHIM for a page cached
+  // before this release (a service-worker/browser cache can still hold the old script for a while): the new client never uses it.
+  // It is removed once no such client can exist (one release later); it answers with a `Deprecation` header meanwhile.
+  if (route === "search" && (req.method === "GET" || req.method === "POST")) {
+    const raw = req.method === "GET" ? new URL(req.url).searchParams.get("q") : (await readJsonCapped(req, 4096))?.q;
+    const q = (typeof raw === "string" ? raw : "").trim();
     if (!q || q.length > 200) return err("bad_request", 400);
-    return relay("/internal/v1/basht/search", "POST", { q }, (j) => ({ results: Array.isArray(j.results) ? j.results : [] }), 35_000);
+    const res = await relay("/internal/v1/basht/search", "POST", { q }, (j) => ({ results: Array.isArray(j.results) ? j.results : [] }), 35_000);
+    if (req.method === "GET") res.headers.set("Deprecation", "true");
+    return res;
   }
   return null;
 }

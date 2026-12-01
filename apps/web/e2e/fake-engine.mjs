@@ -11,18 +11,34 @@
 //   "#embed"  the reply carries the webchat markup ([embed …], <details>) the app must not render
 //   "#hold"   the engine accepts at once but its ANSWER to the send is held 8 s (a send still in flight while the owner moves on;
 //             adopted from the review's probe)
+//   "#table" / "#report"  (B5) the reply is a wide Markdown table / a long Markdown report (fixtures in chat-fixtures.mjs)
+//   "#stream" (B5) the reply grows in steps of ~400 characters every 300 ms (a streaming reply, up to ~8k characters)
+// `rich: true` (B5, the chat-ui tests): a catalog of several providers with thinking levels and fast mode, per-conversation settings
+// that the reads reflect (model / thinking / fast, as the engine does), and history paged by `limit` + an `earlier` cursor.
+// `eng.seed(tid, rows)` puts rows into a conversation's history (test data). The defaults (no `rich`) are unchanged.
+// B6: `/events` is a real LONG POLL (honours `after` and `wait`, wakes when `eng.emit(type, thread)` adds a record); `eng.restartFeed(epoch)`
+// starts a new ring (a new `epoch`, ids from 1); `extraSessions: true` adds the owner's READABLE conversations (BASHT's main session and
+// the direct WhatsApp chat, plus a WhatsApp GROUP that must never be offered) with history by key incl. `around` — `eng.seedKey(key, rows)`.
+// E2: the thread history route speaks `?around=<id>&limit=N` (feature history.around.v1): a window of N rows centred on the message with
+// the cursors `earlier` ("before<index>", as the `before` pages) and `later` (the newest row id of the window while newer rows exist), or
+// found:false. `eng.state.aroundFails = true` makes the engine refuse `around` (500): the web falls back to paging.
 import { createServer } from "node:https";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { REPLY_FIXTURES, RICH_MODELS, streamChunks } from "./chat-fixtures.mjs";
 
 const BOOT = "a1b2c3d4e5f6";
 const SHA = "26d12d45c4d872bcecd9f959972a9367121c9dd93cfe6a61522811aa9db766cc";
 const FEATURES = ["voice.speak.v2", "voice.transcribe.v1", "voice.status.v1", "signing.v1", "history.images.v1", "media.inline.v1", "media.guard.v1",
-  "runs.runId.v1", "errorCode.rate_limited.v1", "sessions.multi.v1", "send.ws.v1", "events.thread.v1"];
+  "runs.runId.v1", "errorCode.rate_limited.v1", "sessions.multi.v1", "send.ws.v1", "events.thread.v1", "history.around.v1"];
 const TID = /^(?:legacy|[0-9a-f]{32})$/;
 
-export async function startFakeEngine({ certDir, token, threads = true, replyMs = 1200 }) {
+export const MAIN_KEY = "agent:main:main";
+export const WA_OWNER_KEY = "agent:main:whatsapp:direct:+966500000000";
+export const WA_GROUP_KEY = "agent:main:whatsapp:group:120363000000000000@g.us";
+
+export async function startFakeEngine({ certDir, token, threads = true, replyMs = 1200, rich = false, extraSessions = false }) {
   execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", join(certDir, "engine-key.pem"), "-out", join(certDir, "engine-cert.pem"),
     "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"], { stdio: "ignore" });
   const state = {
@@ -33,8 +49,17 @@ export async function startFakeEngine({ certDir, token, threads = true, replyMs 
     approvals: [],      // bridge-shaped pending approvals
     events: [],
     seq: 0,
+    evSeq: 1000,          // B6: the feed's record ids (a new ring restarts them)
+    epoch: "abcdef01",    // B6: the feed's epoch (changes when the engine restarts)
+    waiters: new Set(),   // B6: long polls waiting for a record
+    keyRows: new Map(),   // B6: rows of the owner's readable conversations by engine key (main, WhatsApp)
   };
-  const thread = (tid) => { if (!state.threads.has(tid)) state.threads.set(tid, { rows: [], archived: false, started: false, lastActivityAt: null }); return state.threads.get(tid); };
+  const wake = () => { for (const w of [...state.waiters]) w(); };
+  /** B6: one record into the feed; wakes the long polls. */
+  const emit = (type, thread = null, extra = {}) => { const e = { id: ++state.evSeq, type, at: Date.now(), session: "app", seen: false, ...(thread ? { thread } : {}), ...extra }; state.events.push(e); wake(); return e; };
+  /** B6: the engine restarted: a new ring (new epoch, ids start over). */
+  const restartFeed = (epoch) => { state.epoch = epoch; state.events = []; state.evSeq = 0; wake(); };
+  const thread = (tid) => { if (!state.threads.has(tid)) state.threads.set(tid, { rows: [], archived: false, started: false, lastActivityAt: null, settings: { model: null, thinking: null, fast: null } }); return state.threads.get(tid); };
   const rowId = () => `row${String(++state.seq).padStart(6, "0")}`;
   const busyIn = () => { for (const r of state.runs.values()) if (r.status === "running") return r.tid; return null; };
   const sendCalls = () => state.calls.filter((c) => c.method === "POST" && /\/threads\/[^/]+\/send$/.test(c.path)).length;
@@ -45,35 +70,112 @@ export async function startFakeEngine({ certDir, token, threads = true, replyMs 
     t.rows.push({ id: rowId(), role: "user", text: message, at: Date.now(), media: [], runId: k });
     const run = { tid, status: "running", text: "", startedAt: Date.now(), finishedAt: null, prompt: message };
     state.runs.set(k, run);
-    const ms = /#slow/.test(message) ? 6000 : replyMs;
-    setTimeout(() => { run.text = "…"; }, Math.min(400, ms / 2));
+    const fixture = Object.keys(REPLY_FIXTURES).find((k) => message.includes(k));
+    const chunks = /#stream/.test(message) ? streamChunks() : null;
+    const ms = /#slow/.test(message) ? 6000 : chunks ? 300 * (chunks.length + 1) : replyMs;
+    setTimeout(() => { if (!chunks) run.text = "…"; }, Math.min(400, ms / 2));
+    if (chunks) chunks.forEach((c, i) => setTimeout(() => { if (run.status === "running") run.text = c; }, 300 * (i + 1)));
     setTimeout(() => {
       if (run.status !== "running") return;
-      const reply = /#embed/.test(message) ? `تم.\n[embed https://example.invalid/frame]\n<details><summary>تفاصيل</summary>سطر داخلي</details>` : `رد باشت على: ${message.replace(/#\w+/g, "").trim()}`;
+      const reply = chunks ? chunks.at(-1) : fixture ? REPLY_FIXTURES[fixture] : /#embed/.test(message) ? `تم.\n[embed https://example.invalid/frame]\n<details><summary>تفاصيل</summary>سطر داخلي</details>` : `رد باشت على: ${message.replace(/#\w+/g, "").trim()}`;
       run.status = "done"; run.text = reply; run.finishedAt = Date.now();
-      t.rows.push({ id: rowId(), role: "assistant", text: reply, at: Date.now(), media: [], runId: k, provider: "mock", model: "echo" });
+      const st = t.settings;
+      t.rows.push({ id: rowId(), role: "assistant", text: reply, at: Date.now(), media: [], runId: k, ...(rich ? splitModel(st.model ?? RICH_DEFAULT) : { provider: "mock", model: "echo" }) });
       t.lastActivityAt = Date.now();
-      state.events.push({ id: 1000 + state.events.length, type: "chat.final", at: Date.now(), session: "app", seen: false, thread: tid });
+      emit("chat.final", tid);
     }, ms);
     return run;
   };
   const runView = (k, r) => ({ ok: true, runId: k, thread: r.tid, status: r.status, text: r.text, phase: r.status === "running" ? "starting_model" : null, steps: [],
     startedAt: r.startedAt, finishedAt: r.finishedAt, interrupted: false, resumed: null, boot: BOOT });
 
+  // ── rich mode (B5): the catalog, per-conversation settings and paged history, shaped like the engine contract ──
+  const RICH_DEFAULT = RICH_MODELS.find((x) => x.recommended && x.available)?.id ?? RICH_MODELS[0].id;
+  const splitModel = (id) => { const i = id.indexOf("/"); return { provider: id.slice(0, i), model: id.slice(i + 1) }; };
+  const rowOf = (id) => RICH_MODELS.find((x) => x.id === id);
+  const richState = (t, tid) => {
+    const id = t.settings.model ?? RICH_DEFAULT, row = rowOf(id);
+    return { ok: true, thread: tid, started: t.started, model: { id: t.started ? id : null, source: t.settings.model ? "override" : "default" },
+      thinking: { level: t.settings.thinking, default: row?.thinkingDefault ?? null, levels: row?.thinkingLevels ?? [] },
+      fast: { enabled: t.settings.fast }, archived: t.archived };
+  };
+  const richSet = (t, what, b) => {
+    if (what === "model") {
+      if (b?.model === "default") { t.settings.model = null; return [200, { ok: true }]; }
+      const row = rowOf(b?.model);
+      if (!row) return [400, { ok: false, error: "unknown_model" }];
+      if (!row.available) return [409, { ok: false, error: "model_unavailable" }];
+      t.settings.model = row.id; return [200, { ok: true }];
+    }
+    if (what === "thinking") { t.settings.thinking = b?.level === "default" ? null : b?.level ?? null; return [200, { ok: true }]; }
+    t.settings.fast = b?.mode === "on" ? true : b?.mode === "off" ? false : null; return [200, { ok: true }];
+  };
+  /** `?limit=N&before=<cursor>`: the newest N rows before the cursor; the cursor is "before" + the index of the first row returned. */
+  const page = (rows, url) => {
+    const q = new URL(url, "https://x").searchParams;
+    const limit = Math.max(1, Math.min(100, Number(q.get("limit")) || 50));
+    const before = /^before(\d{6})$/.exec(q.get("before") ?? "");
+    const end = before ? Number(before[1]) : rows.length;
+    const start = Math.max(0, end - limit);
+    return { messages: rows.slice(start, end), earlier: start > 0 ? `before${String(start).padStart(6, "0")}` : null };
+  };
+
+  /** B6: history of a readable conversation by key: the newest `limit` rows, a window `around` one id, or the page before a cursor. */
+  const keyPage = (rows, q) => {
+    const limit = Math.max(1, Math.min(100, Number(q.get("limit")) || 50));
+    const around = q.get("around"), before = /^before(\d{6})$/.exec(q.get("before") ?? "");
+    let start, end;
+    if (around) {
+      const i = rows.findIndex((r) => r.id === around);
+      if (i < 0) return { messages: [], hasMore: false, nextOffset: null, earlier: null };
+      start = Math.max(0, i - 10); end = Math.min(rows.length, i + 11);
+    } else { end = before ? Number(before[1]) : rows.length; start = Math.max(0, end - limit); }
+    return { messages: rows.slice(start, end), hasMore: start > 0, nextOffset: null, earlier: start > 0 ? `before${String(start).padStart(6, "0")}` : null };
+  };
+
+  /** E2: `?around=<id>&limit=N` over a thread's rows: N rows centred on the message (floor(N/2) before it), `earlier` / `later` cursors. */
+  const aroundPage = (rows, id, limitRaw) => {
+    const n = Math.max(3, Math.min(100, Number(limitRaw) || 25));
+    const i = rows.findIndex((r) => r.id === id);
+    if (i < 0) return { messages: [], earlier: null, later: null, found: false };
+    const start = Math.max(0, i - Math.floor(n / 2)), end = Math.min(rows.length, start + n);
+    return { messages: rows.slice(start, end), earlier: start > 0 ? `before${String(start).padStart(6, "0")}` : null, later: end < rows.length ? rows[end - 1].id : null, found: true };
+  };
+
   const routes = [
     ["GET", /^\/healthz$/, () => [200, { ok: true, gateway: "ready" }]],
     ["GET", /^\/app\/v1\/status$/, () => [200, { ok: true, engine: { version: "2026.11.1" }, wrapper: { commit: "abc1234" }, features: state.features,
       attachments: { maxImages: 8, maxImageBytes: 6291456 }, link: { state: "up", pendingApprovals: state.approvals.length }, voice: { speak: "unconfigured", reason: "no_tts_config" },
       runs: { active: busyIn() ? 1 : 0, total: busyIn() ? 1 : 0, approvalsPending: state.approvals.length, complete: true }, signing: { mode: "off", active: false }, writeLinkProfile: "A" }]],
-    ["GET", /^\/app\/v1\/sessions$/, () => [200, { sessions: [{ key: "agent:main:app:owner", label: "التطبيق", channel: "app", updatedAt: Date.now(), writable: true }] }]],
+    ["GET", /^\/app\/v1\/sessions$/, () => [200, { sessions: [{ key: "agent:main:app:owner", label: "التطبيق", channel: "app", updatedAt: Date.now(), writable: true },
+      ...(extraSessions ? [{ key: MAIN_KEY, label: "الرئيسية", channel: "main", updatedAt: Date.now() - 5000, writable: false },
+        { key: WA_OWNER_KEY, label: "واتساب", channel: "whatsapp", updatedAt: Date.now() - 4000, writable: false },
+        { key: WA_GROUP_KEY, label: "مجموعة العمل", channel: "whatsapp", updatedAt: Date.now() - 1000, writable: false }] : [])] }]],
     ["GET", /^\/app\/v1\/approvals$/, () => [200, { approvals: state.approvals, partial: false, link: { state: "up", since: Date.now() } }]],
     ["GET", /^\/app\/v1\/approvals\/history/, () => [200, { items: [] }]],
     ["POST", /^\/app\/v1\/approvals\/([^/]+)$/, (m, b) => { const a = state.approvals.find((x) => x.id === decodeURIComponent(m[1])); state.approvals = state.approvals.filter((x) => x !== a);
       return a ? [200, { applied: true, approval: { id: a.id, kind: a.kind, decision: b?.decision, status: "resolved", session: "app" } }] : [404, { ok: false, error: "not_found" }]; }],
-    ["GET", /^\/app\/v1\/events/, () => [200, { events: state.events, epoch: "abcdef01", latest: state.events.length ? state.events.at(-1).id : 0, link: { state: "up" } }]],
-    ["GET", /^\/app\/v1\/models$/, () => [200, { models: [{ id: "mock/echo", name: "Echo", provider: "mock", providerName: "Mock", available: true, contextWindow: 8000, reasoning: false, input: ["text", "image"], selectable: true }], fetchedAt: Date.now() }]],
+    ["GET", /^\/app\/v1\/events/, async (_m, _b, req, res) => {
+      const q = new URL(req.url, "https://x").searchParams;
+      const after = Number(q.get("after")) || 0, wait = Math.min(Number(q.get("wait")) || 0, 25);
+      const view = () => ({ events: state.events.filter((e) => e.id > after).slice(0, 200), epoch: state.epoch, latest: state.events.length ? state.events.at(-1).id : 0, link: { state: "up" } });
+      if (view().events.length || !wait) return [200, view()];
+      await new Promise((resolve) => {
+        const done = () => { clearTimeout(t); state.waiters.delete(done); res.off("close", done); resolve(); };
+        const t = setTimeout(done, wait * 1000);
+        state.waiters.add(done);
+        res.on("close", done); // (the RESPONSE closes when the caller goes away; the request's own 'close' fires as soon as it was read)
+      });
+      return [200, view()];
+    }],
+    ["GET", /^\/app\/v1\/models$/, () => [200, rich ? { models: RICH_MODELS, fetchedAt: Date.now() } : { models: [{ id: "mock/echo", name: "Echo", provider: "mock", providerName: "Mock", available: true, contextWindow: 8000, reasoning: false, input: ["text", "image"], selectable: true }], fetchedAt: Date.now() }]],
     ["GET", /^\/app\/v1\/model$/, () => [200, { model: { id: "mock/echo", provider: "mock", source: "default" }, thinking: { level: null, default: null, levels: [] }, fast: { supported: false, enabled: null } }]],
-    ["GET", /^\/app\/v1\/history\?/, () => [200, { messages: thread("legacy").rows, hasMore: false, nextOffset: null, earlier: null }]],
+    ["GET", /^\/app\/v1\/history\?/, (_m, _b, req) => {
+      const q = new URL(req.url, "https://x").searchParams;
+      const key = q.get("key") ?? "";
+      if (state.keyRows.has(key)) return [200, keyPage(state.keyRows.get(key), q)];
+      return [200, { messages: thread("legacy").rows, hasMore: false, nextOffset: null, earlier: null }];
+    }],
     // ── B4 threads ──
     ["POST", /^\/app\/v1\/threads\/([^/]+)\/send$/, (m, b, req) => {
       const tid = m[1], k = b?.clientMsgId, message = typeof b?.message === "string" ? b.message : "";
@@ -103,12 +205,25 @@ export async function startFakeEngine({ certDir, token, threads = true, replyMs 
       const t = state.threads.get(tid);
       return [tid, !t ? { exists: false } : { exists: true, archived: t.archived, archiveReason: t.archived ? "age-retention" : null, lastActivityAt: t.lastActivityAt, hasActiveRun: busyIn() === tid }];
     })) }]],
-    ["GET", /^\/app\/v1\/threads\/([^/]+)\/history/, (m) => [200, { ok: true, thread: m[1], messages: thread(m[1]).rows, earlier: null, found: true }]],
+    ["GET", /^\/app\/v1\/threads\/([^/]+)\/history/, (m, _b, req) => {
+      const q = new URL(req.url, "https://x").searchParams;
+      if (q.has("around")) {
+        if (state.aroundFails) return [500, { ok: false, error: "boom" }];
+        return [200, { ok: true, thread: m[1], ...aroundPage(thread(m[1]).rows, q.get("around"), q.get("limit")) }];
+      }
+      return [200, { ok: true, thread: m[1], ...(rich ? page(thread(m[1]).rows, req.url) : { messages: thread(m[1]).rows, earlier: null }), found: true }];
+    }],
     ["POST", /^\/app\/v1\/threads\/search$/, (_m, b) => [200, { ok: true, truncated: false, results: (b?.tids ?? []).flatMap((tid) => (state.threads.get(tid)?.rows ?? [])
       .filter((r) => typeof b.q === "string" && r.text.includes(b.q)).map((r) => ({ tid, messageId: r.id, role: r.role, at: r.at, snippet: r.text.slice(0, 120) }))) }]],
     ["GET", /^\/app\/v1\/threads\/([^/]+)\/model$/, (m) => { const t = thread(m[1]);
+      if (rich) return [200, richState(t, m[1])];
       return [200, { ok: true, thread: m[1], started: t.started, model: { id: t.started ? "mock/echo" : null, source: "default" }, thinking: { level: null, default: null, levels: [] }, fast: { enabled: null }, archived: t.archived }]; }],
-    ["POST", /^\/app\/v1\/threads\/([^/]+)\/(model|thinking|fast)$/, (m) => (thread(m[1]).started ? [200, { ok: true }] : [409, { ok: false, error: "not_started" }])],
+    ["POST", /^\/app\/v1\/threads\/([^/]+)\/(model|thinking|fast)$/, (m, b) => {
+      const t = thread(m[1]);
+      if (!t.started) return [409, { ok: false, error: "not_started" }];
+      if (rich) return richSet(t, m[2], b);
+      return [200, { ok: true }];
+    }],
     ["POST", /^\/app\/v1\/threads\/([^/]+)\/restore$/, (m) => { const t = state.threads.get(m[1]); if (!t) return [404, { ok: false, error: "not_found" }]; t.archived = false; return [200, { ok: true, thread: m[1], restored: true }]; }],
     ["POST", /^\/app\/v1\/threads\/legacy\/reset$/, () => [200, { ok: true, at: Date.now(), earlier: false }]],
   ];
@@ -125,7 +240,7 @@ export async function startFakeEngine({ certDir, token, threads = true, replyMs 
       for (const [method, rx, h] of routes) {
         const m = rx.exec(path);
         if (method !== req.method || !m) continue;
-        const out = h(m, body, req);
+        const out = await h(m, body, req, res);
         if (out === null) return; // the connection was dropped on purpose
         if (/\/send$/.test(path) && /#hold/.test(body?.message ?? "")) await new Promise((r) => setTimeout(r, 8000));
         res.writeHead(out[0], { "content-type": "application/json" });
@@ -138,6 +253,10 @@ export async function startFakeEngine({ certDir, token, threads = true, replyMs 
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const port = server.address().port;
-  return { url: `https://localhost:${port}`, caFile: join(certDir, "engine-cert.pem"), state, thread, sendCalls, boot: BOOT,
+  /** Test data: rows put straight into a conversation's history (oldest first). Marks the conversation started. */
+  /** B6: rows of a readable conversation (main, WhatsApp) by engine key, oldest first. */
+  const seedKey = (key, rows) => { state.keyRows.set(key, rows.map((r) => ({ id: rowId(), media: [], ...r }))); };
+  const seed = (tid, rows) => { const t = thread(tid); t.started = true; for (const r of rows) t.rows.push({ id: rowId(), media: [], ...r }); t.lastActivityAt = Date.now(); };
+  return { url: `https://localhost:${port}`, caFile: join(certDir, "engine-cert.pem"), state, thread, seed, seedKey, emit, restartFeed, sendCalls, boot: BOOT,
     stop: () => new Promise((r) => { server.closeAllConnections(); server.close(() => r()); }) };
 }

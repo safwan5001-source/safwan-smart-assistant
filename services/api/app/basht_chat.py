@@ -34,7 +34,8 @@ from starlette.concurrency import run_in_threadpool
 from .audit import audit_log
 from .basht_core import ENV_VAR as URL_VAR
 from .basht_signing import engine_request, ensure_signed
-from .service_auth import MAX_AUDIO_BODY_BYTES, ServiceCall, require_service_call, require_service_call_audio
+from .auth.owner import owner_service_call, owner_service_call_audio
+from .service_auth import MAX_AUDIO_BODY_BYTES, ServiceCall
 
 TOKEN_VAR = "BASHT_APP_TOKEN"
 MIN_TOKEN = 32
@@ -243,7 +244,7 @@ def _run_view(j: dict) -> dict:
 
 
 @router.get("/sessions")
-def sessions(_: ServiceCall = Depends(require_service_call)):
+def sessions(_: ServiceCall = Depends(owner_service_call)):
     j = _guard(lambda: _call("GET", "/sessions"))
     rows = j.get("sessions") if isinstance(j.get("sessions"), list) else []
     out = [{"key": _text(r.get("key"), 260), "label": _text(r.get("label"), 80), "channel": _text(r.get("channel"), 32),
@@ -262,7 +263,7 @@ class HistoryBody(BaseModel):
 
 
 @router.post("/history")
-def history(body: HistoryBody, _: ServiceCall = Depends(require_service_call)):
+def history(body: HistoryBody, _: ServiceCall = Depends(owner_service_call)):
     """POST with a JSON body: the BFF only ever calls fixed /internal/v1/* paths (no query strings, see apps/web/server/backend.ts)."""
     if not _KEY_RE.fullmatch(body.key):
         raise HTTPException(status_code=400, detail={"code": "bad_request"})
@@ -319,7 +320,7 @@ class SendBody(BaseModel):
 
 
 @router.post("/send")
-def send(body: SendBody, _: ServiceCall = Depends(require_service_call)):
+def send(body: SendBody, _: ServiceCall = Depends(owner_service_call)):
     msg = body.message.strip()
     if not msg:
         raise HTTPException(status_code=422, detail={"code": "empty_message"})
@@ -339,14 +340,14 @@ def send(body: SendBody, _: ServiceCall = Depends(require_service_call)):
 
 
 @router.get("/runs/{run_id}")
-def run(run_id: str, _: ServiceCall = Depends(require_service_call)):
+def run(run_id: str, _: ServiceCall = Depends(owner_service_call)):
     if not _RUN_RE.fullmatch(run_id):
         raise HTTPException(status_code=404, detail={"code": "not_found"})
     return _run_view(_guard(lambda: _call("GET", f"/runs/{run_id}")))
 
 
 @router.post("/runs/{run_id}/stop")
-def stop(run_id: str, _: ServiceCall = Depends(require_service_call)):
+def stop(run_id: str, _: ServiceCall = Depends(owner_service_call)):
     if not _RUN_RE.fullmatch(run_id):
         raise HTTPException(status_code=404, detail={"code": "not_found"})
     _guard(lambda: _call("POST", f"/runs/{run_id}/stop", {}))
@@ -366,14 +367,14 @@ def _model_guard(fn):
 
 
 @router.get("/models")
-def models(_: ServiceCall = Depends(require_service_call)):
+def models(_: ServiceCall = Depends(owner_service_call)):
     j = _model_guard(lambda: _call("GET", "/models"))
     rows = [m for m in (_model_row(r) for r in (j.get("models") if isinstance(j.get("models"), list) else [])) if m]
     return {"models": rows[:200], "fetched_at": _int(j.get("fetchedAt"))}
 
 
 @router.get("/model")
-def model(_: ServiceCall = Depends(require_service_call)):
+def model(_: ServiceCall = Depends(owner_service_call)):
     j = _model_guard(lambda: _call("GET", "/model"))
     m = j.get("model") if isinstance(j.get("model"), dict) else {}
     t = j.get("thinking") if isinstance(j.get("thinking"), dict) else {}
@@ -421,7 +422,7 @@ def _set(kind: str, path: str, body: dict, value: str) -> dict:
 
 
 @router.post("/model")
-def set_model(body: ModelBody, _: ServiceCall = Depends(require_service_call)):
+def set_model(body: ModelBody, _: ServiceCall = Depends(owner_service_call)):
     want = body.model.strip()
     if want != "default" and not _MODEL_RE.fullmatch(want):
         raise HTTPException(status_code=400, detail={"code": "bad_request"})
@@ -431,7 +432,7 @@ def set_model(body: ModelBody, _: ServiceCall = Depends(require_service_call)):
 
 
 @router.post("/thinking")
-def set_thinking(body: ThinkingBody, _: ServiceCall = Depends(require_service_call)):
+def set_thinking(body: ThinkingBody, _: ServiceCall = Depends(owner_service_call)):
     level = body.level.strip()
     if not _LEVEL_RE.fullmatch(level):
         raise HTTPException(status_code=400, detail={"code": "bad_request"})
@@ -440,7 +441,7 @@ def set_thinking(body: ThinkingBody, _: ServiceCall = Depends(require_service_ca
 
 
 @router.post("/fast")
-def set_fast(body: FastBody, _: ServiceCall = Depends(require_service_call)):
+def set_fast(body: FastBody, _: ServiceCall = Depends(owner_service_call)):
     _set("fast", "/fast", {"mode": body.mode}, body.mode)
     return {"mode": body.mode}
 
@@ -564,7 +565,7 @@ def _engine_status_raw() -> tuple[Any, bool, bool, int]:
 
 
 @router.get("/voice-status")
-def voice_status(_: ServiceCall = Depends(require_service_call)):
+def voice_status(_: ServiceCall = Depends(owner_service_call)):
     """Never an error to the UI: any failure, an unconfigured or an older engine answers 200 `{speak: "unknown"}`."""
     raw, failed, _fresh, _age = _engine_status_raw()
     return {"speak": "unknown"} if failed else _voice_status_view(raw)
@@ -575,6 +576,28 @@ ENGINE_FEATURES = VOICE_FEATURES + ("history.images.v1", "media.inline.v1", "med
 # B4 (P2-B4-2): the engine's thread capabilities (src/thread-keys.js THREAD_FEATURES). Passed on ONLY while the API's BASHT_THREADS
 # flag is on: with it off /engine-status is exactly what it was, whatever the engine advertises.
 THREAD_FEATURES = ("sessions.multi.v1", "send.ws.v1", "events.thread.v1")
+
+
+# B6: the engine's search scope (app conversations + main + the owner's direct WhatsApp) and its per-conversation live events.
+SEARCH_SCOPE_V2 = "search.scope.v2"
+# B6 (E2): GET /threads/:tid/history?around=<messageId>: a window centred on one message (a search hit opens at its message in one read).
+HISTORY_AROUND = "history.around.v1"
+
+
+def b6_capabilities(engine_features: Any) -> dict[str, bool]:
+    """B6 capabilities as the app sees them in /engine-status `capabilities` (only with BASHT_THREADS on; off, the key is absent).
+    Each is true ONLY when its env flag is "on" AND its requirement holds; a fixed set of booleans, nothing else passes:
+      search_v2   BASHT_SEARCH_V2 and the engine advertises search.scope.v2 (without it the API falls back to the old body, apps only)
+      sync_v1     BASHT_SYNC and the engine advertises events.thread.v1 (every chat event of the feed names its conversation)
+      read_state  BASHT_READ_STATE (database only: migration 0008 must be applied, which is the owner's step before the flag)
+      history_around  the engine advertises history.around.v1 (no env flag: the route is only used when the app asks for a window)"""
+    from .config import get_settings
+    s = get_settings()
+    have = engine_features if isinstance(engine_features, (set, frozenset, list, tuple)) else ()
+    return {"search_v2": s.basht_threads and s.basht_search_v2 and SEARCH_SCOPE_V2 in have,
+            "sync_v1": s.basht_threads and s.basht_sync and "events.thread.v1" in have,
+            "read_state": s.basht_threads and s.basht_read_state,
+            "history_around": s.basht_threads and HISTORY_AROUND in have}
 
 
 def _engine_features() -> tuple[str, ...]:
@@ -610,6 +633,7 @@ def _engine_status_view(j: Any) -> dict[str, Any]:
     wr = j.get("wrapper")
     out["wrapper"] = {"commit": wr["commit"] if isinstance(wr, dict) and isinstance(wr.get("commit"), str) and _COMMIT_RE.fullmatch(wr["commit"]) else None}
     feats = j.get("features")
+    have: set[str] = set()
     if isinstance(feats, list):
         have = {f for f in feats[:64] if isinstance(f, str) and len(f) <= 40}
         out["features"] = [f for f in _engine_features() if f in have]
@@ -645,6 +669,7 @@ def _engine_status_view(j: Any) -> dict[str, Any]:
         out["signing"] = sv
     from .config import get_settings
     if get_settings().basht_threads:
+        out["capabilities"] = b6_capabilities(have)  # B6 (flag on only): what the owner's app may use; each false unless its flag AND its requirement hold
         # B4 (flag on only; off: exactly the old view): the write link's permission profile (D-B4-10) and whether the D-B4-9 resume
         # guard is configured in the gateway (a boolean read of its config; "configured" is not "loaded"). Fixed values only.
         if j.get("writeLinkProfile") in WRITE_LINK_PROFILES:
@@ -662,7 +687,7 @@ def _engine_status_view(j: Any) -> dict[str, Any]:
 
 
 @router.get("/engine-status")
-def engine_status(_: ServiceCall = Depends(require_service_call)):
+def engine_status(_: ServiceCall = Depends(owner_service_call)):
     """Never an error to the UI: an unconfigured, unreachable or older engine answers 200 `{"ok": false}` (= no answer, nothing guessed)."""
     raw, failed, _fresh, age_ms = _engine_status_raw()
     view = {"ok": False} if failed else _engine_status_view(raw)
@@ -688,7 +713,7 @@ class SpeakBody(BaseModel):
 
 
 @router.post("/speak")
-def speak(body: SpeakBody, _: ServiceCall = Depends(require_service_call)):
+def speak(body: SpeakBody, _: ServiceCall = Depends(owner_service_call)):
     """The text spoken in BASHT's own voice, as audio bytes (one chunk of a reply; the app chunks long replies)."""
     text = body.text.strip()
     if not text:
@@ -711,7 +736,7 @@ def speak(body: SpeakBody, _: ServiceCall = Depends(require_service_call)):
 
 
 @router.post("/transcribe")
-async def transcribe(request: HttpRequest, _: ServiceCall = Depends(require_service_call_audio)):
+async def transcribe(request: HttpRequest, _: ServiceCall = Depends(owner_service_call_audio)):
     """A voice note (raw audio body, signed) -> the engine's transcript. The audio is passed through and never kept."""
     ctype = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
     if ctype not in AUDIO_TYPES:

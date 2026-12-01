@@ -58,10 +58,12 @@ export const BASHT_ERROR_TEXT: Record<string, string> = {
   too_large: "الحجم أكبر من الحد المسموح (التسجيل الصوتي حتى 3 دقائق).", unsupported: "نوع الملف غير مدعوم للعرض.",
   not_found: "المحادثة غير متاحة.", bad_request: "طلب غير صالح.", unavailable: "تعذّر الوصول إلى محرك باشت الآن.", network: "انقطع الاتصال بالخادم.",
   timeout: "تأخّر الرد طويلًا فأُوقف الطلب. أعد المحاولة.",
+  // B4-sec M-7: «محادثة جديدة» of an older app while independent conversations are on (nothing was reset)
+  use_legacy_reset: "المحادثات المستقلة مفعّلة الآن: ابدأ محادثة جديدة من قائمة المحادثات، وأعد ضبط المحادثة الأساسية من قائمتها. حدّث الصفحة.",
 };
 export const bashtErrorText = (code: string) => BASHT_ERROR_TEXT[code] ?? BASHT_ERROR_TEXT.unavailable;
 /** The engine answered and DID NOT take the request (validation, auth, limits, busy). A network error, a timeout or a 5xx may have reached it. */
-const REFUSAL_CODES = new Set(["bad_request", "unauthorized", "forbidden", "disabled", "rate_limited", "busy", "too_many_images", "image_too_large", "images_too_large", "unsupported_image", "too_large", "unsupported"]);
+const REFUSAL_CODES = new Set(["bad_request", "unauthorized", "forbidden", "disabled", "rate_limited", "busy", "use_legacy_reset", "too_many_images", "image_too_large", "images_too_large", "unsupported_image", "too_large", "unsupported"]);
 
 /**
  * Why BASHT's engine voice is unavailable (`reason` of a voice error / voice-status). A fixed list identical to the shared contract
@@ -166,9 +168,12 @@ export function createBashtClient(fetchImpl: Fetch = (...a) => fetch(...a), opts
     },
     /** B2: one owner turn with photos (already downscaled/re-encoded by lib/image-prep). */
     sendMedia: async (message: string, images: BashtImage[]) => (await call<{ runId: string }>("send-media", post({ message, images }))).runId,
+    /** B6-3: the engine key of the read-only conversation a search hit lives in (`main` | `whatsapp_owner`), picked by the SERVER. */
+    viewerKey: async (source: "main" | "whatsapp_owner") => (await call<{ key: string }>(`viewer?source=${source}`)).key,
     /** B1: «محادثة جديدة» — the engine starts a fresh context; earlier messages stay readable. */
     newConversation: () => call<{ at: number | null; earlier: boolean }>("new", post({})),
-    search: async (q: string) => (await call<{ results: BashtHit[] }>(`search?q=${encodeURIComponent(q)}`)).results,
+    /** B6 (m-d): the query travels in the body (POST), never in a URL. The BFF still answers the old GET for pages cached before this. */
+    search: async (q: string) => (await call<{ results: BashtHit[] }>("search", post({ q }))).results,
     send: async (message: string) => (await call<{ runId: string }>("send", post({ message }))).runId,
     run: (id: string) => call<BashtRun>(`runs/${id}`),
     stop: async (id: string) => { await call(`runs/${id}/stop`, post({})); },

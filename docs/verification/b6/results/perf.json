@@ -1,0 +1,840 @@
+{
+ "perf1/perf-i-main": {
+  "stack": "plain",
+  "load": "1.32 0.72 0.42 1/198 5789",
+  "runs": 9,
+  "summary": {
+   "open50ScriptMs": {
+    "median": 98,
+    "min": 57,
+    "max": 190,
+    "samples": [
+     146,
+     104,
+     190,
+     57,
+     98,
+     77,
+     63,
+     101,
+     89
+    ]
+   },
+   "streamMaxLongTaskMs": {
+    "median": 0,
+    "min": 0,
+    "max": 0,
+    "samples": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ]
+   },
+   "streamLongTasksOver50": {
+    "median": 0,
+    "min": 0,
+    "max": 0,
+    "samples": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ]
+   }
+  }
+ },
+ "perf1/perf-ii-b6-off": {
+  "stack": "plain",
+  "load": "1.46 0.94 0.55 1/186 6717",
+  "runs": 9,
+  "summary": {
+   "open50ScriptMs": {
+    "median": 78,
+    "min": 58,
+    "max": 108,
+    "samples": [
+     58,
+     70,
+     75,
+     108,
+     99,
+     83,
+     72,
+     94,
+     78
+    ]
+   },
+   "streamMaxLongTaskMs": {
+    "median": 0,
+    "min": 0,
+    "max": 55,
+    "samples": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     55,
+     0,
+     0,
+     0
+    ]
+   },
+   "streamLongTasksOver50": {
+    "median": 0,
+    "min": 0,
+    "max": 1,
+    "samples": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     1,
+     0,
+     0,
+     0
+    ]
+   }
+  }
+ },
+ "perf1/perf-iii-b6-on-chain": {
+  "stack": "chain",
+  "load": "0.87 1.05 0.75 1/184 8666",
+  "runs": 9,
+  "summary": {
+   "open50ScriptMs": {
+    "median": 72,
+    "min": 55,
+    "max": 126,
+    "samples": [
+     76,
+     71,
+     55,
+     72,
+     66,
+     69,
+     126,
+     119,
+     123
+    ]
+   },
+   "streamMaxLongTaskMs": {
+    "median": 0,
+    "min": 0,
+    "max": 0,
+    "samples": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ]
+   },
+   "streamLongTasksOver50": {
+    "median": 0,
+    "min": 0,
+    "max": 0,
+    "samples": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ]
+   }
+  }
+ },
+ "perf1/perf-iii-b6-on-shim": {
+  "stack": "b6shim",
+  "load": "1.88 1.30 0.75 1/186 7682",
+  "runs": 9,
+  "summary": {
+   "open50ScriptMs": {
+    "median": 81,
+    "min": 71,
+    "max": 117,
+    "samples": [
+     81,
+     103,
+     75,
+     94,
+     88,
+     117,
+     76,
+     71,
+     71
+    ]
+   },
+   "streamMaxLongTaskMs": {
+    "median": 0,
+    "min": 0,
+    "max": 0,
+    "samples": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ]
+   },
+   "streamLongTasksOver50": {
+    "median": 0,
+    "min": 0,
+    "max": 0,
+    "samples": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ]
+   }
+  }
+ },
+ "perf2/perf2-a-ii-b6-off": {
+  "stack": "plain",
+  "load": "1.02 1.09 0.83 1/183 9635",
+  "runs": 9,
+  "summary": {
+   "open50ScriptMs": {
+    "median": 95,
+    "min": 66,
+    "max": 109,
+    "samples": [
+     95,
+     81,
+     85,
+     104,
+     83,
+     103,
+     66,
+     109,
+     108
+    ]
+   },
+   "streamMaxLongTaskMs": {
+    "median": 0,
+    "min": 0,
+    "max": 0,
+    "samples": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ]
+   },
+   "streamLongTasksOver50": {
+    "median": 0,
+    "min": 0,
+    "max": 0,
+    "samples": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ]
+   }
+  }
+ },
+ "perf2/perf2-b-i-main": {
+  "stack": "plain",
+  "load": "0.84 0.98 0.84 1/187 10547",
+  "runs": 9,
+  "summary": {
+   "open50ScriptMs": {
+    "median": 80,
+    "min": 62,
+    "max": 108,
+    "samples": [
+     80,
+     78,
+     62,
+     94,
+     66,
+     108,
+     71,
+     91,
+     91
+    ]
+   },
+   "streamMaxLongTaskMs": {
+    "median": 0,
+    "min": 0,
+    "max": 89,
+    "samples": [
+     0,
+     0,
+     0,
+     89,
+     0,
+     0,
+     0,
+     0,
+     0
+    ]
+   },
+   "streamLongTasksOver50": {
+    "median": 0,
+    "min": 0,
+    "max": 2,
+    "samples": [
+     0,
+     0,
+     0,
+     2,
+     0,
+     0,
+     0,
+     0,
+     0
+    ]
+   }
+  }
+ },
+ "perf2/perf2-c-iii-b6-on-chain": {
+  "stack": "chain",
+  "load": "1.01 0.95 0.86 1/185 11535",
+  "runs": 9,
+  "summary": {
+   "open50ScriptMs": {
+    "median": 98,
+    "min": 71,
+    "max": 148,
+    "samples": [
+     99,
+     130,
+     71,
+     96,
+     79,
+     98,
+     103,
+     148,
+     80
+    ]
+   },
+   "streamMaxLongTaskMs": {
+    "median": 0,
+    "min": 0,
+    "max": 50,
+    "samples": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     50,
+     0,
+     0
+    ]
+   },
+   "streamLongTasksOver50": {
+    "median": 0,
+    "min": 0,
+    "max": 0,
+    "samples": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ]
+   }
+  }
+ },
+ "perf2/perf2-d-i-main": {
+  "stack": "plain",
+  "load": "0.85 0.90 0.86 1/182 12462",
+  "runs": 9,
+  "summary": {
+   "open50ScriptMs": {
+    "median": 79,
+    "min": 62,
+    "max": 113,
+    "samples": [
+     73,
+     87,
+     79,
+     83,
+     76,
+     113,
+     85,
+     62,
+     78
+    ]
+   },
+   "streamMaxLongTaskMs": {
+    "median": 0,
+    "min": 0,
+    "max": 52,
+    "samples": [
+     0,
+     0,
+     52,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ]
+   },
+   "streamLongTasksOver50": {
+    "median": 0,
+    "min": 0,
+    "max": 1,
+    "samples": [
+     0,
+     0,
+     1,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ]
+   }
+  }
+ },
+ "perf2/perf2-e-ii-b6-off": {
+  "stack": "plain",
+  "load": "0.62 0.83 0.84 1/184 13393",
+  "runs": 9,
+  "summary": {
+   "open50ScriptMs": {
+    "median": 97,
+    "min": 81,
+    "max": 145,
+    "samples": [
+     93,
+     110,
+     121,
+     97,
+     84,
+     102,
+     81,
+     145,
+     83
+    ]
+   },
+   "streamMaxLongTaskMs": {
+    "median": 0,
+    "min": 0,
+    "max": 0,
+    "samples": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ]
+   },
+   "streamLongTasksOver50": {
+    "median": 0,
+    "min": 0,
+    "max": 0,
+    "samples": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ]
+   }
+  }
+ },
+ "perf2/perf2-f-iii-b6-on-shim": {
+  "stack": "b6shim",
+  "load": "1.19 0.95 0.88 1/181 14344",
+  "runs": 9,
+  "summary": {
+   "open50ScriptMs": {
+    "median": 93,
+    "min": 70,
+    "max": 148,
+    "samples": [
+     107,
+     102,
+     74,
+     92,
+     148,
+     92,
+     70,
+     99,
+     93
+    ]
+   },
+   "streamMaxLongTaskMs": {
+    "median": 0,
+    "min": 0,
+    "max": 53,
+    "samples": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     53,
+     0,
+     0
+    ]
+   },
+   "streamLongTasksOver50": {
+    "median": 0,
+    "min": 0,
+    "max": 1,
+    "samples": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     1,
+     0,
+     0
+    ]
+   }
+  }
+ },
+ "ab/b6-1": {
+  "stack": "plain",
+  "load": "1.23 0.98 0.90 1/186 15537",
+  "runs": 10,
+  "summary": {
+   "open50ScriptMs": {
+    "median": 78.5,
+    "min": 62,
+    "max": 99,
+    "samples": [
+     99,
+     63,
+     75,
+     82,
+     71,
+     62,
+     74,
+     93,
+     92,
+     93
+    ]
+   },
+   "streamMaxLongTaskMs": {
+    "median": null,
+    "min": null,
+    "max": null,
+    "samples": []
+   },
+   "streamLongTasksOver50": {
+    "median": null,
+    "min": null,
+    "max": null,
+    "samples": []
+   }
+  }
+ },
+ "ab/b6-2": {
+  "stack": "plain",
+  "load": "0.66 0.84 0.86 1/183 16706",
+  "runs": 10,
+  "summary": {
+   "open50ScriptMs": {
+    "median": 78.5,
+    "min": 63,
+    "max": 145,
+    "samples": [
+     82,
+     70,
+     75,
+     63,
+     69,
+     105,
+     145,
+     75,
+     121,
+     98
+    ]
+   },
+   "streamMaxLongTaskMs": {
+    "median": null,
+    "min": null,
+    "max": null,
+    "samples": []
+   },
+   "streamLongTasksOver50": {
+    "median": null,
+    "min": null,
+    "max": null,
+    "samples": []
+   }
+  }
+ },
+ "ab/b6-3": {
+  "stack": "plain",
+  "load": "1.39 1.04 0.92 1/180 17849",
+  "runs": 10,
+  "summary": {
+   "open50ScriptMs": {
+    "median": 80.5,
+    "min": 67,
+    "max": 100,
+    "samples": [
+     86,
+     100,
+     86,
+     73,
+     72,
+     67,
+     75,
+     88,
+     88,
+     74
+    ]
+   },
+   "streamMaxLongTaskMs": {
+    "median": null,
+    "min": null,
+    "max": null,
+    "samples": []
+   },
+   "streamLongTasksOver50": {
+    "median": null,
+    "min": null,
+    "max": null,
+    "samples": []
+   }
+  }
+ },
+ "ab/b6-4": {
+  "stack": "plain",
+  "load": "0.68 0.89 0.89 1/181 19000",
+  "runs": 10,
+  "summary": {
+   "open50ScriptMs": {
+    "median": 91.5,
+    "min": 59,
+    "max": 116,
+    "samples": [
+     97,
+     115,
+     73,
+     59,
+     116,
+     110,
+     80,
+     109,
+     86,
+     83
+    ]
+   },
+   "streamMaxLongTaskMs": {
+    "median": null,
+    "min": null,
+    "max": null,
+    "samples": []
+   },
+   "streamLongTasksOver50": {
+    "median": null,
+    "min": null,
+    "max": null,
+    "samples": []
+   }
+  }
+ },
+ "ab/main-1": {
+  "stack": "plain",
+  "load": "0.75 0.88 0.86 2/185 14960",
+  "runs": 10,
+  "summary": {
+   "open50ScriptMs": {
+    "median": 93.5,
+    "min": 53,
+    "max": 107,
+    "samples": [
+     68,
+     104,
+     91,
+     99,
+     107,
+     53,
+     91,
+     97,
+     96,
+     65
+    ]
+   },
+   "streamMaxLongTaskMs": {
+    "median": null,
+    "min": null,
+    "max": null,
+    "samples": []
+   },
+   "streamLongTasksOver50": {
+    "median": null,
+    "min": null,
+    "max": null,
+    "samples": []
+   }
+  }
+ },
+ "ab/main-2": {
+  "stack": "plain",
+  "load": "0.73 0.88 0.87 1/185 16120",
+  "runs": 10,
+  "summary": {
+   "open50ScriptMs": {
+    "median": 92,
+    "min": 66,
+    "max": 139,
+    "samples": [
+     89,
+     113,
+     113,
+     93,
+     66,
+     85,
+     139,
+     106,
+     78,
+     91
+    ]
+   },
+   "streamMaxLongTaskMs": {
+    "median": null,
+    "min": null,
+    "max": null,
+    "samples": []
+   },
+   "streamLongTasksOver50": {
+    "median": null,
+    "min": null,
+    "max": null,
+    "samples": []
+   }
+  }
+ },
+ "ab/main-3": {
+  "stack": "plain",
+  "load": "0.90 0.89 0.87 1/187 17275",
+  "runs": 10,
+  "summary": {
+   "open50ScriptMs": {
+    "median": 78,
+    "min": 69,
+    "max": 147,
+    "samples": [
+     69,
+     75,
+     97,
+     89,
+     73,
+     147,
+     78,
+     91,
+     69,
+     78
+    ]
+   },
+   "streamMaxLongTaskMs": {
+    "median": null,
+    "min": null,
+    "max": null,
+    "samples": []
+   },
+   "streamLongTasksOver50": {
+    "median": null,
+    "min": null,
+    "max": null,
+    "samples": []
+   }
+  }
+ },
+ "ab/main-4": {
+  "stack": "plain",
+  "load": "0.94 0.98 0.91 1/183 18427",
+  "runs": 10,
+  "summary": {
+   "open50ScriptMs": {
+    "median": 90.5,
+    "min": 77,
+    "max": 111,
+    "samples": [
+     103,
+     101,
+     111,
+     78,
+     109,
+     79,
+     80,
+     101,
+     77,
+     79
+    ]
+   },
+   "streamMaxLongTaskMs": {
+    "median": null,
+    "min": null,
+    "max": null,
+    "samples": []
+   },
+   "streamLongTasksOver50": {
+    "median": null,
+    "min": null,
+    "max": null,
+    "samples": []
+   }
+  }
+ }
+}

@@ -147,13 +147,15 @@ describe("the voice player (one playback at a time)", () => {
 describe("one conversation, one mic", () => {
   const chat = src("features/chat/chat-screen.tsx");
   it("the composer has ONE mic: a voice note with the engine's voice, browser dictation otherwise", () => {
-    expect(chat).toMatch(/\{noteMode\s*\? <button[\s\S]*?recordNote\(\)[\s\S]*?: <button[\s\S]*?dictation\.start\(draft, setDraft\)/);
+    // B5 (P2-B5-2): the composer moved to features/chat/composer.tsx; the screen hands it the same mode and hooks
+    expect(src("features/chat/composer.tsx")).toMatch(/\{noteMode\s*\? <button[\s\S]*?recordNote\(\)[\s\S]*?: <button[\s\S]*?dictation\.start\(draft, setDraft\)/);
+    expect(chat).toMatch(/mic=\{\{ noteMode, recorder, dictation, noteBusy, live: !!live, recordNote: \(\) => void recordNote\(\) \}\}/);
     expect(chat).toMatch(/const noteMode = voiceOn && recorder\.supported && voiceAvail\.transcribe !== "no";/);
   });
   it("a voice note goes through the same send path, is marked, and is never claimed as sent when it was not", () => {
     expect(chat).toMatch(/send: async \(text\) => \{ try \{ await noteDeps\.current\.basht\.send\(text\); \}/); // the same send path
     expect(chat).toMatch(/canSend: \(\) => sendable\.current/);
-    expect(chat).toMatch(/notes\.current\?\.cancel\(\); setDraft\(""\)/); // a composer reset cancels the note in flight
+    expect(chat).toMatch(/const resetComposer = \(\) => \{ [^\n]*notes\.current\?\.cancel\(\);/); // a composer reset cancels the note in flight (B5: the draft stays with its conversation)
     const lib = src("lib/basht-voice.ts");
     expect(lib).toMatch(/await d\.send\(voiceNoteText\(text\)\)/);
     expect(lib).toMatch(/if \(!d\.canSend\(\)\) \{ d\.setDraft\(text\);/);
@@ -161,7 +163,10 @@ describe("one conversation, one mic", () => {
   it("«استمع» is on BASHT's replies only, and the live session speaks in the same conversation", () => {
     // the stable engine row id (a reply being played keeps its state when earlier rows load above it)
     expect(chat).toMatch(/\{m\.role === "assistant" && <ListenButton id=\{m\.id \|\| key\} text=\{m\.text\} \/>\}/);
-    expect(chat).toMatch(/engineBubble\(it\.m, it\.m\.id \? `e-\$\{it\.m\.id\}` : `e-\$\{it\.i\}-\$\{it\.at\}`, engineKey, it\.i\)/);
+    // B5 perf: a reply is keyed by its run (the live bubble of that run shares the key), else by its engine id; index + time last
+    // (lib/row-keys: only a run's LAST assistant row, never while the run is live; tests/row-keys.test.ts)
+    expect(chat).toMatch(/engineBubble\(it\.m, keys\.get\(it\)!, engineKey, it\.i\)/);
+    expect(chat).toMatch(/const ks = rowKeys\(engineRows, liveRunKey\);/);
     // self-contained: the button reads the shared player and the engine's availability itself (safe inside a memoized timeline)
     const btn = src("features/chat/listen-button.tsx");
     expect(btn).toMatch(/usePlayer\(\)/); expect(btn).toMatch(/speakGate\(avail, status\)\.show/);

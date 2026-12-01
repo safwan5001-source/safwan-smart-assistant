@@ -24,7 +24,8 @@ from pydantic import BaseModel, Field, StrictBool
 from . import basht_chat as _chat
 from .basht_signing import engine_request
 from .audit import audit_log
-from .service_auth import ServiceCall, require_service_call
+from .auth.owner import owner_service_call  # B4-sec m-1: a call acting for an account serves the approved owner only
+from .service_auth import ServiceCall
 
 router = APIRouter(prefix="/internal/v1/basht", include_in_schema=False)
 
@@ -170,14 +171,14 @@ def _job_id(job_id: str) -> str:
 
 # ── B5: scheduled tasks ──
 @router.get("/automations")
-def automations(_: ServiceCall = Depends(require_service_call)):
+def automations(_: ServiceCall = Depends(owner_service_call)):
     j = _read("/automations")
     jobs = [x for x in (_job(r) for r in _list(j.get("jobs"))) if x]
     return {"jobs": jobs[:200], "truncated": _b(j.get("truncated")), "fetched_at": _i(j.get("fetchedAt"))}
 
 
 @router.get("/automations/{job_id}/runs")
-def automation_runs(job_id: str, _: ServiceCall = Depends(require_service_call)):
+def automation_runs(job_id: str, _: ServiceCall = Depends(owner_service_call)):
     jid = _job_id(job_id)
     j = _read(f"/automations/{quote(jid, safe='')}/runs?limit=10", listing=False)
     return {"id": jid, "runs": [x for x in (_run(r) for r in _list(j.get("runs"))) if x][:20], "has_more": _b(j.get("hasMore"))}
@@ -197,7 +198,7 @@ def _write(action: str, jid: str, path: str, body: dict, extra: dict) -> dict:
 
 
 @router.post("/automations/{job_id}/run")
-def automation_run(job_id: str, _: ServiceCall = Depends(require_service_call)):
+def automation_run(job_id: str, _: ServiceCall = Depends(owner_service_call)):
     jid = _job_id(job_id)
     j = _write("run", jid, f"/automations/{quote(jid, safe='')}/run", {}, {})
     return {"id": jid, "enqueued": _b(j.get("enqueued"))}
@@ -208,7 +209,7 @@ class EnabledBody(BaseModel):
 
 
 @router.post("/automations/{job_id}/enabled")
-def automation_enabled(job_id: str, body: EnabledBody, _: ServiceCall = Depends(require_service_call)):
+def automation_enabled(job_id: str, body: EnabledBody, _: ServiceCall = Depends(owner_service_call)):
     jid = _job_id(job_id)
     j = _write("enable" if body.enabled else "disable", jid, f"/automations/{quote(jid, safe='')}/enabled", {"enabled": body.enabled}, {})
     return {"id": jid, "enabled": j.get("enabled") if isinstance(j.get("enabled"), bool) else None}
@@ -225,7 +226,7 @@ def _day(d: Any) -> dict | None:
 
 
 @router.get("/usage")
-def usage(_: ServiceCall = Depends(require_service_call)):
+def usage(_: ServiceCall = Depends(owner_service_call)):
     j = _read("/usage")
     a, t = (j.get("app") if isinstance(j.get("app"), dict) else None), (j.get("all") if isinstance(j.get("all"), dict) else None)
     return {
@@ -238,7 +239,7 @@ def usage(_: ServiceCall = Depends(require_service_call)):
 
 # ── B6: memory (read-only) ──
 @router.get("/memory/status")
-def memory_status(_: ServiceCall = Depends(require_service_call)):
+def memory_status(_: ServiceCall = Depends(owner_service_call)):
     j = _read("/memory/status")
     return {
         "state": _one(j.get("state"), ("ok", "stale", "degraded", "disabled", "unavailable", "unknown")) or "unknown",
@@ -260,7 +261,7 @@ def _file(v: Any) -> str | None:
 
 
 @router.post("/memory/search")
-def memory_search(body: SearchBody, _: ServiceCall = Depends(require_service_call)):
+def memory_search(body: SearchBody, _: ServiceCall = Depends(owner_service_call)):
     q = body.q.strip()
     if not q:
         raise HTTPException(status_code=422, detail={"code": "bad_request"})
@@ -289,7 +290,7 @@ class ItemBody(BaseModel):
 
 
 @router.post("/memory/item")
-def memory_item(body: ItemBody, _: ServiceCall = Depends(require_service_call)):
+def memory_item(body: ItemBody, _: ServiceCall = Depends(owner_service_call)):
     j = _read(f"/memory/item?ref={body.ref}&part={body.part}", listing=False)
     audit_log.record("basht.memory", action="view")
     return {"file": _file(j.get("file")), **_text(j)}
@@ -301,7 +302,7 @@ class FileBody(BaseModel):
 
 
 @router.post("/memory/file")
-def memory_file(body: FileBody, _: ServiceCall = Depends(require_service_call)):
+def memory_file(body: FileBody, _: ServiceCall = Depends(owner_service_call)):
     j = _read(f"/memory/file?name={body.name}&part={body.part}", listing=False)
     audit_log.record("basht.memory", action="view", file=body.name)
     return {"name": body.name, "exists": _b(j.get("exists")), "updated_at": _i(j.get("updatedAt")), **_text(j)}
@@ -335,7 +336,7 @@ def _named(rows: Any, cap: int) -> list[dict]:
 
 
 @router.get("/capabilities")
-def capabilities(_: ServiceCall = Depends(require_service_call)):
+def capabilities(_: ServiceCall = Depends(owner_service_call)):
     j = _read("/capabilities", timeout=SLOW_TIMEOUT)
     sk, tl, pl = (j.get(k) if isinstance(j.get(k), dict) else None for k in ("skills", "tools", "plugins"))
     channels = None

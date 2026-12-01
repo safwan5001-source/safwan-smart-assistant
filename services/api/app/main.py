@@ -6,7 +6,7 @@ from typing import Any
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
-from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -35,12 +35,34 @@ from .tools.builtin import register_builtin
 app = FastAPI(title="Safwan Assistant API", version=SERVICE_VERSION)
 
 
+def _unencodable(v: Any, depth: int = 0) -> bool:
+    """A value FastAPI's 422 could not render as UTF-8 (a lone UTF-16 surrogate somewhere in it)."""
+    if isinstance(v, str):
+        try:
+            v.encode("utf-8")
+        except UnicodeEncodeError:
+            return True
+        return False
+    if depth > 8:
+        return False
+    if isinstance(v, dict):
+        return any(_unencodable(x, depth + 1) for x in (*v.keys(), *v.values()))
+    if isinstance(v, (list, tuple)):
+        return any(_unencodable(x, depth + 1) for x in v)
+    return False
+
+
 @app.exception_handler(RequestValidationError)
 async def _validation_error(request, exc):
-    """FastAPI's own 422, unchanged, except when it cannot even be rendered: a lone UTF-16 surrogate in a JSON string ("\\ud800")
-    is refused by pydantic, and echoing it back raised UnicodeEncodeError (a 500). That one case is a plain 400 bad_request."""
+    """FastAPI's 422 WITHOUT the offending input (B4-sec M-1: a 10 MB photo came back whole in the 422, over the BFF's read cap, so a
+    send that was never reserved read as "outcome unknown"; nothing a caller sent is ever echoed back). A lone UTF-16 surrogate in a
+    JSON string ("\\ud800") is still the plain 400 bad_request / bad_message it always was."""
+    errors = exc.errors()
+    if any(_unencodable(e.get("input")) for e in errors):
+        return JSONResponse(status_code=400, content={"detail": {"code": "bad_request", "reason": "bad_message"}})
+    detail = [{k: v for k, v in e.items() if k not in ("input", "url")} for e in errors]
     try:
-        return await request_validation_exception_handler(request, exc)
+        return JSONResponse(status_code=422, content={"detail": jsonable_encoder(detail)})
     except UnicodeEncodeError:
         return JSONResponse(status_code=400, content={"detail": {"code": "bad_request", "reason": "bad_message"}})
 

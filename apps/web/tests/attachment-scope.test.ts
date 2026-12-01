@@ -272,8 +272,9 @@ describe("owner scope plumbing", () => {
   });
   it("the login gate feeds the scope from every status answer (signed out / not authenticated → unknown)", () => {
     const src = readFileSync(join(resolve(__dirname, ".."), "components/owner-gate.tsx"), "utf8");
-    expect(src).toContain("setOwnerScope(s.authenticated ? s.owner_scope : null)");
-    expect(src.indexOf("if (s.unavailable) return;")).toBeLessThan(src.indexOf("setOwnerScope("));   // an outage keeps what was known
+    // (B5 verifier round 2: an authenticated answer also CONFIRMS the owner — lib/drafts resumes writing on it after a wipe)
+    expect(src).toContain("if (s.authenticated) confirmOwnerScope(s.owner_scope); else setOwnerScope(null);");
+    expect(src.indexOf("if (s.unavailable) return;")).toBeLessThan(src.indexOf("confirmOwnerScope(s.owner_scope)"));   // an outage keeps what was known
   });
   it("the status client returns the scope only for an authenticated owner (anything the server sent otherwise is ignored)", async () => {
     const mk = (body: unknown) => createAuthClient((async () => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } })) as typeof fetch);

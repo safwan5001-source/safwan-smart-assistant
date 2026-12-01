@@ -19,6 +19,8 @@ export const KEYS = {
   fired: "safwan-fired-v1",
   pushDevice: "safwan-push-device-v1",
   tombstones: "safwan-reminder-tombstones-v1",
+  /** B5: the composer's drafts, per owner and conversation (lib/drafts owns the format; sign-out wipes it). */
+  drafts: "safwan-drafts-v1",
 } as const;
 
 export const tasksStore = createStore<Task[]>({ key: KEYS.tasks, fallback: [], ...jsonCodec(parseTasks, [] as Task[]) });

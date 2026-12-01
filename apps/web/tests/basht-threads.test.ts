@@ -41,7 +41,7 @@ type Call = { path: string; method?: string; body?: Record<string, unknown>; acc
 let calls: Call[];
 let answer: (c: Call) => unknown;
 const backend = vi.fn(async (c: Call) => {
-  if (c.path === "/internal/v1/auth/session") return ok(200, { account_id: ACCOUNT });
+  if (c.path === "/internal/v1/auth/session") return ok(200, { account_id: ACCOUNT, owner: true });
   calls.push(c);
   return answer(c);
 });

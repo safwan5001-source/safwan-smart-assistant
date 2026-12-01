@@ -118,12 +118,15 @@ export default function ThreadList({ list, openTid, onOpen, onResetLegacy, runni
             const eng = list.engine[t.tid];
             const autoArchived = !!eng && !eng.unknown && eng.archived;
             const running = runningIn === t.tid || (!!eng && !eng.unknown && eng.hasActiveRun);
+            // B6-4 (read_state): activity the owner has not read — a dot and a bolder title; never on the conversation that is open
+            const unread = !t.hidden && t.tid !== openTid && list.isUnread(t);
             const sub = t.hidden ? `حُذفت ${t.hiddenAt ? formatTime(t.hiddenAt) : ""}` : autoArchived ? "مؤرشفة تلقائيًا" : running ? "باشت يرد الآن…" : t.lastActivityAt ? formatTime(t.lastActivityAt) : "";
             return (
-              <li key={t.tid} className={"thread-item" + (t.pinned ? " pinned" : "")} aria-current={!t.hidden && t.tid === openTid ? "true" : undefined} data-tid={t.tid}>
+              <li key={t.tid} className={"thread-item" + (t.pinned ? " pinned" : "") + (unread ? " unread" : "")} data-unread={unread ? "true" : undefined} aria-current={!t.hidden && t.tid === openTid ? "true" : undefined} data-tid={t.tid}>
                 <button type="button" className="thread-open" disabled={t.hidden} onClick={() => { setMenu(null); onOpen(t.tid); }}>
-                  <strong><bdi>{t.title}</bdi></strong>
+                  <strong>{unread && <i className="thread-dot" aria-hidden="true" />}<bdi>{t.title}</bdi></strong>
                   <small className="thread-sub">
+                    {unread && <span className="sr-only">غير مقروءة. </span>}
                     {t.pinned && <span className="thread-pin"><Icon name="pin" size={13} /><span className="sr-only">مثبّتة</span></span>}
                     {t.legacy && t.title !== LEGACY_TITLE && <span className="thread-tag">{THREAD_TEXT.legacyTag}</span>}
                     {running && <span className="thread-live" aria-hidden="true" />}
@@ -236,6 +239,7 @@ export function PendingSendBubble({ p, now, onView, onSendNow, onIgnore, onCopy,
   const text = p.state === "interrupted" ? SEND_BUBBLE_TEXT.interrupted : p.state === "rejected" ? SEND_BUBBLE_TEXT.rejected : SEND_BUBBLE_TEXT.unknown;
   return (
     <article className={"bubble user send-pending " + p.state} data-send={p.clientMsgId} aria-label={text}>
+      <h2 className="sr-only">أنت، {formatTime(p.createdAt)}</h2>
       <span className="send-pending-text">{p.text || <span className="muted">{SEND_BUBBLE_TEXT.noText}</span>}{p.images.length ? <small className="muted"> · {p.images.length} صورة</small> : null}</span>
       <div className="send-state" role="status">
         <Icon name={p.state === "interrupted" ? "alert" : "info"} size={15} />

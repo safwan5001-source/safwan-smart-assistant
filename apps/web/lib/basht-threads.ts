@@ -37,9 +37,15 @@ export type BashtThread = {
   tid: string; legacy: boolean; title: string; titleSource: "default" | "owner" | "auto";
   pinned: boolean; pinnedAt: number | null; archived: boolean; archivedAt: number | null; hidden: boolean; hiddenAt: number | null;
   lastActivityAt: number | null; lastReadAt: number | null; createdAt: number | null; version: number;
+  /** B6 (read_state capability only; absent otherwise): there is activity in this conversation the owner has not read yet. */
+  unread?: boolean;
 };
 /** What the engine says about one conversation (the visible page only, cached 15 s by the API). */
-export type ThreadEngineState = { unknown: boolean; exists: boolean; archived: boolean; archiveReason: string | null; lastActivityAt: number | null; hasActiveRun: boolean };
+export type ThreadEngineState = { unknown: boolean; exists: boolean; archived: boolean; archiveReason: string | null; lastActivityAt: number | null; hasActiveRun: boolean;
+  /** PR #72: how long before the API answered the engine was read for this row (0 = for this request); null/absent = not said. */
+  ageMs?: number | null };
+/** The API's cache of the engine's state (app/basht_threads.py STATE_TTL). */
+export const STATE_TTL_MS = 15_000;
 export type SendState = "reserved" | "accepted" | "rejected" | "unknown" | "superseded" | "done" | "failed" | "stopped" | "interrupted" | "abandoned";
 export const SEND_STATES: readonly SendState[] = ["reserved", "accepted", "rejected", "unknown", "superseded", "done", "failed", "stopped", "interrupted", "abandoned"];
 export type SendView = {
@@ -57,6 +63,14 @@ export type SendView = {
 export type ThreadRun = { status: "running" | "done" | "error" | "stopped" | "unknown"; text: string; failed: boolean; errorCode?: string; steps: BashtStep[];
   state: SendState | null; interrupted: boolean; resumed: { runId: string; text: string } | null; located: boolean };
 export type ThreadHit = { tid: string; messageId: string; role: "user" | "assistant"; at: number; snippet: string };
+/** B6-3: where a global search hit lives. `app` = an independent conversation of the app (has a tid); the other two are the owner's
+ *  own readable engine conversations (read-only here): BASHT's main session and the owner's direct WhatsApp chat. Never a group. */
+export type SearchSource = "app" | "main" | "whatsapp_owner";
+export type GlobalHit = { source: SearchSource; tid: string | null; messageId: string; role: "user" | "assistant"; at: number; snippet: string };
+export type GlobalSearchBody = { q: string; sources?: SearchSource[]; fromMs?: number; toMs?: number };
+export type GlobalSearchResult = { results: GlobalHit[]; truncated: boolean; indexing: boolean };
+export type ReadAnswer = { tid: string; lastReadAt: number | null; unread: boolean };
+export type HistoryOpts = { before?: string | null; around?: string | null };
 
 // ── texts ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 export const THREAD_ERROR_TEXT: Record<string, string> = {
@@ -77,11 +91,14 @@ export const THREAD_ERROR_TEXT: Record<string, string> = {
   command_not_allowed: "لا تُرسل إلى باشت من هنا رسالة تبدأ بـ «/» أو «!».",
   resend_not_allowed: "لا يمكن إعادة إرسال هذه الرسالة. انسخ النص إلى المسودة إن أردت إرسالها من جديد.",
   not_abandonable: "لم تعد هذه الرسالة بحاجة إلى قرار.",
+  not_supported: "هذا الإصدار لا يفتح الرسالة مباشرة؛ تُقرأ الرسائل السابقة.",
   unresolved_sends: "في المحادثة الأساسية رسالة لم يتأكد وصولها بعد. راجعها أولًا ثم أعد الضبط.",
   not_started: "هذه المحادثة لم تبدأ بعد؛ أرسل أول رسالة ثم غيّر الإعداد.",
   use_legacy_reset: "إعادة ضبط المحادثة الأساسية من قائمتها فقط.",
   link_down: "الاتصال بالمحرك منقطع الآن.",
   outcome_unknown: "لم نتأكد هل وصلت الرسالة.",
+  // B4-sec M-1: a photo over the conversation's limit (6 MB each, 14 MB together): refused before anything was sent
+  too_large: "الصورة أكبر من الحد المسموح في المحادثة (6 ميجابايت للصورة)؛ لم تُرسل الرسالة.",
 };
 export const threadErrorText = (code: string) => THREAD_ERROR_TEXT[code] ?? THREAD_ERROR_TEXT.unavailable;
 export const SEND_BUBBLE_TEXT = {
@@ -94,6 +111,8 @@ export const SEND_BUBBLE_TEXT = {
 export const RESUMED_TAG = "تابع باشت بعد إعادة التشغيل";
 
 export class ThreadError extends BashtError {
+  /** A 429's `Retry-After`, in seconds, when the server said (the search retries once by itself after it). */
+  retryAfterS: number | null = null;
   /** `transport`: no HTTP answer at all (the only case the send path may retry, once). `extra`: allow-listed fields of the refusal. */
   constructor(code: string, public extra: { busyThread?: string; reason?: string; version?: number; hidden?: boolean; state?: string } = {}, public transport = false, public httpStatus: number | null = null) {
     super(code);
@@ -115,7 +134,8 @@ export function parseThread(v: unknown): BashtThread | null {
   const src = o.titleSource === "owner" || o.titleSource === "auto" ? o.titleSource : "default";
   return { tid: o.tid, legacy: o.tid === LEGACY_TID, title: str(o.title, 200) ?? (o.tid === LEGACY_TID ? LEGACY_TITLE : "محادثة"), titleSource: src,
     pinned: o.pinned === true, pinnedAt: num(o.pinnedAt), archived: o.archived === true, archivedAt: num(o.archivedAt), hidden: o.hidden === true,
-    hiddenAt: num(o.hiddenAt), lastActivityAt: num(o.lastActivityAt), lastReadAt: num(o.lastReadAt), createdAt: num(o.createdAt), version: num(o.version) ?? 1 };
+    hiddenAt: num(o.hiddenAt), lastActivityAt: num(o.lastActivityAt), lastReadAt: num(o.lastReadAt), createdAt: num(o.createdAt), version: num(o.version) ?? 1,
+    ...(typeof o.unread === "boolean" ? { unread: o.unread } : {}) };
 }
 export function parseSend(v: unknown, recorded = true): SendView | null {
   const o = obj(v);
@@ -128,7 +148,8 @@ export function parseSend(v: unknown, recorded = true): SendView | null {
 export function parseEngineState(v: unknown): ThreadEngineState {
   const o = obj(v);
   if (o.unknown === true) return { unknown: true, exists: true, archived: false, archiveReason: null, lastActivityAt: null, hasActiveRun: false };
-  return { unknown: false, exists: o.exists !== false, archived: o.archived === true, archiveReason: tok(o.archiveReason), lastActivityAt: num(o.lastActivityAt), hasActiveRun: o.hasActiveRun === true };
+  return { unknown: false, exists: o.exists !== false, archived: o.archived === true, archiveReason: tok(o.archiveReason), lastActivityAt: num(o.lastActivityAt), hasActiveRun: o.hasActiveRun === true,
+    ageMs: num(o.ageMs) };
 }
 /** «[embed …]» and «<details>» (the engine's webchat sections on this send path, lab L1(a)): never shown as markup or an embed. */
 export function stripWebchatMarkup(text: string): string {
@@ -157,7 +178,10 @@ export function createThreadsClient(fetchImpl: Fetch = (...a) => fetch(...a)) {
       const b = obj(body);
       const extra = { ...(isTid(b.busyThread) ? { busyThread: b.busyThread } : {}), ...(tok(b.reason) ? { reason: tok(b.reason)! } : {}),
         ...(num(b.version) !== null ? { version: num(b.version)! } : {}), ...(b.hidden === true ? { hidden: true } : {}), ...(tok(b.state) ? { state: tok(b.state)! } : {}) };
-      throw new ThreadError(typeof b.error === "string" ? b.error : "unavailable", extra, false, res.status);
+      const e = new ThreadError(typeof b.error === "string" ? b.error : "unavailable", extra, false, res.status);
+      const ra = Number(res.headers.get("retry-after"));
+      if (Number.isFinite(ra) && ra > 0) e.retryAfterS = ra;
+      throw e;
     }
     return body as T;
   };
@@ -200,18 +224,30 @@ export function createThreadsClient(fetchImpl: Fetch = (...a) => fetch(...a)) {
         located: j.located !== false };
     },
     stop: async (tid: string, runId: string) => obj(await call(`/${tid}/runs/${runId}/stop`, post({}))).aborted === true,
-    history: async (tid: string, before?: string | null): Promise<{ messages: BashtMessage[]; earlier: string | null }> => {
-      const j = obj(await call(`/${tid}/history${before ? `?before=${encodeURIComponent(before)}` : ""}`));
-      return { messages: Array.isArray(j.messages) ? (j.messages as BashtMessage[]) : [], earlier: str(j.earlier, 210) };
+    /** `opts` as a string is `before` (the older cursor). B6: `around` asks for the window of a message (a search hit). */
+    history: async (tid: string, opts?: string | HistoryOpts | null): Promise<{ messages: BashtMessage[]; earlier: string | null; later?: string | null; found?: boolean }> => {
+      const o = typeof opts === "string" ? { before: opts } : opts ?? {};
+      const q = o.before ? `?before=${encodeURIComponent(o.before)}` : o.around ? `?around=${encodeURIComponent(o.around)}` : "";
+      const j = obj(await call(`/${tid}/history${q}`));
+      return { messages: Array.isArray(j.messages) ? (j.messages as BashtMessage[]) : [], earlier: str(j.earlier, 210), later: str(j.later, 100), found: j.found !== false };
     },
     state: async (tids: string[]): Promise<Record<string, ThreadEngineState>> => {
       const j = obj(obj(await call(`/state?tids=${tids.join(",")}`)).threads);
       return Object.fromEntries(Object.entries(j).filter(([k]) => isTid(k)).map(([k, v]) => [k, parseEngineState(v)]));
     },
+    /** B6 (m-d): the query travels in the BODY, never in a URL (it would reach access logs and the browser history). */
     search: async (q: string): Promise<ThreadHit[]> => {
-      const j = obj(await call(`/search?q=${encodeURIComponent(q)}`));
+      const j = obj(await call("/search", post({ q })));
       return (Array.isArray(j.results) ? j.results : []).map(obj).filter((r) => isTid(r.tid) && typeof r.messageId === "string")
         .map((r) => ({ tid: r.tid as string, messageId: r.messageId as string, role: r.role === "assistant" ? "assistant" : "user", at: num(r.at) ?? 0, snippet: str(r.snippet, 300) ?? "" }));
+    },
+    /** B6-3: the global search (behind the `search_v2` capability): sources and dates in the body. Its parsing lives in the search chunk. */
+    searchAll: async (b: GlobalSearchBody, signal?: AbortSignal): Promise<GlobalSearchResult> =>
+      (await import("./global-search-client")).searchAll(call, post, b, signal),
+    /** B6-4: marks a conversation read (monotonic on the server: it never moves back). `uptoMs` defaults to now, on the server. */
+    read: async (tid: string, uptoMs?: number): Promise<ReadAnswer> => {
+      const j = obj(await call("/read", post({ tid, ...(uptoMs !== undefined ? { upto_ms: uptoMs } : {}) })));
+      return { tid: isTid(j.tid) ? j.tid : tid, lastReadAt: num(j.lastReadAt), unread: j.unread === true };
     },
     modelState: async (tid: string) => modelStateOf(await call(`/${tid}/model`)),
     setModel: async (tid: string, model: string) => { await call(`/${tid}/model`, post({ model })); },

@@ -133,14 +133,31 @@ export function byProvider(models: BashtModel[]): { provider: string; rows: Bash
 
 /** One-line summary for the chat header: model · thinking · fast. */
 export function summary(state: BashtModelState | null, models: BashtModel[] | null): string {
-  if (!state?.model.id) return "";
+  return summaryParts(state, models).join(" · ");
+}
+/** The summary's parts: the model's name, then the level, «سريع», «احتياطي» — each one whole (the chip drops parts, never cuts one). */
+export function summaryParts(state: BashtModelState | null, models: BashtModel[] | null): string[] {
+  if (!state?.model.id) return [];
   const parts = [modelName(state.model.id, models)];
   const eff = state.thinking.effective;
   if (eff && state.thinking.levels.length > 1 && state.thinking.levels.includes(eff)) parts.push(levelLabel(eff)); // only a level this model has
   if (state.fast.enabled && state.fast.supported) parts.push("سريع"); // only where the model really runs fast
   if (state.model.source === "fallback") parts.push("احتياطي");
-  return parts.join(" · ");
+  return parts;
 }
+/**
+ * The chip's short form of a catalog name (verifier m-4): the family and version, so the level beside it is readable on a phone. Read
+ * from the name itself, no name written here: with three words or more, a second word that starts with a letter and a version number
+ * after it, the first word (the maker's line) goes — «X Opus 4.5» → «Opus 4.5»; «Y 2.5 Pro» and two-word names stay as they are.
+ */
+export function shortModelName(name: string): string {
+  const w = name.trim().split(/\s+/);
+  // verifier m-c: only a known maker line in front of its own family is dropped («Claude Opus 4.5» → «Opus 4.5»); another vendor's
+  // words are never cut («Mistral Large 2», «Qwen3 Coder 480B», «Kimi K2 Instruct» stay whole)
+  return w.length >= 3 && FAMILY_LINES[w[0].toLowerCase()]?.includes(w[1].toLowerCase()) && /\d/.test(w.slice(2).join(" ")) ? w.slice(1).join(" ") : name.trim();
+}
+/** The maker lines whose second word is the model family (the chip shows the family and version only for these). */
+const FAMILY_LINES: Record<string, string[]> = { claude: ["opus", "sonnet", "haiku"] };
 
 /** True when the last reply came from a different model than the one selected (a fallback really happened). */
 export function fellBack(state: BashtModelState | null): boolean {
@@ -190,4 +207,49 @@ export function headerModel(state: BashtModelState | null, models: BashtModel[] 
   const differs = !!selectedId && !sameModel(selectedId, executedId);
   const rawReason = useMsg ? lastMessage?.fallback?.reason ?? null : state?.fallback?.reason ?? lr?.fallback?.reason ?? lastMessage?.fallback?.reason ?? null;
   return { selected, executed, differs, reason: differs ? reasonLabel(rawReason) : "" };
+}
+
+/** The catalog's word on fast mode for the current model, when the state does not say (a conversation's state reports `enabled` only). */
+export function fastSupported(state: BashtModelState | null, models: BashtModel[] | null | undefined): boolean {
+  if (state?.fast.supported != null) return state.fast.supported;
+  const id = state?.model.id;
+  return !!id && !!catalogRow(id, models)?.fast_mode;
+}
+
+export type ChipTone = "neutral" | "accent" | "warn";
+/** `label` is the full text (part of the accessible name); the chip SHOWS `name` (short, may be cut with «…» — a Latin name or a
+ *  short Arabic label) and `details` (each one whole: dropped when there is no room, never cut — no lone mark of «عالٍ» is left). */
+export type Chip = { label: string; name: string; details: string[]; tone: ChipTone; aria: string; loading: boolean; disabled: boolean };
+/**
+ * B5 (P2-B5-5) the header's model chip (D-B5-1), from the engine's data only (the conversation's model state, the catalog, and the
+ * model that executed the last reply — headerModel). Null when the engine has no model control (the chip hides).
+ *  - reading: «…» · a conversation on BASHT's default with no model yet: «افتراضي باشت» · the default model: its name · level (neutral)
+ *  - pinned for this conversation: name · level (accent) · the last reply fell back to another model (the engine recorded a
+ *    fallback): «↪ <that model>» (warning)
+ *  - offline: the last known value, disabled
+ * The full text is in `aria` («النموذج لهذه المحادثة: …»), which always contains the visible label (WCAG 2.5.3).
+ */
+export function chipModel(state: BashtModelState | null, models: BashtModel[] | null | undefined, head: HeaderModel | null,
+  opts: { supported: boolean | null; offline?: boolean; fellBack?: boolean } = { supported: true }): Chip | null {
+  if (opts.supported === false) return null;
+  const disabled = !!opts.offline;
+  if (!state) return { label: "…", name: "…", details: [], tone: "neutral", aria: "النموذج لهذه المحادثة: يُقرأ من باشت", loading: true, disabled: true };
+  const fast = fastSupported(state, models);
+  const parts = summaryParts({ ...state, fast: { ...state.fast, supported: fast } }, models ?? null);
+  const base = parts.join(" · ");
+  const current = base || "افتراضي باشت";
+  // a warning only for a REAL fallback (the engine recorded one, on the reply or in the state): a reply that ran before the owner
+  // changed the model differs too, but that is no fallback — the sheet and the reply's own tag still say which model wrote it
+  const fell = opts.fellBack ?? true;
+  if (head?.differs && head.executed && fell) {
+    const label = `↪ ${head.executed}`;
+    return { label, name: `↪ ${shortModelName(head.executed)}`, details: [], tone: "warn", disabled, loading: false,
+      aria: `${label}: نُفّذ آخر رد بنموذج احتياطي ${head.executed}${head.selected ? ` بدلًا من ${head.selected}` : ""}${head.reason ? ` (${head.reason})` : ""}. النموذج لهذه المحادثة: ${current}` };
+  }
+  const pinned = state.model.source === "override";
+  const label = state.model.id ? current : "افتراضي باشت";
+  const shown = state.model.id && parts.length ? { name: shortModelName(parts[0]), details: parts.slice(1) } : { name: label, details: [] };
+  const last = head?.differs && head.executed ? `. آخر رد كتبه ${head.executed}` : "";
+  return { label, ...shown, tone: pinned ? "accent" : "neutral", disabled, loading: false,
+    aria: `النموذج لهذه المحادثة: ${label}${pinned ? " (مثبّت لهذه المحادثة)" : state.model.id ? " (افتراضي باشت)" : ""}${last}` };
 }

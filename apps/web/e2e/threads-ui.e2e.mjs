@@ -69,7 +69,8 @@ try {
   console.log("── the list, the first-time card, empty states");
   await openList(page);
   check("first-time card with the §12 text", (await sheet(page).locator(".thread-intro").innerText()).includes("محادثتك السابقة محفوظة كاملة كـ«المحادثة الأساسية»"));
-  check("the legacy conversation is listed (no «حذف» for it, see below)", await rowOf(page, "المحادثة الأساسية").count() === 1);
+  // review M-7: the list fills after its request; wait for the row instead of counting at once
+  check("the legacy conversation is listed (no «حذف» for it, see below)", await rowOf(page, "المحادثة الأساسية").first().waitFor({ timeout: 15_000 }).then(async () => (await rowOf(page, "المحادثة الأساسية").count()) === 1, () => false));
   await shot(page, "01-list-first-time");
   await sheet(page).getByRole("button", { name: "المؤرشفة" }).click();
   check("empty state: no archived conversations", await waitText(sheet(page), "لا محادثات مؤرشفة"));

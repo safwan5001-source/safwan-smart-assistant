@@ -205,6 +205,23 @@ quieter moment.
 - `/engine-status` (flag on only) passes `writeLinkProfile` (`A`|`B`) and `threads: {writeLink?, resumeGuard?: {configured: true|false|null}}`.
 - No migration. Tests: `tests/test_basht_threads_review_b43.py` (PG16 and PG18).
 
+## 6.2 Security campaign fixes (b4-sec): deploy order and rollback
+
+No migration; every change is additive or a refusal of a non-owner account.
+
+- **Owner-only doors.** The API's session lookup (`/internal/v1/auth/session` and every `/auth` route that resolves a session, the
+  passkey login included) serves the approved owner only and answers `owner: true`; a call that acts for a non-owner account is
+  404 on every BASHT route (approvals, decide, events, legacy chat, media, search, voice, model, the control routes) and on
+  `/internal/v1/browser/tasks*`. A call without an account (the notify loop, a door on its own legacy code) is unchanged.
+- **Deploy order: none required.** The web door refuses only an answer that says `owner: false`; an answer WITHOUT the field (an API
+  from before this change) is still the owner's. So web-first, API-first, an API-only rollback or a web-only rollback all keep the
+  owner signed in. During a window where the web is new and the API old, a non-owner session is let in exactly as before the fix
+  (the product cannot create one); once the API is new it refuses such a session itself.
+- **Rollback:** a Railway (API) or Vercel (web) rollback of these commits alone is safe in either order; no data changes.
+- **Engine follow-ups (optional, detected at run time):** the thread run view's `sessionSha256` is stored on a send that had none
+  (so a one-turn conversation's lost send can be resent with the same id); legacy search posts `{q}` to `POST /search` when the
+  engine advertises `search.post.v1`, else uses the GET as before.
+
 ## 7. Deviations from the plan (with reasons)
 
 1. **Legacy row bound to the approved owner**, not "the first account that asks" (plan §5 note): owner requirement; enforced by the

@@ -1,0 +1,63 @@
+{
+  "measuredAt": "2026-11-29T12:12:59.345Z",
+  "browser": "chromium 158.0.8127.36",
+  "device": "iPhone 13 emulation 390×844",
+  "firstLoad": {
+    "js": 1047668,
+    "css": 122816,
+    "jsGzip": 330655,
+    "cssGzip": 25547,
+    "note": "JS and CSS of /_next/static loaded by the first visit of /chat: raw bytes and gzip -9 of each file"
+  },
+  "renders50": {
+    "perKeystroke": [
+      3,
+      3,
+      3,
+      4,
+      3
+    ],
+    "max": 4
+  },
+  "loadOlder": {
+    "drift": [
+      2,
+      0,
+      0,
+      0,
+      0
+    ],
+    "rows": 300
+  },
+  "renders300": {
+    "perKeystroke": [
+      3,
+      4,
+      3,
+      3,
+      3
+    ],
+    "max": 4
+  },
+  "open50": {
+    "scriptMs": 176,
+    "cpuThrottle": 4
+  },
+  "stream": {
+    "longTasksOver50": 2,
+    "maxLongTaskMs": 68,
+    "cpuThrottle": 4
+  },
+  "sheet": {
+    "listMs": 17,
+    "modelMs": 19,
+    "plusMs": 31
+  },
+  "stop": {
+    "ms": 42
+  },
+  "memory": {
+    "switches": 10,
+    "heapGrowthMB": 0.7
+  }
+}
