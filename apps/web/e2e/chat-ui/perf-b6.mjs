@@ -47,17 +47,17 @@ try {
   if ((await ctx.request.post(`${s.web}/api/auth/login/code`, { headers: h, data: { code: s.ownerCode, remember: true } })).status() !== 200) throw new Error("login");
   const mk = async (title, n) => { const t = (await (await ctx.request.post(`${s.web}/api/basht/threads`, { headers: h, data: { title } })).json()).thread.tid; if (n) s.engine.seed(t, historyRows(n)); return t; };
   for (let r = 0; r < RUNS; r++) {
-    await mk(`خمسون رسالة ${r}`, 50); const tLive = await mk(`بث ${r}`, 4);
+    await mk(`خمسون رسالة [${r}]`, 50); const tLive = await mk(`بث [${r}]`, 4);
     const page = await ctx.newPage();
     const cdp = await ctx.newCDPSession(page);
     await cdp.send("Performance.enable");
     const scriptMs = async () => (await cdp.send("Performance.getMetrics")).metrics.find((m) => m.name === "ScriptDuration").value * 1000;
     // ── opening 50 messages ──
     await page.goto(`${s.web}/chat?c=${tLive}`);
-    await page.locator(".chat-head .who-name", { hasText: `بث ${r}` }).waitFor({ timeout: 30_000 }); await tick(3000);
+    await page.locator(".chat-head .who-name", { hasText: `بث [${r}]` }).waitFor({ timeout: 30_000 }); await tick(3000);
     await cdp.send("Emulation.setCPUThrottlingRate", { rate: 4 });
     await page.getByRole("button", { name: "المحادثات والأرشيف" }).click();
-    const row = page.locator("dialog[open] .thread-item", { hasText: `خمسون رسالة ${r}` }).locator(".thread-open");
+    const row = page.locator("dialog[open] .thread-item", { hasText: `خمسون رسالة [${r}]` }).locator(".thread-open");
     await row.waitFor(); await tick(1500);
     const s0 = await scriptMs();
     await row.click();
@@ -68,7 +68,7 @@ try {
     if (process.env.PERF_ONLY === "open") { await page.close(); continue; } // (A/B of the open-50 budget only: ~10 s a sample instead of ~20 s)
     // ── a streaming reply ──
     await page.goto(`${s.web}/chat?c=${tLive}`);
-    await page.locator(".chat-head .who-name", { hasText: `بث ${r}` }).waitFor({ timeout: 30_000 });
+    await page.locator(".chat-head .who-name", { hasText: `بث [${r}]` }).waitFor({ timeout: 30_000 });
     await page.locator(".composer textarea").fill("اكتب تقريرًا طويلًا #stream"); await tick(3000);
     if (process.env.CSS_INJECT) await page.addStyleTag({ content: process.env.CSS_INJECT }); // (experiments only)
     await cdp.send("Emulation.setCPUThrottlingRate", { rate: 4 }); await tick(1000);

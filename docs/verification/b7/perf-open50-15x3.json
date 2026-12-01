@@ -1,0 +1,21 @@
+{
+  "method": "PERF_ONLY=open perf-b6.mjs 15, 3 interleaved rounds, Chromium iPhone 13, CPU x4; each run started once the 1-min load was < 1 (other jobs shared the machine: load during runs 1.5–2.3)",
+  "originMain": {
+    "perRoundMedian": [
+      83,
+      88,
+      71
+    ],
+    "pooledMedian": 80,
+    "n": 45
+  },
+  "b7FlagOff": {
+    "perRoundMedian": [
+      82,
+      87,
+      84
+    ],
+    "pooledMedian": 82,
+    "n": 45
+  }
+}

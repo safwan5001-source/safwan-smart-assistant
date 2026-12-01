@@ -22,3 +22,8 @@ Performance (open-50 script time, Chromium iPhone 13 emulation, CPU ×4, `PERF_O
 of 9 samples each, interleaved on the same machine): `perf-open50.json`. origin/main 88 ms pooled median (per round 88/86/97),
 B7 flag off 97 ms (87/116/94), B7 flag on (`PERF_STACK=b7`, real API with BASHT_FILES) 99 ms (95/91/107). This machine is over the
 80 ms budget for origin/main itself; the spread between rounds (load average 0.7–2.4) is larger than the differences.
+
+Rerun (fix round), 3 interleaved rounds × 15 samples, each run started once the 1-minute load was < 1 (other jobs shared the
+machine): `perf-open50-15x3.json` — origin/main per-round medians 83 / 88 / 71 ms (pooled 81), B7 flag off 82 / 87 / 84 ms (pooled 83).
+Flag off is not consistently slower (equal or faster in two of three rounds); on the chat open path the files code is not loaded with
+the flag off (the kit, the upload queue and the document chip are separate chunks; only a few constants and the hook's summary are static).
