@@ -258,3 +258,71 @@ def test_with_the_flag_off_the_route_answers_404_whatever_the_body(client):
     for body in ({}, {"tid": ""}, {"tid": "A" * 32}, {"tid": "legacy", "upto_ms": -1}, {"tid": "legacy", "upto_ms": "x"}, {"tid": "g" * 32}, []):
         r = call(client, "/read", body)
         assert r.status_code == 404 and r.json()["detail"] == {"code": "not_found"}, body
+
+
+# ── B6-4 (chain verification): a reply the live feed carries is activity ─────────────────────────────────────────────────────────
+# Found by running web -> API -> engine bridge together: `last_activity_at` only moved when the owner SENT, when a page READ the finished
+# run, or when the engine's state was asked for. A reply that landed with no page polling that run (the phone was locked) therefore
+# never showed as unread. The feed's chat.final / chat.error of an owned, visible conversation now moves `last_activity_at` forward to the
+# event's own time (GREATEST, never into the future), only with read state on.
+FEED = "/internal/v1/basht/events"
+
+
+def feed(client, engine, events):
+    engine.on("GET", r"/events\?after=0", lambda c: (200, {"ok": True, "epoch": "abcdef", "latest": len(events), "events": events}))
+    return call(client, FEED, {})
+
+
+def aged(pg_owner, tid: str, activity: str = "1 hour") -> None:
+    pg_owner.execute("UPDATE basht_threads SET created_at = now() - interval '1 day', last_activity_at = now() - %s::interval WHERE id = %s", (activity, UUID(hex=tid)))
+
+
+def activity_ms(pg_owner, tid: str) -> int:
+    return int(pg_owner.execute("SELECT extract(epoch from last_activity_at) * 1000 FROM basht_threads WHERE id = %s", (UUID(hex=tid),)).fetchone()[0])
+
+
+def test_a_reply_in_the_feed_makes_the_conversation_unread_without_anyone_polling_the_run(client, on, pg_owner, threads_env):
+    t = new_thread(client)
+    aged(pg_owner, t["tid"], "1 hour")
+    now = ms(datetime.now(timezone.utc))
+    assert call(client, "/read", {"tid": t["tid"], "upto_ms": now - 1_800_000}).json()["unread"] is False   # read 30 minutes ago, after the last activity
+    assert by_tid(client)[t["tid"]]["unread"] is False
+    got = feed(client, threads_env, [{"id": 1, "type": "chat.final", "at": now - 600_000, "thread": t["tid"]}]).json()
+    assert got["events"][0]["thread"] == t["tid"]
+    assert abs(activity_ms(pg_owner, t["tid"]) - (now - 600_000)) < 5      # the event's own time, not "now"
+    assert by_tid(client)[t["tid"]]["unread"] is True
+    assert call(client, "/read", {"tid": t["tid"]}).json()["unread"] is False  # and opening it clears it
+
+
+def test_the_feed_never_moves_activity_back_nor_into_the_future_and_a_replay_changes_nothing(client, on, pg_owner, threads_env):
+    old, fut = new_thread(client), new_thread(client)
+    aged(pg_owner, old["tid"], "10 minutes"); aged(pg_owner, fut["tid"], "10 minutes")
+    before = activity_ms(pg_owner, old["tid"])
+    now = ms(datetime.now(timezone.utc))
+    feed(client, threads_env, [{"id": 1, "type": "chat.final", "at": now - 7_200_000, "thread": old["tid"]},       # an old event of the ring, replayed
+                               {"id": 2, "type": "chat.error", "at": now + 86_400_000, "thread": fut["tid"]}])    # a clock far ahead
+    assert activity_ms(pg_owner, old["tid"]) == before
+    assert before < activity_ms(pg_owner, fut["tid"]) <= ms(datetime.now(timezone.utc)) + 1_000
+
+
+def test_only_the_owners_own_visible_conversations_and_only_chat_completions_count(client, on, pg_owner, threads_env):
+    mine = new_thread(client)
+    aged(pg_owner, mine["tid"], "1 hour")
+    pg_owner.execute("INSERT INTO basht_threads (account_id, id, title, last_activity_at) VALUES (%s, %s, 'x', now() - interval '1 hour')", (OTHER, UUID(hex="d" * 32)))
+    before_other = activity_ms(pg_owner, "d" * 32)
+    before_mine = activity_ms(pg_owner, mine["tid"])
+    now = ms(datetime.now(timezone.utc))
+    feed(client, threads_env, [{"id": 1, "type": "chat.final", "at": now, "thread": "d" * 32},                    # another account's conversation
+                               {"id": 2, "type": "chat.final", "at": now, "thread": "Not-A-Tid"},
+                               {"id": 3, "type": "approval.resolved", "at": now, "thread": mine["tid"], "approvalId": "approval-123456", "kind": "exec", "decision": "deny"},
+                               {"id": 4, "type": "gateway.up", "at": now}])
+    assert activity_ms(pg_owner, "d" * 32) == before_other
+    assert activity_ms(pg_owner, mine["tid"]) == before_mine              # an approval is not a reply
+
+
+def test_with_read_state_off_the_feed_writes_nothing(client, pg_owner, threads_env):
+    t = new_thread(client)
+    aged(pg_owner, t["tid"], "1 hour")
+    before = activity_ms(pg_owner, t["tid"])
+    feed(client, threads_env, [{"id": 1, "type": "chat.final", "at": ms(datetime.now(timezone.utc)), "thread": t["tid"]}])
+    assert activity_ms(pg_owner, t["tid"]) == before

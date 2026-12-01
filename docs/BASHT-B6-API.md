@@ -62,7 +62,13 @@ while `BASHT_THREADS` is on; with it off the view is byte-for-byte the old one. 
     anything else (a group, another agent, an unknown source) is dropped silently. Snippets are redacted again here
     (`snippet_redact.safe_snippet`: container paths, secret-looking material, controls, <= 300 characters) and a snippet with nothing
     left is dropped. The query, snippets, tids and message ids are never logged or audited (`variants` and counts only).
-- The live feed (`POST …/events`) and `/approvals` are unchanged: with `BASHT_THREADS` on every `chat.final`/`chat.error` already carries
+- **B6-4 (found by the chain verification): a reply that landed is activity.** With `BASHT_READ_STATE` on, a `chat.final` / `chat.error` that
+  `POST …/events` carries for one of the owner's own visible conversations moves that conversation's `last_activity_at` forward to the event's own
+  time (`GREATEST`, never into the future, so a replayed old event changes nothing), before the answer is returned. Before this, `last_activity_at`
+  only moved when the owner SENT, when a page READ the finished run, or when the engine's state was asked for, so a reply that landed while no page
+  polled that run (the phone was locked) never showed as `unread`. Flag off: nothing is written. Tests: `test_basht_read_state.py` (the last four),
+  chain: `apps/web/e2e/chain/d-readstate.spec.mjs`.
+- The live feed (`POST …/events`) and `/approvals` are otherwise unchanged: with `BASHT_THREADS` on every `chat.final`/`chat.error` already carries
   `thread` (the owner's visible conversation, else `unknown`/null) and `epoch` is passed through, so a new engine boot is visible.
   B6 only adds tests for this. There is no `chat.delta` type in this feed (the engine's ring does not emit one).
 - `clientMsgId`: unchanged from B4 (reservation + `ON CONFLICT`); new explicit tests: the same id twice (or from two devices at once) is

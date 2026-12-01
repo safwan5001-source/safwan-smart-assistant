@@ -1840,6 +1840,26 @@ def owner_account(settings: Settings) -> UUID | None:
         return None
 
 
+def note_reply_activity(settings: Settings, account: UUID | None, marks: dict[str, int]) -> None:
+    """B6-4 (chain verification): a reply that LANDED (a `chat.final` / `chat.error` the live feed carries for one of the owner's own visible
+    conversations) is activity, even when no page is polling that run and nobody asked for the engine's state: `last_activity_at` moves
+    forward to the event's own time (GREATEST, never into the future: a replayed old event changes nothing), so `unread` is true on every
+    device the moment the feed says so. Only with read state on (flag off: nothing is written). Any failure: nothing; the feed never fails
+    because of this. marks: tid ("legacy" or 32 hex) -> the event's time in ms."""
+    if not (settings.basht_threads and settings.basht_read_state) or account is None or not marks or not settings.database_url:
+        return
+    try:
+        with _db(settings) as conn, _scoped(conn, account):
+            for tid, at in marks.items():
+                if not (tid == LEGACY_TID or TID_RE.fullmatch(tid)):
+                    continue
+                t = find_thread(conn, account, tid, settings)
+                if t is not None:
+                    conn.execute("UPDATE basht_threads SET last_activity_at = GREATEST(last_activity_at, LEAST(to_timestamp(%s / 1000.0), now())) WHERE id = %s", (at, t.id))
+    except HTTPException:
+        return
+
+
 def titles_for(settings: Settings, account: UUID | None, tids: set[str]) -> dict[str, str]:
     """tid -> title for the OWNED, visible ones only. Any failure: {} (the caller shows "unknown conversation")."""
     tids = {t for t in tids if t == LEGACY_TID or TID_RE.fullmatch(t)}
