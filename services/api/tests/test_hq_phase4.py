@@ -346,3 +346,44 @@ def test_review_l_same_file_with_different_regions_is_a_conflict_not_a_silent_re
     assert r1["created"]
     fixed = _asset(protected_regions=[{"x": 0.0, "y": 0.0, "w": 0.3, "h": 0.3, "label": "logo"}])
     assert code(hq.owner(f"{P}/visual-assets/propose", {"tenant_id": "alpha", **fixed})) == "visual_asset_exists_with_different_metadata"
+
+
+def test_second_review_dispatcher_cannot_forge_woken_or_cancel_a_live_dispatch(hq, hq_db, owner_sql, sender):
+    seed(hq)
+    t = ok(_delegate(hq))["task"]; tid = t["task_id"]                                 # pending dispatch to mizan, task `assigned`
+    det = "hook:hq:" + tid.replace("-", "")[:20]
+    for key in ("hook:hq:forged", det):                                              # an arbitrary key, then the right key but NO binding
+        with as_principal(hq_db.runtime_dsn, DISPATCHER) as c:
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                c.execute("UPDATE hq.task_dispatches SET status = 'woken', session_key = %s WHERE task_id = %s", (key, tid))
+    with as_principal(hq_db.runtime_dsn, DISPATCHER) as c:                           # cancelling a dispatch whose task is still live
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            c.execute("UPDATE hq.task_dispatches SET status = 'cancelled', reason = 'x' WHERE task_id = %s", (tid,))
+    assert owner_sql.execute("SELECT status FROM hq.task_dispatches WHERE task_id = %s", (tid,)).fetchone()[0] == "pending"
+    # the legitimate path: the dispatcher binds the deterministic session itself, then marks the row woken
+    with as_principal(hq_db.runtime_dsn, DISPATCHER) as c:
+        c.execute("SELECT * FROM hq.bind_session('mizan', %s, 'alpha', %s, NULL)", (det, tid))
+        c.execute("UPDATE hq.task_dispatches SET status = 'woken', session_key = %s WHERE task_id = %s", (det, tid))
+    assert owner_sql.execute("SELECT status FROM hq.task_dispatches WHERE task_id = %s", (tid,)).fetchone()[0] == "woken"
+    # a dispatch whose task has really left `assigned` / `in_progress` may still be cancelled by the dispatcher (what the sweep does)
+    t2 = ok(_delegate(hq, title="second"))["task"]
+    owner_sql.execute("SELECT set_config('hq.principal', 'owner', false)")
+    owner_sql.execute("UPDATE hq.tasks SET state = 'cancelled' WHERE task_id = %s", (t2["task_id"],))
+    owner_sql.execute("SELECT set_config('hq.principal', '', false)")
+    with as_principal(hq_db.runtime_dsn, DISPATCHER) as c:
+        c.execute("UPDATE hq.task_dispatches SET status = 'cancelled', reason = 'task_cancelled' WHERE task_id = %s", (t2["task_id"],))
+
+
+def test_second_review_m4_overseer_with_an_open_audit_is_not_starved_by_the_global_cap_but_keeps_its_own(hq, owner_sql):
+    from tests.test_hq_usage_meter import SIM, _cap, _pre
+
+    seed(hq)
+    _cap(hq, "0.001")                                                              # the shared (global) day cap is already too small for any call
+    assert _pre(hq, "miyar").json()["decision"] == "deny"                          # no audit open: the global cap applies to the overseer too
+    ok(_delegate(hq, assignee="miyar", kind="audit_request", title="Audit while the shared cap is spent"))
+    r = _pre(hq, "miyar").json()
+    assert r["decision"] == "allow", r                                             # an open audit: the shared cap does not starve it
+    assert _pre(hq, "mizan").json()["decision"] == "deny"                          # ordinary agents are still stopped by it
+    _cap(hq, "0.0001", agent="miyar")                                              # ... but its OWN cap still binds
+    r2 = _pre(hq, "miyar").json()
+    assert r2["decision"] == "deny" and any(x.startswith("budget_") and ":agent:" in x for x in r2["reasons"]), r2

@@ -36,6 +36,7 @@ ALERT_THRESHOLDS = (50, 80, 100)
 TS_PAST = timedelta(days=7)
 TS_FUTURE = timedelta(minutes=5)
 PRECHECK_STOP_REASONS = ("kill_switch_global", "kill_switch_agent", "unknown_agent")
+OVERSEERS = ("miyar", "haseen")
 
 
 def _err(status: int, code: str, **extra: Any):
@@ -111,7 +112,15 @@ def precheck(conn: psycopg.Connection, p: Principal, *, agent_id: str, provider:
     stops = [r for r in preflight_reasons(conn, agent_id, None, None) if r in PRECHECK_STOP_REASONS]
     rows = ledger(conn, agent_id)
     reasons = list(stops)
+    auditing = agent_id in OVERSEERS and conn.execute(
+        "SELECT 1 FROM hq.tasks WHERE assignee = %s AND kind = 'audit_request' AND state IN ('assigned', 'in_progress') LIMIT 1",
+        (agent_id,)).fetchone() is not None
     for b in rows:
+        # P4 second review (M4): while an overseer works an audit_request assigned to it, other agents' spend of the shared (global) cap never
+        # starves its model calls (the same rule as its wake-up in dispatch.py). Its OWN per-agent cap, holds and kill switches still apply,
+        # its spend is still recorded, and outside an open audit the global cap applies to it like to everyone.
+        if auditing and b["scope_kind"] == "global":
+            continue
         used = b["spent"] + b["reserved"]
         if used >= b["cap"]:
             reasons.append(f"budget_exhausted:{b['scope_kind']}:{b['period']}")
