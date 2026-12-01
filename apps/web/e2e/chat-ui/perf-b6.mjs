@@ -2,6 +2,8 @@
 //   PERF_STACK=plain  (default) the B4/B5 stack: real API + BFF, the rich fake engine. B6 capabilities OFF (the fake engine does not advertise history.around.v1 here).
 //   PERF_STACK=b6shim the rich fake engine + the B6 API test double: search_v2 / sync_v1 / read_state / history_around ALL ON (a real events long poll, unread dots).
 //   PERF_ONLY=open    skip the streaming half (long tasks are then not measured): a faster A/B of the open-50 budget
+//   PERF_STACK=b7     (B7) the rich fake engine with its document store + the REAL API with BASHT_FILES and the B6 flags on (files_v1 ON,
+//                     no test double; B7_API_DIR names the API before the merge): the open-50 budget with documents switched on
 //   PERF_STACK=chain  the real chain (BASHT_ENGINE_DIR): the B6 flags on the real API, the real engine bridge over a fake gateway: all capabilities ON.
 // Prints median / min / max of every metric. Everything else below is B5's script.
 //
@@ -35,6 +37,7 @@ const MODE = process.env.PERF_STACK ?? "plain";
 let s;
 if (MODE === "chain") { const { engineDirFromEnv } = await import("../chain-engine.mjs"); s = await startThreadsStack({ dsn, chain: true, engineDir: engineDirFromEnv() }); }
 else if (MODE === "b6shim") s = await startThreadsStack({ dsn, rich: true, b6: true });
+else if (MODE === "b7") s = await startThreadsStack({ dsn, rich: true, b6: true, b7: true });
 else { s = await startThreadsStack({ dsn, rich: true }); if (s.engine.state.features) s.engine.state.features = s.engine.state.features.filter((f) => f !== "history.around.v1"); }
 const browser = await chromium.launch({ executablePath: chromiumPath, args: ["--no-sandbox"] });
 const res = { open50ScriptMs: [], streamMaxLongTaskMs: [], streamLongTasksOver50: [], streamLongTasks: [] };
