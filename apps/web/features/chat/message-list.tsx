@@ -125,7 +125,9 @@ const MessageList = forwardRef<MessageListHandle, MessageListProps>(function Mes
   }, [settle]);
   // new rows while away: counted for «أحدث الرسائل»
   useEffect(() => {
-    const ids = [...(log.current?.querySelectorAll<HTMLElement>("article[id]") ?? [])].map((a) => a.id);
+    // engine rows only (verifier I-1): a device-local row («l-…», a quick command's reply) older than every loaded engine row would
+    // stay first while an older ENGINE page lands below it, and that page was then counted as «new»
+    const ids = [...(log.current?.querySelectorAll<HTMLElement>('article[id^="m-"]') ?? [])].map((a) => a.id);
     const before = prependedCount(ids, firstId.current); // an older page landed above: not «new»
     setNewRows((n) => countNew(n, rowsRef.current, rows, stick.current, before));
     rowsRef.current = rows;

@@ -86,6 +86,10 @@ describe("the chip and the sheet, rendered", () => {
     expect(shortModelName("GPT-5")).toBe("GPT-5");
     expect(shortModelName("Grok 3")).toBe("Grok 3");
     expect(shortModelName("Model Without Version")).toBe("Model Without Version");
+    // verifier m-c: other vendors' names are never cut
+    for (const n of ["Mistral Large 2", "Qwen3 Coder 480B", "Kimi K2 Instruct", "Grok Code Fast 1", "DeepSeek V3.1 Terminus", "Claude Instant 1"]) expect(shortModelName(n)).toBe(n);
+    expect(shortModelName("Claude Opus 4.5")).toBe("Opus 4.5");
+    expect(shortModelName("Claude Haiku 5.5")).toBe("Haiku 5.5");
     const warn = chipModel(state(), MODELS, { selected: "Claude Opus 4.5", executed: "Claude Sonnet 4.5", differs: true, reason: "" } as HeaderModel, { supported: true })!;
     expect(warn).toMatchObject({ label: "↪ Claude Sonnet 4.5", name: "↪ Sonnet 4.5", details: [] });
     const css = src("features/chat/chat.css");

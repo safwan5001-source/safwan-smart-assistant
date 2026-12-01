@@ -67,6 +67,13 @@ describe("«أحدث الرسائل»", () => {
     expect(countNew(3, 13, 14, true)).toBe(0);
     expect(countNew(1, 14, 12, false)).toBe(1);
   });
+  it("verifier I-1: the «new» count follows ENGINE rows only (a device-local row on top never hides an older page landing)", () => {
+    const list = src("features/chat/message-list.tsx");
+    expect(list).toMatch(/const ids = \[\.\.\.\(log\.current\?\.querySelectorAll<HTMLElement>\('article\[id\^="m-"\]'\) \?\? \[\]\)\]\.map\(\(a\) => a\.id\);\s*const before = prependedCount\(ids, firstId\.current\);/);
+    // with a local row first the old selector saw no prepend: [l-1, m-1…] vs first «l-1» → 0; engine rows only → the page counts as prepended
+    expect(prependedCount(["l-1", "m-a", "m-b", "m-c"], "l-1")).toBe(0);
+    expect(prependedCount(["m-a", "m-b", "m-c"], "m-c")).toBe(2);
+  });
   it("review I-4: an older page landing ABOVE is not «new» — only rows appended at the end count", () => {
     expect(prependedCount(["m1", "m2", "m3", "m4"], "m3")).toBe(2);
     expect(prependedCount(["m3", "m4"], "m3")).toBe(0);

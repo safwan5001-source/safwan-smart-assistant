@@ -443,3 +443,19 @@ describe("Codex P2: the store starts after the gate confirmed the owner", () => 
     os2.resetOwnerScopeForTests();
   });
 });
+
+describe("verifier m-a: one wipe in another tab asks the owner again once", () => {
+  it("the marker event then the key-removal event: one recheck; a later, new wipe asks again", () => {
+    const storage = memStorage(); const recheck = vi.fn(); let now = Date.UTC(2026, 11, 1, 9, 0);
+    const d = createDrafts({ storage: () => storage, now: () => now, scope: () => OWNER_A, setTimer: () => 1, clearTimer: () => {}, recheck });
+    d.ownerConfirmed(); d.set("A", "x"); d.flush();
+    now += 1000; storage.m.set("safwan-drafts-wiped", String(now)); storage.m.delete(DRAFTS_KEY);
+    d.fromOtherTab({ key: "safwan-drafts-wiped", newValue: String(now) });
+    d.fromOtherTab({ key: DRAFTS_KEY, newValue: null });
+    expect(recheck).toHaveBeenCalledTimes(1);
+    now += 1000; d.ownerConfirmed();
+    now += 1000; storage.m.set("safwan-drafts-wiped", String(now));
+    d.fromOtherTab({ key: "safwan-drafts-wiped", newValue: String(now) });
+    expect(recheck).toHaveBeenCalledTimes(2);
+  });
+});

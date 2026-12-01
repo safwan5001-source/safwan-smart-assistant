@@ -176,6 +176,8 @@ export function createDrafts(deps: DraftsDeps) {
 
   /** A wipe happened elsewhere: forget everything, write nothing, ask the server who is signed in. */
   const onWiped = () => {
+    // one wipe elsewhere arrives as two events (the marker, then the key removed): the owner is asked again once (verifier m-a)
+    const repeat = wipeSeen && wipedAt() <= knownWipe;
     knownWipe = Math.max(knownWipe, wipedAt());
     if (timer !== null) { clearTimer(timer); timer = null; }
     dirty.clear(); mem.clear(); restored.clear(); wipeSeen = true;
@@ -183,7 +185,7 @@ export function createDrafts(deps: DraftsDeps) {
     try { const st = deps.storage(); if (st && lastWritten !== null && st.getItem(DRAFTS_KEY) === lastWritten) st.removeItem(DRAFTS_KEY); } catch { /* none */ }
     lastWritten = null; seen = false;
     notify();
-    deps.recheck?.();
+    if (!repeat) deps.recheck?.();
   };
   const write = () => {
     if (timer !== null) { clearTimer(timer); timer = null; }

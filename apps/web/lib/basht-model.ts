@@ -152,8 +152,12 @@ export function summaryParts(state: BashtModelState | null, models: BashtModel[]
  */
 export function shortModelName(name: string): string {
   const w = name.trim().split(/\s+/);
-  return w.length >= 3 && /^\p{L}/u.test(w[1]) && /\d/.test(w.slice(1).join(" ")) ? w.slice(1).join(" ") : name.trim();
+  // verifier m-c: only a known maker line in front of its own family is dropped («Claude Opus 4.5» → «Opus 4.5»); another vendor's
+  // words are never cut («Mistral Large 2», «Qwen3 Coder 480B», «Kimi K2 Instruct» stay whole)
+  return w.length >= 3 && FAMILY_LINES[w[0].toLowerCase()]?.includes(w[1].toLowerCase()) && /\d/.test(w.slice(2).join(" ")) ? w.slice(1).join(" ") : name.trim();
 }
+/** The maker lines whose second word is the model family (the chip shows the family and version only for these). */
+const FAMILY_LINES: Record<string, string[]> = { claude: ["opus", "sonnet", "haiku"] };
 
 /** True when the last reply came from a different model than the one selected (a fallback really happened). */
 export function fellBack(state: BashtModelState | null): boolean {
