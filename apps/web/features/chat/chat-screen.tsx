@@ -192,14 +192,15 @@ export default function ChatScreen() {
   // review m10: until the engine status was read once, nobody knows which screen is right: a neutral skeleton, never a legacy flash
   const capKnown = !bashtOn || engineSnap.at > 0;
   const [tid, setTid] = useState<string>(LEGACY_TID); // the conversation open in the writable view
-  const threadHook = useBashtThread(threadsCap, threadsCap && view.kind === "main" ? tid : null);
-  // B6: three capabilities of the API (its /status; absent = off, and the screen is exactly what it was): sync_v1 (live sync across
-  // devices), read_state (unread dots), search_v2 (the global search over app / main / WhatsApp conversations)
+  // B6: capabilities of the API (its /status; absent = off, and the screen is exactly what it was): sync_v1 (live sync across
+  // devices), read_state (unread dots), search_v2 (the global search over app / main / WhatsApp conversations), history_around (E2:
+  // a search hit opens in ONE request however old it is)
   const caps = b6Caps(engineSnap.status);
   // the search box and its «بحث في كل المحادثات» button stay where they are while search_v2 flaps (an outage): disabled, never swapped
   const [searchV2Seen, setSearchV2Seen] = useState(false);
   useEffect(() => { if (caps.searchV2) setSearchV2Seen(true); }, [caps.searchV2]);
   const globalSearch = caps.searchV2 || searchV2Seen;
+  const threadHook = useBashtThread(threadsCap, threadsCap && view.kind === "main" ? tid : null, { historyAround: caps.historyAround });
   const threadList = useThreadList(threadsCap && threadHook.gate === "open", threadsClient, threadsCap && caps.readState);
   const threadsOn = threadsCap && threadList.available !== false; // no owner session / an engine without threads: the legacy UI
   const engineKey = view.kind === "main" ? (threadsOn ? threadMediaKey(tid) : APP_SESSION_KEY) : view.kind === "engine" ? view.key : null;
@@ -378,6 +379,12 @@ export default function ChatScreen() {
   const loadRef = useRef(basht.loadEarlier);
   loadRef.current = basht.loadEarlier;
   const loadEarlier = useCallback(() => { void loadRef.current(); }, []);
+  const loadLaterRef = useRef(basht.loadLater);
+  loadLaterRef.current = basht.loadLater;
+  const loadLater = useCallback(() => { void loadLaterRef.current(); }, []);
+  const latestRef = useRef(basht.backToLatest);
+  latestRef.current = basht.backToLatest;
+  const backToLatest = useCallback(() => { void latestRef.current(); }, []);
   // one hidden status region (message-list): «باشت يكتب الرد» once when a reply starts, how it ended — never the streaming text (A15)
   const [announce, setAnnounce] = useState("");
   /** Says `text` in the status region; the same words again are said again (an invisible mark toggles, so the region changes). */
@@ -896,6 +903,8 @@ export default function ChatScreen() {
             rows={view.kind === "main" ? items.length + (threadsOn ? threadHook.pending.length : 0) + (live || claudeLive ? 1 : 0) /* the reply counts once it lands */ : view.kind === "engine" ? basht.messages?.length ?? 0 : archived?.messages.length ?? 0}
             ready={view.kind === "archive" || !bashtOn || basht.messages !== null} focusId={view.kind === "archive" ? null : basht.focusId ?? null} focusReq={basht.focusReq}
             hasEarlier={view.kind !== "archive" && bashtOn && basht.hasEarlier && basht.messages !== null} loadingOlder={basht.loadingOlder} onLoadEarlier={loadEarlier}
+            hasLater={view.kind !== "archive" && bashtOn && basht.hasLater} loadingLater={basht.loadingLater} laterFailed={basht.laterFailed} onLoadLater={loadLater}
+            onLatest={backToLatest} windowed={view.kind !== "archive" && bashtOn && basht.windowed}
             announce={announce}>
             {view.kind === "main" && (
               <>

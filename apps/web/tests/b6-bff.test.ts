@@ -310,22 +310,22 @@ describe("POST /api/basht/threads/read", () => {
 // ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 import { b6Caps, engineStatusWire, parseEngineStatus } from "@/lib/engine-status";
 
-describe("capabilities (search_v2 / sync_v1 / read_state) in the engine status", () => {
-  it("only an explicit `true` of the three known keys is a capability; anything else is dropped; absent = all off", () => {
-    expect(b6Caps(parseEngineStatus({ ok: true }))).toEqual({ searchV2: false, syncV1: false, readState: false });
-    expect(b6Caps(null)).toEqual({ searchV2: false, syncV1: false, readState: false });
+describe("capabilities (search_v2 / sync_v1 / read_state / history_around) in the engine status", () => {
+  it("only an explicit `true` of the known keys is a capability; anything else is dropped; absent = all off", () => {
+    expect(b6Caps(parseEngineStatus({ ok: true }))).toEqual({ searchV2: false, syncV1: false, readState: false, historyAround: false });
+    expect(b6Caps(null)).toEqual({ searchV2: false, syncV1: false, readState: false, historyAround: false });
     const s = parseEngineStatus({ ok: true, capabilities: { search_v2: true, sync_v1: "yes", read_state: 1, other: true, debug: { path: "/data" } } });
     expect(s.capabilities).toEqual({ search_v2: true });
-    expect(b6Caps(s)).toEqual({ searchV2: true, syncV1: false, readState: false });
+    expect(b6Caps(s)).toEqual({ searchV2: true, syncV1: false, readState: false, historyAround: false });
     expect(JSON.stringify(s)).not.toContain("/data");
     expect(parseEngineStatus({ ok: true, capabilities: { search_v2: false } }).capabilities).toBeUndefined();
     expect(parseEngineStatus({ ok: true, capabilities: "all" }).capabilities).toBeUndefined();
   });
   it("the BFF's engine-status answer carries them through (validated), and the wire shape round-trips", async () => {
-    answer = () => ok(200, { ok: true, features: [], capabilities: { search_v2: true, sync_v1: true, read_state: true, junk: true } });
+    answer = () => ok(200, { ok: true, features: [], capabilities: { search_v2: true, sync_v1: true, read_state: true, history_around: true, junk: true } });
     const j = await (await call("GET", "engine-status")).json();
-    expect(j.capabilities).toEqual({ search_v2: true, sync_v1: true, read_state: true });
-    expect(b6Caps(parseEngineStatus(j))).toEqual({ searchV2: true, syncV1: true, readState: true });
+    expect(j.capabilities).toEqual({ search_v2: true, sync_v1: true, read_state: true, history_around: true });
+    expect(b6Caps(parseEngineStatus(j))).toEqual({ searchV2: true, syncV1: true, readState: true, historyAround: true });
     expect(engineStatusWire(parseEngineStatus({ ok: true }))).not.toHaveProperty("capabilities");
     answer = () => ok(200, { ok: true });
     expect(await (await call("GET", "engine-status")).json()).not.toHaveProperty("capabilities");

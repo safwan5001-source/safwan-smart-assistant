@@ -20,7 +20,9 @@ Every B6 flag needs `BASHT_THREADS=on` as well. With a flag off the route or fie
 | `BASHT_SEARCH_V2` | sources, Arabic variants, date filters in `…/threads/search` | the flag is on **and** the engine's `/status` advertises `search.scope.v2` |
 | `BASHT_SYNC` | announces that the live feed is enough for multi-device sync | the flag is on **and** the engine advertises `events.thread.v1` |
 
-`GET /internal/v1/basht/engine-status` gains `capabilities: {search_v2, sync_v1, read_state}` (booleans, `false` = not available) only
+| (none: only used when the app asks for it) | `around` in `POST …/threads/history` (E2) | the engine's `/status` advertises `history.around.v1` (`capabilities.history_around`) |
+
+`GET /internal/v1/basht/engine-status` gains `capabilities: {search_v2, sync_v1, read_state, history_around}` (booleans, `false` = not available) only
 while `BASHT_THREADS` is on; with it off the view is byte-for-byte the old one. The app uses a feature only when its capability is true.
 
 ## 2. Routes (internal, signed call with an acting account, like every thread route)
@@ -79,6 +81,18 @@ input can stall a worker (200 KB adversarial inputs: tests, < 50 ms). It hides c
 (`ملف:/data/x`), `NAME=value` and `NAME: value` for sensitive names (Arabic ones included), Bearer/Basic/Token credentials, URL
 credentials up to the last `@`, key shapes and long hex/base64 runs.
 
+### `POST /internal/v1/basht/threads/history` with `around` (E2)
+
+`{tid, limit (1..100, default 50), around?: messageId}`. `around` is a message id (`[A-Za-z0-9_-]{6,100}`, else 400 `bad_request` /
+`bad_cursor`), never together with `before` (400 `bad_request` / `around_and_before`). The answer is a window of `limit` rows centred on
+that message (the same rows as paging back) plus both cursors: `{tid, messages, earlier, later, found}`. `earlier` continues upward (give
+it as `before`), `later` is a plain message id to continue downward (give it as `around` again; the windows overlap and the caller drops
+repeats by id), `null` at the newest end; `found: false` (no rows, both cursors null) when the id is not in the conversation. Without
+`around` the answer is unchanged (no `later`). Ownership is checked first: another account's, a hidden or an unknown tid is 404 whatever
+else the body holds. Only with `history.around.v1` on the engine (cached `/status`): otherwise **409 `not_supported`** and the engine is
+not called; the app then keeps paging back with `before`. The engine's own errors map as for every history read (400 `bad_cursor`,
+409 `link_down`, 502 otherwise; no engine text passes).
+
 ## 3. Migration 0008 (`migrations/0008_basht_thread_reads.sql`)
 
 Additive only: one table `basht_thread_reads(account_id, thread_id, last_read_at, updated_at)`, primary key `thread_id`, the composite
@@ -104,4 +118,4 @@ shapes, `capabilities` goes false. The table stays and is harmless (nothing read
 `test_migration_ledger.py` (guard + rules), `test_basht_thread_reads_db.py` (0008: twice, wrong shape, RLS between accounts, GREATEST,
 cascade, locks, upgrade from 0007), `test_basht_read_state.py`, `test_arabic_query.py`, `test_snippet_redact.py`,
 `test_basht_search_v2.py` (scope matrix, variants, merge/rank, dates, budget with a fake clock, failures, no logging of query/snippets/
-tids), `test_basht_sync_v1.py`. CI runs them with the rest (`pytest -q` on PostgreSQL 16 and 18).
+tids), `test_basht_sync_v1.py`, `test_basht_history_around.py` (E2: capability, one request, 409 without the feature, bad id, around+before, another account, found:false, cursors sanitised, up/down walk). CI runs them with the rest (`pytest -q` on PostgreSQL 16 and 18).

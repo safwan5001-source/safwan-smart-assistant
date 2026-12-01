@@ -580,6 +580,8 @@ THREAD_FEATURES = ("sessions.multi.v1", "send.ws.v1", "events.thread.v1")
 
 # B6: the engine's search scope (app conversations + main + the owner's direct WhatsApp) and its per-conversation live events.
 SEARCH_SCOPE_V2 = "search.scope.v2"
+# B6 (E2): GET /threads/:tid/history?around=<messageId>: a window centred on one message (a search hit opens at its message in one read).
+HISTORY_AROUND = "history.around.v1"
 
 
 def b6_capabilities(engine_features: Any) -> dict[str, bool]:
@@ -587,13 +589,15 @@ def b6_capabilities(engine_features: Any) -> dict[str, bool]:
     Each is true ONLY when its env flag is "on" AND its requirement holds; a fixed set of booleans, nothing else passes:
       search_v2   BASHT_SEARCH_V2 and the engine advertises search.scope.v2 (without it the API falls back to the old body, apps only)
       sync_v1     BASHT_SYNC and the engine advertises events.thread.v1 (every chat event of the feed names its conversation)
-      read_state  BASHT_READ_STATE (database only: migration 0008 must be applied, which is the owner's step before the flag)"""
+      read_state  BASHT_READ_STATE (database only: migration 0008 must be applied, which is the owner's step before the flag)
+      history_around  the engine advertises history.around.v1 (no env flag: the route is only used when the app asks for a window)"""
     from .config import get_settings
     s = get_settings()
     have = engine_features if isinstance(engine_features, (set, frozenset, list, tuple)) else ()
     return {"search_v2": s.basht_threads and s.basht_search_v2 and SEARCH_SCOPE_V2 in have,
             "sync_v1": s.basht_threads and s.basht_sync and "events.thread.v1" in have,
-            "read_state": s.basht_threads and s.basht_read_state}
+            "read_state": s.basht_threads and s.basht_read_state,
+            "history_around": s.basht_threads and HISTORY_AROUND in have}
 
 
 def _engine_features() -> tuple[str, ...]:

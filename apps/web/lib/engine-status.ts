@@ -26,12 +26,12 @@ export const threadsSupported = (s: { reachable: boolean; features: readonly str
  * B6: what the API offers on top of the engine (its /status `capabilities`, present only when the requirement holds AND its flag is on:
  * BASHT_SEARCH_V2 / BASHT_SYNC / BASHT_READ_STATE). Absent = off: the app behaves exactly as before B6.
  */
-export const CAPABILITY_KEYS = ["search_v2", "sync_v1", "read_state"] as const;
+export const CAPABILITY_KEYS = ["search_v2", "sync_v1", "read_state", "history_around"] as const;
 export type CapabilityKey = (typeof CAPABILITY_KEYS)[number];
 export type Capabilities = Partial<Record<CapabilityKey, true>>;
-/** The three B6 switches as booleans (all false while the status is unknown or older). */
+/** The B6 switches as booleans (all false while the status is unknown or older). `historyAround` (E2): the engine reads a window around one message (a search hit opens in one request). */
 export const b6Caps = (s: { capabilities?: Capabilities } | null | undefined) =>
-  ({ searchV2: s?.capabilities?.search_v2 === true, syncV1: s?.capabilities?.sync_v1 === true, readState: s?.capabilities?.read_state === true });
+  ({ searchV2: s?.capabilities?.search_v2 === true, syncV1: s?.capabilities?.sync_v1 === true, readState: s?.capabilities?.read_state === true, historyAround: s?.capabilities?.history_around === true });
 export const ATTACHMENT_KEYS = ["maxImages", "maxImageBytes", "maxTotalImageBytes", "maxFileBytes", "maxInlineBytes"] as const;
 export type AttachmentKey = (typeof ATTACHMENT_KEYS)[number];
 /** Spoken-voice failure tokens (the shared voice contract; lib/basht-client.ts VOICE_REASONS must equal this list, a test checks it). */

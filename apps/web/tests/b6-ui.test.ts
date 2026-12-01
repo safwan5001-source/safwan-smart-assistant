@@ -21,7 +21,7 @@ import { useThreadList } from "@/features/chat/use-thread-list";
 import GlobalSearch from "@/features/search/global-search";
 import { createThreadSlots, ThreadError, type BashtThread, type GlobalSearchResult, type ThreadsClient } from "@/lib/basht-threads";
 import { SyncError, type EventsClient, type SyncFeed } from "@/lib/basht-sync";
-import type { BashtMessage } from "@/lib/basht-client";
+import { BashtError, type BashtMessage } from "@/lib/basht-client";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const A = "0123456789abcdef0123456789abcdef", B = "fedcba9876543210fedcba9876543210";
@@ -155,9 +155,9 @@ function fakeThreads(over: Record<string, unknown> = {}) {
   };
   return c as unknown as Omit<ThreadsClient, keyof typeof c> & typeof c;
 }
-async function mountThread(client: unknown, tid: string | null = A) {
+async function mountThread(client: unknown, tid: string | null = A, historyAround = false) {
   const slots = createThreadSlots();
-  const r = render((p: { tid: string | null }) => useBashtThread(true, p.tid, { slots, client: client as ThreadsClient }), { tid });
+  const r = render((p: { tid: string | null }) => useBashtThread(true, p.tid, { slots, client: client as ThreadsClient, historyAround }), { tid });
   await tick(); await tick();
   return { ...r, slots };
 }
@@ -212,10 +212,10 @@ describe("the open conversation re-reads its NEWEST page on an event and merges 
 
 describe("a search hit in an app conversation (jumpTo)", () => {
   const mk = (n: number) => row(`row${String(n).padStart(6, "0")}`, n % 2 ? "user" : "assistant", `m${n}`, n);
-  it("the API knows `around`: the window around the hit is shown (read-only banner), focus requested; «العودة إلى الأحدث» leaves it", async () => {
+  it("the API knows `around` (capability history_around): the window around the hit is shown (read-only banner), focus requested; «العودة إلى الأحدث» leaves it", async () => {
     const newest = [mk(98), mk(99), mk(100)];
-    const client = fakeThreads({ history: vi.fn(async (_t: string, o?: unknown) => (o && typeof o === "object" && "around" in o ? { messages: [mk(9), mk(10), mk(11)], earlier: "before000009" } : { messages: newest, earlier: "before000098" })) });
-    const h = await mountThread(client);
+    const client = fakeThreads({ history: vi.fn(async (_t: string, o?: unknown) => (o && typeof o === "object" && "around" in o ? { messages: [mk(9), mk(10), mk(11)], earlier: "before000009", later: "row000011" } : { messages: newest, earlier: "before000098" })) });
+    const h = await mountThread(client, A, true);
     await act(async () => { await h.out.current.jumpTo("row000010"); });
     expect(client.history).toHaveBeenCalledWith(A, { around: "row000010" });
     expect(h.out.current.windowed).toBe(true);
@@ -229,7 +229,7 @@ describe("a search hit in an app conversation (jumpTo)", () => {
     expect(h.out.current.windowed).toBe(false);
     expect(h.out.current.messages!.map((m) => m.id)).toEqual(["row000098", "row000099", "row000100"]);
   });
-  it("an API without `around` answers the newest page: earlier pages are read back until the message appears", async () => {
+  it("without the capability `around` is never asked: earlier pages are read back until the message appears", async () => {
     const pages: Record<string, { messages: BashtMessage[]; earlier: string | null }> = {
       before000098: { messages: [mk(95), mk(96), mk(97)], earlier: "before000095" },
       before000095: { messages: [mk(92), mk(93), mk(94)], earlier: "before000092" },
@@ -237,6 +237,7 @@ describe("a search hit in an app conversation (jumpTo)", () => {
     const client = fakeThreads({ history: vi.fn(async (_t: string, o?: unknown) => (typeof o === "string" ? pages[o] : { messages: [mk(98), mk(99), mk(100)], earlier: "before000098" })) });
     const h = await mountThread(client);
     await act(async () => { await h.out.current.jumpTo("row000093"); });
+    expect(client.history.mock.calls.some((c) => typeof c[1] === "object" && c[1] !== null && "around" in c[1])).toBe(false);
     expect(h.out.current.windowed).toBe(false);
     expect(h.out.current.messages!.map((m) => m.id)).toContain("row000093");
     expect(h.out.current.focusId).toBe("row000093");
@@ -253,6 +254,117 @@ describe("a search hit in an app conversation (jumpTo)", () => {
     expect(h.out.current.error).toContain("جزء أقدم");
     expect(client.history.mock.calls.length).toBeLessThanOrEqual(1 + 1 + 8); // load + around + at most 8 earlier pages
     expect(h.out.current.messages!.length).toBeGreaterThan(3);
+  });
+  describe("E2: one `around` request, then up with `earlier` and down with `later` (600 rows)", () => {
+    const N = 600;
+    const id = (n: number) => `row${String(n).padStart(6, "0")}`;
+    /** a fake of the API: the newest page, `before` pages and `around` windows of ±W rows over rows 1..N. */
+    const api = (W = 10) => vi.fn(async (_t: string, o?: unknown) => {
+      const span = (lo: number, hi: number) => Array.from({ length: Math.max(0, hi - lo + 1) }, (_, i) => mk(lo + i));
+      if (o && typeof o === "object" && "around" in o) {
+        const at = Number(String((o as { around: string }).around).slice(3));
+        if (at < 1 || at > N) return { messages: [], earlier: null, later: null, found: false };
+        const lo = Math.max(1, at - W), hi = Math.min(N, at + W);
+        return { messages: span(lo, hi), earlier: lo > 1 ? id(lo) : null, later: hi < N ? id(hi) : null, found: true };
+      }
+      if (typeof o === "string") { const at = Number(o.slice(3)); const lo = Math.max(1, at - 2 * W); return { messages: span(lo, at - 1), earlier: lo > 1 ? id(lo) : null }; }
+      return { messages: span(N - 2, N), earlier: id(N - 2) };
+    });
+    const ids = (h: { out: { current: { messages: BashtMessage[] | null } } }) => h.out.current.messages!.map((m) => Number((m.id ?? "").slice(3)));
+    it("a hit at message #3: ONE request opens the window at the hit; down continues without gaps or repeats to the newest row", async () => {
+      const client = fakeThreads({ history: api() });
+      const h = await mountThread(client, A, true);
+      const before = client.history.mock.calls.length;
+      await act(async () => { await h.out.current.jumpTo(id(3)); });
+      expect(client.history.mock.calls.length - before).toBe(1);
+      expect(client.history).toHaveBeenLastCalledWith(A, { around: id(3) });
+      expect(h.out.current.windowed).toBe(true); expect(h.out.current.focusId).toBe(id(3));
+      expect(ids(h)[0]).toBe(1); expect(h.out.current.hasEarlier).toBe(false); expect(h.out.current.hasLater).toBe(true);
+      for (let i = 0; i < 100 && h.out.current.hasLater; i++) await act(async () => { await h.out.current.loadLater(); });
+      expect(h.out.current.hasLater).toBe(false);
+      expect(ids(h)).toEqual(Array.from({ length: N }, (_, i) => i + 1)); // 1..600 once each, in order
+      expect(h.out.current.windowed).toBe(true); // still the read-only window: «العودة إلى الأحدث» leaves it
+    });
+    it("a hit in the middle: up pages prepend (earlier), down pages append (later); no gap, no duplicate, reading order kept", async () => {
+      const client = fakeThreads({ history: api() });
+      const h = await mountThread(client, A, true);
+      await act(async () => { await h.out.current.jumpTo(id(300)); });
+      expect(ids(h)).toEqual(Array.from({ length: 21 }, (_, i) => 290 + i));
+      await act(async () => { await h.out.current.loadEarlier(); });
+      await act(async () => { await h.out.current.loadLater(); });
+      await act(async () => { await h.out.current.loadLater(); });
+      const got = ids(h);
+      expect(got).toEqual([...got].sort((a, b) => a - b));
+      expect(new Set(got).size).toBe(got.length);
+      expect(got[0]).toBeLessThan(290); expect(got.at(-1)).toBeGreaterThan(310);
+      for (let i = 1; i < got.length; i++) expect(got[i]).toBe(got[i - 1] + 1); // contiguous
+    });
+    it("loadLater does nothing outside a window, while one is in flight, or after «العودة إلى الأحدث»; the newest page then replaces the window", async () => {
+      const client = fakeThreads({ history: api() });
+      const h = await mountThread(client, A, true);
+      const c0 = client.history.mock.calls.length;
+      await act(async () => { await h.out.current.loadLater(); });
+      expect(client.history.mock.calls.length).toBe(c0);
+      await act(async () => { await h.out.current.jumpTo(id(300)); });
+      await act(async () => { await Promise.all([h.out.current.loadLater(), h.out.current.loadLater()]); });
+      expect(client.history.mock.calls.filter((c) => typeof c[1] === "object" && c[1] !== null && (c[1] as { around: string }).around === id(310)).length).toBe(1);
+      await act(async () => { h.out.current.backToLatest(); }); await tick();
+      expect(h.out.current.windowed).toBe(false); expect(h.out.current.hasLater).toBe(false);
+      expect(ids(h)).toEqual([598, 599, 600]);
+    });
+    it("a failed read keeps the cursor and says so (laterFailed); the next call retries and continues", async () => {
+      const history = api();
+      const client = fakeThreads({ history });
+      const h = await mountThread(client, A, true);
+      await act(async () => { await h.out.current.jumpTo(id(300)); });
+      history.mockImplementationOnce(async () => { throw new BashtError("unavailable"); });
+      await act(async () => { await h.out.current.loadLater(); });
+      expect(h.out.current.laterFailed).toBe(true); expect(h.out.current.hasLater).toBe(true); expect(h.out.current.error).not.toBe("");
+      await act(async () => { await h.out.current.loadLater(); });
+      expect(h.out.current.laterFailed).toBe(false); expect(ids(h).at(-1)).toBe(320);
+    });
+    it("a read that brings nothing new ends the walk (never a loop)", async () => {
+      const history = api();
+      const client = fakeThreads({ history });
+      const h = await mountThread(client, A, true);
+      await act(async () => { await h.out.current.jumpTo(id(300)); });
+      history.mockImplementation(async (_t: string, o?: unknown) => (o && typeof o === "object" ? { messages: [mk(310)], earlier: null, later: id(310), found: true } : { messages: [], earlier: null }));
+      await act(async () => { await h.out.current.loadLater(); });
+      expect(h.out.current.hasLater).toBe(false);
+    });
+    it("a newer pick supersedes a read in flight: its rows never land in the other window", async () => {
+      const history = api();
+      const client = fakeThreads({ history });
+      const h = await mountThread(client, A, true);
+      await act(async () => { await h.out.current.jumpTo(id(300)); });
+      let release!: () => void;
+      const real = history.getMockImplementation()!;
+      history.mockImplementationOnce(async (t: string, o?: unknown) => { await new Promise<void>((r) => { release = r; }); return real(t, o); });
+      let slow!: Promise<void>;
+      await act(async () => { slow = h.out.current.loadLater(); await tick(); });
+      await act(async () => { await h.out.current.jumpTo(id(50)); });
+      await act(async () => { release(); await slow; });
+      expect(ids(h)).toEqual(Array.from({ length: 21 }, (_, i) => 40 + i)); // only the window of the newer pick
+    });
+    it("the capability on but the API/engine refuses (not_supported, or any error): the paging fallback still opens the hit", async () => {
+      const pages: Record<string, { messages: BashtMessage[]; earlier: string | null }> = { before000098: { messages: [mk(95), mk(96), mk(97)], earlier: "before000095" }, before000095: { messages: [mk(92), mk(93), mk(94)], earlier: null } };
+      const client = fakeThreads({ history: vi.fn(async (_t: string, o?: unknown) => {
+        if (o && typeof o === "object") throw new BashtError("not_supported");
+        return typeof o === "string" ? pages[o] : { messages: [mk(98), mk(99), mk(100)], earlier: "before000098" };
+      }) });
+      const h = await mountThread(client, A, true);
+      await act(async () => { await h.out.current.jumpTo(id(93)); });
+      expect(h.out.current.windowed).toBe(false); expect(h.out.current.focusId).toBe(id(93));
+      expect(ids(h)).toContain(93);
+    });
+    it("found:false: the message is gone from the conversation, says so (no paging back for nothing)", async () => {
+      const client = fakeThreads({ history: api() });
+      const h = await mountThread(client, A, true);
+      const calls = client.history.mock.calls.length;
+      await act(async () => { await h.out.current.jumpTo("row999999"); });
+      expect(client.history.mock.calls.length - calls).toBe(1);
+      expect(h.out.current.error).toContain("لم تعد"); expect(h.out.current.windowed).toBe(false);
+    });
   });
   it("a hit already on screen just takes focus (no request)", async () => {
     const client = fakeThreads({ history: vi.fn(async () => ({ messages: [mk(1), mk(2)], earlier: null })) });
@@ -756,7 +868,7 @@ describe("a pending jump to a search hit is never cancelled by a sync event", ()
   it("syncLatest does nothing while the jump is pending; the window then lands and stays", async () => {
     let release!: (v: { messages: BashtMessage[]; earlier: string | null }) => void;
     const client = fakeThreads({ history: vi.fn(async (_t: string, o?: unknown) => (o && typeof o === "object" && "around" in o ? new Promise((res) => { release = res as typeof release; }) : { messages: [mk(98), mk(99), mk(100)], earlier: "before000098" })) });
-    const h = await mountThread(client);
+    const h = await mountThread(client, A, true);
     const jump = h.out.current.jumpTo("row000010");
     await tick();
     const calls = client.history.mock.calls.length;
@@ -766,6 +878,33 @@ describe("a pending jump to a search hit is never cancelled by a sync event", ()
     expect(h.out.current.windowed).toBe(true);
     expect(h.out.current.messages!.map((m) => m.id)).toEqual(["row000009", "row000010", "row000011"]);
     expect(h.out.current.focusId).toBe("row000010");
+  });
+  it("E2: no sync re-read starts while a `later` read is in flight; an error in the jump clears the pending mark", async () => {
+    const mkn = (n: number) => row(`row${String(n).padStart(6, "0")}`, n % 2 ? "user" : "assistant", `m${n}`, n);
+    let releaseLater!: () => void;
+    const history = vi.fn(async (_t: string, o?: unknown) => {
+      if (o && typeof o === "object" && "around" in o) {
+        const at = Number(String((o as { around: string }).around).slice(3));
+        if (at === 12) await new Promise<void>((r) => { releaseLater = r; });
+        return { messages: [mkn(at - 2), mkn(at - 1), mkn(at), mkn(at + 1), mkn(at + 2)], earlier: "before000001", later: at < 12 ? "row000012" : null, found: true };
+      }
+      return { messages: [mkn(98), mkn(99), mkn(100)], earlier: "before000098" };
+    });
+    const client = fakeThreads({ history });
+    const h = await mountThread(client, A, true);
+    await act(async () => { await h.out.current.jumpTo("row000010"); });
+    let later!: Promise<void>;
+    await act(async () => { later = h.out.current.loadLater(); await tick(); });
+    const calls = history.mock.calls.length;
+    await act(async () => { await h.out.current.syncLatest(); });
+    expect(history.mock.calls.length).toBe(calls); // held back while the read below the window is in flight
+    await act(async () => { releaseLater(); await later; });
+    history.mockImplementationOnce(async () => { throw new BashtError("unauthorized"); });
+    await act(async () => { await h.out.current.jumpTo("row000500"); });
+    await act(async () => { h.out.current.backToLatest(); }); await tick();
+    const c2 = history.mock.calls.length;
+    await act(async () => { await h.out.current.syncLatest(); });
+    expect(history.mock.calls.length).toBeGreaterThan(c2); // not stuck pending
   });
   it("a load that started before the jump and lands after it does not cancel it; a hit that cannot be found shows the existing message", async () => {
     let slow!: (v: { messages: BashtMessage[]; earlier: string | null }) => void;

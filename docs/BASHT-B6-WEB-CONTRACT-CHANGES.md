@@ -41,6 +41,13 @@ assumed, so the API (A) and engine (E) packages can confirm or correct it at mer
    until then the client reads back up to 8 earlier pages (50 rows each) until the message appears, keeping the rows it paged in.
    A hit older than ~400 rows of one conversation says "الرسالة في جزء أقدم…". **(A/E, optional):** accept `around` in
    `threads/history` (+ engine) to make this exact and one request.
+   **E2 (done):** engine `GET /threads/:tid/history?around=` (`history.around.v1`) and API `threads/history { around }` (answer adds `later`,
+   capability `history_around`) now exist. With `capabilities.history_around` the browser opens a hit with ONE `around` request; scrolling
+   up continues with `earlier` (`before=`), scrolling down with `later` (`around=<later>`, appended and merged by message id, the log does
+   not follow the new rows, no «new» count). Without the capability, or when that request fails (409 `not_supported`, an engine error),
+   the old paging fallback runs unchanged. A hit that is `found:false` says «الرسالة لم تعد في هذه المحادثة». Also fixed there: a hit
+   arriving together with a conversation switch first reads that conversation's own newest page (its cursor and rows), instead of the
+   previous conversation's.
 8. **Search hit ids.** The BFF/browser accept message ids matching `^[A-Za-z0-9_-]{6,100}$` only (the same pattern as the API's `around`
    field); a hit with another id shape is dropped, so the engine must hand out ids in that alphabet for main / WhatsApp rows.
 9. **GET `?q=` compatibility shim kept (documented, deprecated).** `GET /api/basht/threads/search?q=` and `GET /api/basht/search?q=`

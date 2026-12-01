@@ -129,7 +129,7 @@
 .attach-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* the log's content column (features/chat/message-list): the bubbles align inside it; the top sentinel loads older messages */
 .log-inner { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
-.log-top { block-size: 1px; flex-shrink: 0; }
+.log-top, .log-bottom { block-size: 1px; flex-shrink: 0; }
 .chat-log .earlier-row { min-block-size: 44px; align-items: center; }
 /* «أحدث الرسائل»: a 44 px glass circle at the END side (left in RTL — the owner's bubbles are on the right, review M-4), above the
    composer, with the count of new rows */
