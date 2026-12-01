@@ -242,6 +242,27 @@ def _owned_threads(events: list[dict], call: ServiceCall) -> None:
             x["thread"] = "unknown"
 
 
+def _reply_activity(events: list[dict], call: ServiceCall) -> None:
+    """Chat completions of the owner's own visible conversations move their `last_activity_at` forward (read state on only). Never raises."""
+    from .config import get_settings
+    settings = get_settings()
+    if not (_threads_on() and settings.basht_read_state):
+        return
+    marks: dict[str, int] = {}
+    for e in events:
+        th, at = e.get("thread"), e.get("at")
+        if e.get("type") in ("chat.final", "chat.error") and isinstance(th, str) and th != "unknown" and isinstance(at, int):
+            marks[th] = max(marks.get(th, 0), at)
+    if not marks:
+        return
+    try:
+        from .basht_threads import note_reply_activity, owner_account
+        account = call.account_id if call.account_id is not None else owner_account(settings)
+        note_reply_activity(settings, account, marks)
+    except Exception:  # noqa: BLE001 - the feed must never fail because of the read state
+        return
+
+
 @router.get("/approvals")
 def approvals(call: ServiceCall = Depends(owner_service_call)):
     """Pending approvals. A link that is down is a state the app shows, not an error: `available: false`."""
@@ -339,6 +360,7 @@ def events(body: EventsBody, call: ServiceCall = Depends(owner_service_call)):
         if isinstance(e, dict) and _int(e.get("id")) is not None:
             ids.append(e["id"])
     _owned_threads(rows, call)  # review M-8: an event's `thread` only for the caller's own visible conversations, else "unknown"
+    _reply_activity(rows, call)  # B6-4: a reply that landed is activity (read state): `unread` follows the feed, not only a page that polls the run
     next_after = max([body.after, *ids])
     latest = _int(j.get("latest"))
     epoch = j.get("epoch") if isinstance(j.get("epoch"), str) and re.fullmatch(r"[0-9a-f]{6,32}", j["epoch"]) else None

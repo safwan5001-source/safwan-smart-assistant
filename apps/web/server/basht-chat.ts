@@ -22,6 +22,8 @@ import { handleAuth } from "./owner-auth";
 import { DECIDE_CODES, handleBashtLive } from "./basht-live";
 import { MEDIA_CODES, handleBashtExtras, readJsonCapped } from "./basht-extras";
 import { handleBashtThreads } from "./basht-threads";
+import { deviceKey, handleBashtSync, resetSyncState } from "./basht-sync";
+import { handleBashtViewer } from "./basht-viewer";
 import { handleBashtControl } from "./basht-control";
 import { MIN_CODE_CHARS, MIN_DISTINCT_CHARS, COOKIE_TTL_S, codeMatches, issueCookieValue, readCookie, verifyCookieValue, type Env, type Gate } from "./assistant-chat-gate";
 import { clientIp } from "./client-ip";
@@ -62,7 +64,11 @@ const VOICE_CODES: Record<string, number> = { voice_unavailable: 503, no_speech:
 // one send, and one spoken chunk per ~1500 characters). The API and the engine limit again on their side.
 const newLimiters = () => ({ unlockFail: createFailureLimiter(5, 60_000), read: createLimiter(240, 60_000), write: createLimiter(30, 60_000), voice: createLimiter(60, 60_000) });
 let limiters = newLimiters();
-export const resetBashtLimits = () => { limiters = newLimiters(); };
+export const resetBashtLimits = () => { limiters = newLimiters(); resetSyncState(); };
+/** B6: POST routes that only READ (or move a read marker forward, idempotently) are counted in the door's READ budget, so a
+ *  search typed as you go, the sync long poll and «mark read» never use up the owner's 30-a-minute budget of real writes (sends).
+ *  They are still POSTs for the origin check. The sync poll has its own tighter limits (server/basht-sync.ts). */
+const READ_POSTS = new Set(["events", "search", "threads/search", "threads/read"]);
 
 async function readJson(req: Request): Promise<Record<string, unknown> | undefined> {
   if ((req.headers.get("content-type") ?? "").split(";")[0].trim() !== "application/json") return undefined;
@@ -172,7 +178,7 @@ export async function handleBashtChat(req: Request, path: string[], deps: Deps =
   const write = req.method !== "GET";
   if (write && !sameOrigin(req)) return err("forbidden", 403);
   const voice = route === "speak" || route === "transcribe";
-  if (!(voice ? limiters.voice : write ? limiters.write : limiters.read)("owner", now)) return err("rate_limited", 429);
+  if (!(voice ? limiters.voice : write && !READ_POSTS.has(route) ? limiters.write : limiters.read)("owner", now)) return err("rate_limited", 429);
 
   // B4-sec I-3: every API call of this door carries the owner session's account — relays, voice, engine status, media, threads and
   // the control routes (server/basht-control.ts). There is no account only when the request came in on the legacy BASHT code
@@ -196,9 +202,15 @@ export async function handleBashtChat(req: Request, path: string[], deps: Deps =
   // B1/B2: photos on a turn, files out, «محادثة جديدة», search (server/basht-extras.ts)
   const extra = await handleBashtExtras(req, route, { relay, deps, account });
   if (extra) return extra;
+  // B6-2: the live sync long poll (one per device, server/basht-sync.ts); the API answers 404 while its flag is off
+  const sync = await handleBashtSync(req, route, { deps, account, device: deviceKey(req, deps.env), readJson });
+  if (sync) return sync;
+  // B6-3: which readable conversation the read-only viewer of a search hit opens (the SERVER picks the key; search_v2 only)
+  const viewer = await handleBashtViewer(req, route, { deps, account });
+  if (viewer) return viewer;
   // B4 (P2-B4-3): independent conversations, with the session's account on every call (server/basht-threads.ts). The browser
   // calls these only when the engine offers the thread capabilities; otherwise the API answers 404 and nothing else changes.
-  const threads = await handleBashtThreads(req, route, { deps, account: access.account, readJson, readJsonCapped });
+  const threads = await handleBashtThreads(req, route, { deps, account: access.account, readJson, readJsonCapped, signal: req.signal });
   if (threads) return threads;
   if (req.method === "GET" && route === "voice-status") {
     // can BASHT speak right now? Same owner session as every read; any failure on the way reads as "unknown", never as an error

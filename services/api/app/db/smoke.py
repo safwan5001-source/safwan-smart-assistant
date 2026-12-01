@@ -45,6 +45,7 @@ EXPECTED_TABLE_PRIVILEGES: dict[str, set[str]] = {
     "passkeys": {"SELECT", "INSERT", "DELETE"},      # A1 (0005): counters move only through auth_passkey_used()
     "basht_threads": {"SELECT", "INSERT"},           # B4 (0007): + column-level UPDATE; no DELETE (hide with restore)
     "basht_sends": {"SELECT", "INSERT"},             # B4 (0007): + column-level UPDATE (the state machine); never deleted
+    "basht_thread_reads": {"SELECT", "INSERT"},      # B6 (0008): + column-level UPDATE (last_read_at only moves forward); never deleted
     "service_nonces": set(),                         # reachable only through a SECURITY DEFINER function
     "schema_migrations": set(),                      # the migration runner's bookkeeping is invisible to the application
 }
@@ -54,17 +55,18 @@ EXPECTED_UPDATABLE_COLUMNS: dict[str, set[str]] = {
     "sessions": EXPECTED_UPDATABLE_SESSION_COLUMNS,
     "basht_threads": {"title", "title_source", "pinned_at", "archived_at", "hidden_at", "last_activity_at", "last_read_at", "version"},
     "basht_sends": {"state", "run_id", "engine_boot", "refusal", "engine_session_sha256", "attempt", "resend_closed", "updated_at"},
+    "basht_thread_reads": {"last_read_at", "updated_at"},
 }
 # (row-level security enabled, FORCEd). FORCE is deliberately absent on accounts/sessions: their only cross-scope reader is the
 # SECURITY DEFINER session lookup, which runs as the owner and would be filtered to nothing under FORCE.
 EXPECTED_RLS_FLAGS: dict[str, tuple[bool, bool]] = {
     "accounts": (True, False), "sessions": (True, False), "sync_records": (True, True), "audit_log": (True, True),
     "ai_settings": (True, True), "ai_usage": (True, True), "ai_rate": (True, True), "passkeys": (True, False),
-    "basht_threads": (True, True), "basht_sends": (True, True),
+    "basht_threads": (True, True), "basht_sends": (True, True), "basht_thread_reads": (True, True),
     "service_nonces": (False, False), "schema_migrations": (False, False),
 }
 TENANT_TABLES = ("accounts", "sessions", "sync_records", "audit_log", "ai_settings", "ai_usage", "ai_rate", "passkeys",
-                 "basht_threads", "basht_sends")
+                 "basht_threads", "basht_sends", "basht_thread_reads")
 ALL_PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")
 
 

@@ -578,6 +578,28 @@ ENGINE_FEATURES = VOICE_FEATURES + ("history.images.v1", "media.inline.v1", "med
 THREAD_FEATURES = ("sessions.multi.v1", "send.ws.v1", "events.thread.v1")
 
 
+# B6: the engine's search scope (app conversations + main + the owner's direct WhatsApp) and its per-conversation live events.
+SEARCH_SCOPE_V2 = "search.scope.v2"
+# B6 (E2): GET /threads/:tid/history?around=<messageId>: a window centred on one message (a search hit opens at its message in one read).
+HISTORY_AROUND = "history.around.v1"
+
+
+def b6_capabilities(engine_features: Any) -> dict[str, bool]:
+    """B6 capabilities as the app sees them in /engine-status `capabilities` (only with BASHT_THREADS on; off, the key is absent).
+    Each is true ONLY when its env flag is "on" AND its requirement holds; a fixed set of booleans, nothing else passes:
+      search_v2   BASHT_SEARCH_V2 and the engine advertises search.scope.v2 (without it the API falls back to the old body, apps only)
+      sync_v1     BASHT_SYNC and the engine advertises events.thread.v1 (every chat event of the feed names its conversation)
+      read_state  BASHT_READ_STATE (database only: migration 0008 must be applied, which is the owner's step before the flag)
+      history_around  the engine advertises history.around.v1 (no env flag: the route is only used when the app asks for a window)"""
+    from .config import get_settings
+    s = get_settings()
+    have = engine_features if isinstance(engine_features, (set, frozenset, list, tuple)) else ()
+    return {"search_v2": s.basht_threads and s.basht_search_v2 and SEARCH_SCOPE_V2 in have,
+            "sync_v1": s.basht_threads and s.basht_sync and "events.thread.v1" in have,
+            "read_state": s.basht_threads and s.basht_read_state,
+            "history_around": s.basht_threads and HISTORY_AROUND in have}
+
+
 def _engine_features() -> tuple[str, ...]:
     from .config import get_settings
     return ENGINE_FEATURES + (THREAD_FEATURES if get_settings().basht_threads else ())
@@ -611,6 +633,7 @@ def _engine_status_view(j: Any) -> dict[str, Any]:
     wr = j.get("wrapper")
     out["wrapper"] = {"commit": wr["commit"] if isinstance(wr, dict) and isinstance(wr.get("commit"), str) and _COMMIT_RE.fullmatch(wr["commit"]) else None}
     feats = j.get("features")
+    have: set[str] = set()
     if isinstance(feats, list):
         have = {f for f in feats[:64] if isinstance(f, str) and len(f) <= 40}
         out["features"] = [f for f in _engine_features() if f in have]
@@ -646,6 +669,7 @@ def _engine_status_view(j: Any) -> dict[str, Any]:
         out["signing"] = sv
     from .config import get_settings
     if get_settings().basht_threads:
+        out["capabilities"] = b6_capabilities(have)  # B6 (flag on only): what the owner's app may use; each false unless its flag AND its requirement hold
         # B4 (flag on only; off: exactly the old view): the write link's permission profile (D-B4-10) and whether the D-B4-9 resume
         # guard is configured in the gateway (a boolean read of its config; "configured" is not "loaded"). Fixed values only.
         if j.get("writeLinkProfile") in WRITE_LINK_PROFILES:

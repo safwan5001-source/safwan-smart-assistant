@@ -345,7 +345,9 @@ export function useBashtConversation(enabled: boolean, key: string | null) {
   // keystroke) and pull the owner back to the focused message while reading elsewhere
   const shown = useMemo(() => (messages === null ? null : olderRows.length ? mergeRows(olderRows, messages) : messages), [olderRows, messages]);
   return { gate, sessions, messages: shown, live, error, loadError, unlock, recheck, send, waitRun, stop, refresh,
-    retry, failedTurn, newConversation, resetting, loadEarlier, hasEarlier: older !== null, loadingOlder, jumpTo, focusId, focusReq, setFocusId, windowed, backToLatest, refreshMedia };
+    retry, failedTurn, newConversation, resetting, loadEarlier, hasEarlier: older !== null, loadingOlder, jumpTo, focusId, focusReq, setFocusId, windowed, backToLatest, refreshMedia,
+    // the readable-key viewer (main / WhatsApp) windows end at the window's own newest row: no downward continuation here
+    hasLater: false, loadingLater: false, loadLater: async () => {}, laterFailed: false };
 }
 
 // ══ B4 (P2-B4-3): an independent conversation ("thread") ═══════════════════════════════════════════════════════════════════════
@@ -358,6 +360,7 @@ export function useBashtConversation(enabled: boolean, key: string | null) {
 let threadPollGen = 0;
 /** Status checks of an unknown send: read-only, every 10 s while its conversation is open, for its first 3 minutes. */
 const CHECK_MS = 10_000, CHECK_FOR_MS = 3 * 60_000;
+const MAX_JUMP_PAGES = 8; // B6-3: a search hit older than the newest page: how many earlier pages (of 50) are read back to find it
 const UNKNOWN_POLLS_MAX = 8; // a run the engine cannot place, ~10 s: stop polling and show the history
 /** B4-sec M-5: a turn of THIS conversation running from another device: its history is re-read every 4 s (and the engine's state,
  *  cached 15 s by the API, says when it ended), for at most the engine's own turn limit. */
@@ -367,7 +370,7 @@ export const ELSEWHERE_MS = 4_000, ELSEWHERE_FOR_MS = 15 * 60_000;
 export const threadRows = (rows: BashtMessage[]): BashtMessage[] =>
   rows.map((m) => (m.role === "assistant" && m.text && /\[embed|<\/?(?:details|summary)/i.test(m.text) ? { ...m, text: stripWebchatMarkup(m.text) } : m));
 
-export function useBashtThread(enabled: boolean, tid: string | null, deps: { slots?: ThreadSlots; client?: ThreadsClient } = {}) {
+export function useBashtThread(enabled: boolean, tid: string | null, deps: { slots?: ThreadSlots; client?: ThreadsClient; historyAround?: boolean } = {}) {
   const slots = deps.slots ?? threadSlots;
   const client = deps.client ?? threadsClient;
   useSyncExternalStore(slots.subscribe, slots.version, slots.version); // re-render on every slot change
@@ -377,11 +380,32 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
   const [messages, setMessages] = useState<BashtMessage[] | null>(null);
   const [olderRows, setOlderRows] = useState<BashtMessage[]>([]);
   const [earlier, setEarlier] = useState<string | null>(null);
+  const earlierRef = useRef<string | null>(null);
+  earlierRef.current = earlier;
+  /** The conversation whose newest page is on screen (set when its load lands, cleared on a switch): a search hit that arrives together
+   *  with a conversation switch must not read a cursor or rows that still belong to the conversation just left. */
+  const loadedTid = useRef<string | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [live, setLive] = useState<BashtLive | null>(null);
   const [error, setError] = useState("");
   /** The history itself could not be read (review I-C): only load()'s failure sets it — never a refused stop, send or poll. */
   const [loadError, setLoadError] = useState(false);
+  /** B6-3: a search window (the rows around a hit) is on screen instead of the newest page: «العودة إلى الأحدث» leaves it. */
+  const [windowed, setWindowed] = useState(false);
+  const windowedRef = useRef(false);
+  const jumpGen = useRef(0);
+  /** A jump to a search hit is being worked out: a sync re-read must not start meanwhile (it would replace what the jump builds). */
+  const jumpPending = useRef(false);
+  /** E2 (history_around): the message id to continue DOWNWARD from while a search window is on screen (null: the window reaches the newest
+   *  row, or no window), the read in flight, and whether the last one failed (then nothing retries by itself: the button does). */
+  const [later, setLaterState] = useState<string | null>(null);
+  const laterRef = useRef<string | null>(null);
+  const setLater = useCallback((v: string | null) => { laterRef.current = v; setLaterState(v); }, []);
+  const [loadingLater, setLoadingLater] = useState(false);
+  const loadingLaterRef = useRef(false);
+  const [laterFailed, setLaterFailed] = useState(false);
+  const historyAroundRef = useRef(deps.historyAround === true);
+  historyAroundRef.current = deps.historyAround === true;
   /** «باشت يرد الآن في …», PER conversation (review I2): the conversation the engine said it is busy in (a tid, "legacy", or
    *  "other") when a send of THIS conversation was refused, until its next send. */
   const [busyMap, setBusyMap] = useState<Record<string, string | null>>({});
@@ -401,18 +425,24 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
   const olderRowsRef = useRef<BashtMessage[]>([]);
   olderRowsRef.current = olderRows;
 
-  const load = useCallback(async (t: string, keepError = false) => {
+  /** `withSessions` false (B6 sync): ONLY the newest page — the list of readable conversations is not re-read on every event. */
+  const load = useCallback(async (t: string, keepError = false, withSessions = true) => {
     const gen = ++loadGen.current;
     const current = () => gen === loadGen.current && tidRef.current === t;
     try {
-      const [list, page] = await Promise.all([bashtClient.sessions().catch(() => null), client.history(t)]);
+      const [list, page] = await Promise.all([withSessions ? bashtClient.sessions().catch(() => null) : Promise.resolve(null), client.history(t)]);
       if (!current()) return;
       const rows = threadRows(page.messages);
-      const older = reconcileOlder(olderRowsRef.current, messagesRef.current, rows);
+      // B6-3: from a search window the anchored state is reset (the window and its earlier pages belong to another place); from the
+      // newest page, rows that slid off it are kept (B5), so a merge by message id never loses or duplicates a row
+      const next = rowsAfterLoad(windowedRef.current, olderRowsRef.current, messagesRef.current, rows);
+      if (next.leftWindow) { windowedRef.current = false; setWindowed(false); setFocusId(null); setLater(null); setLaterFailed(false); }
+      const older = next.olderRows;
       if (older !== olderRowsRef.current) { olderRowsRef.current = older; setOlderRows(older); }
       if (list) setSessions(list);
       setMessages(rows);
-      if (!olderRowsRef.current.length) setEarlier(page.earlier);
+      if (!olderRowsRef.current.length) { earlierRef.current = page.earlier; setEarlier(page.earlier); }
+      loadedTid.current = t;
       setLoadError(false);
       if (!keepError) setError("");
     } catch (e) {
@@ -420,7 +450,7 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
       if (e instanceof BashtError && e.code === "unauthorized") setGate("locked");
       setMessages((m) => m ?? []); setError(errText(e)); setLoadError(true);
     }
-  }, [client]);
+  }, [client, setLater]);
 
   /** The ONE poller: follows the run in flight (at most one, the engine's global cap), whichever conversation it belongs to; the live
    *  bubble shows only in its own conversation. Leaving the screen stops it; the run keeps going on the server. */
@@ -483,14 +513,16 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
 
   useEffect(() => {
     if (gate !== "open" || !tid) return;
-    messagesRef.current = null; olderRowsRef.current = [];
-    setMessages(null); setOlderRows([]); setEarlier(null); setFocusId(null); setLive(null); setError(""); setLoadError(false);
+    messagesRef.current = null; olderRowsRef.current = []; windowedRef.current = false; jumpGen.current++; jumpPending.current = false;
+    loadedTid.current = null; earlierRef.current = null;
+    setMessages(null); setOlderRows([]); setEarlier(null); setFocusId(null); setLive(null); setError(""); setLoadError(false); setWindowed(false);
+    setLater(null); setLaterFailed(false); loadingLaterRef.current = false; setLoadingLater(false);
     void load(tid);
     const running = slots.runningIn();
     const run = running ? slots.get(running).activeRun : null;
     if (run) void poll(run);
     return () => { threadPollGen++; };
-  }, [gate, tid, load, poll, slots]);
+  }, [gate, tid, load, poll, slots, setLater]);
 
   /** Read-only status check of one pending send (never sends anything). */
   const check = useCallback(async (p: PendingSend) => {
@@ -747,11 +779,94 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
       setEarlier(page.earlier);
     } catch (e) { setError(errText(e)); } finally { setLoadingOlder(false); }
   }, [client, earlier, loadingOlder]);
-  /** A search hit: the message if it is on screen; thread history has no window around a message, so otherwise say where it is. */
+  /**
+   * A search hit (B6-3): the message itself when it is on screen; else the window around it (read-only until «العودة إلى الأحدث»).
+   * E2 (the `history_around` capability): ONE `around` request answers the window with `earlier` (up) and `later` (down) cursors, however
+   * old the message is. Without the capability, or when that request fails (an engine that cannot), the earlier pages are read back (at
+   * most MAX_JUMP_PAGES of 50 rows) until the message appears, and the rows paged in stay (the reading position is the message list's anchor).
+   */
   const jumpTo = useCallback(async (hitId: string) => {
-    if ([...olderRowsRef.current, ...(messagesRef.current ?? [])].some((m) => m.id === hitId)) { requestFocus(hitId); return; }
-    setError("الرسالة في جزء أقدم من المحادثة؛ اعرض الرسائل السابقة للوصول إليها.");
-  }, [requestFocus]);
+    const t = tidRef.current;
+    if (!t) return;
+    const has = () => loadedTid.current === t && [...olderRowsRef.current, ...(messagesRef.current ?? [])].some((m) => m.id === hitId);
+    if (has()) { requestFocus(hitId); return; }
+    const pick = ++jumpGen.current; // a hit picked later supersedes this one
+    // the whole jump is "pending" (a sync re-read must not start meanwhile): set before the first await, cleared in every exit path
+    jumpPending.current = true;
+    const alive = () => tidRef.current === t && pick === jumpGen.current;
+    try {
+      if (loadedTid.current !== t) { // opened together with a switch: this conversation's own newest page first (its cursor, its rows)
+        await load(t, true);
+        if (tidRef.current !== t || pick !== jumpGen.current || loadedTid.current !== t) return;
+        if (has()) { requestFocus(hitId); return; }
+      }
+      ++loadGen.current; // a plain load still in flight for this conversation must not replace what the jump builds
+      // the jump has its OWN generation: a sync re-read or another load never silently cancels it (they are held back while it is pending)
+      if (historyAroundRef.current) {
+        let page: Awaited<ReturnType<ThreadsClient["history"]>> | null = null;
+        try { page = await client.history(t, { around: hitId }); } catch (e) {
+          if (e instanceof BashtError && e.code === "unauthorized") throw e; // anything else (an engine that cannot): the paging fallback below
+        }
+        if (!alive()) return;
+        if (page && page.found === false) { setError("الرسالة لم تعد في هذه المحادثة."); return; }
+        if (page) {
+          const rows = threadRows(page.messages);
+          if (rows.some((m) => m.id === hitId)) {
+            loadGen.current++;
+            windowedRef.current = true; olderRowsRef.current = []; setOlderRows([]);
+            const lt = page.later ?? null; setLaterFailed(false); setLater(lt === hitId ? null : lt);
+            setMessages(rows); setEarlier(page.earlier); setWindowed(true); requestFocus(hitId);
+            return;
+          }
+        }
+      }
+      let cursor = earlierRef.current, acc = olderRowsRef.current;
+      for (let i = 0; i < MAX_JUMP_PAGES && cursor; i++) {
+        const p = await client.history(t, cursor);
+        if (!alive()) return;
+        acc = mergeRows(threadRows(p.messages), acc);
+        cursor = p.earlier;
+        olderRowsRef.current = acc; setOlderRows(acc); setEarlier(cursor);
+        if (has()) { requestFocus(hitId); return; }
+      }
+      setError("الرسالة في جزء أقدم من المحادثة؛ اعرض الرسائل السابقة للوصول إليها.");
+    } catch (e) { if (alive()) setError(errText(e)); }
+    finally { if (pick === jumpGen.current) jumpPending.current = false; }
+  }, [client, load, requestFocus, setLater]);
+  /**
+   * E2: scrolling DOWN from a search window. `later` is the newest row of what is on screen: the window around it is read and what
+   * is new is appended below (a merge by message id: no repeat, no gap, the rows above never move). The new `later` ends the walk
+   * at the newest row; a read that brings nothing new ends it too (never a loop). A failure keeps the cursor and stops the automatic
+   * retries: the button below the log tries again.
+   */
+  const loadLater = useCallback(async () => {
+    const t = tidRef.current, cursor = laterRef.current;
+    if (!t || !cursor || loadingLaterRef.current || !windowedRef.current) return;
+    const pick = jumpGen.current;
+    const alive = () => tidRef.current === t && pick === jumpGen.current && windowedRef.current;
+    loadingLaterRef.current = true; setLoadingLater(true);
+    try {
+      const page = await client.history(t, { around: cursor });
+      if (!alive()) return;
+      const have = new Set([...olderRowsRef.current, ...(messagesRef.current ?? [])].map((m) => m.id).filter(Boolean));
+      const rows = threadRows(page.messages);
+      const fresh = rows.filter((m) => !m.id || !have.has(m.id));
+      if (fresh.length) { const merged = mergeRows(messagesRef.current ?? [], fresh); messagesRef.current = merged; setMessages(merged); }
+      setLaterFailed(false);
+      setLater(!fresh.length || !page.later || page.later === cursor ? null : page.later);
+    } catch (e) {
+      if (!alive()) return;
+      if (e instanceof BashtError && e.code === "unauthorized") setGate("locked");
+      setLaterFailed(true); setError(errText(e));
+    } finally { loadingLaterRef.current = false; if (tidRef.current === t) setLoadingLater(false); }
+  }, [client, setLater]);
+  /** B6-2: an event said this conversation changed (a reply from another device, a turn that ended): the NEWEST page only, merged by
+   *  message id. Not while this device's own run polls it (that run reloads when it ends), nor from a search window. */
+  const syncLatest = useCallback(async () => {
+    const t = tidRef.current;
+    if (!t || windowedRef.current || jumpPending.current || loadingLaterRef.current || slots.get(t).activeRun) return;
+    await load(t, true, false);
+  }, [load, slots]);
   const refreshMedia = useCallback(async () => { const t = tidRef.current; if (t) await load(t, true); }, [load]);
   /** «إعادة ضبط السياق» of the legacy conversation (its menu only, after a confirmation). Returns an error text or null. */
   const resetLegacy = useCallback(async (): Promise<string | null> => {
@@ -772,7 +887,8 @@ export function useBashtThread(enabled: boolean, tid: string | null, deps: { slo
   return { gate, sessions, messages: shown, live,
     error, loadError, unlock, recheck, send, waitRun, stop, refresh, retry, failedTurn: slot && !slot.activeRun ? slot.failedTurn : null,
     newConversation: async () => null as string | null, resetting, loadEarlier, hasEarlier: earlier !== null, loadingOlder, jumpTo, focusId, focusReq, setFocusId,
-    windowed: false, backToLatest: refresh, refreshMedia, pending: pendingHere, sendNow, ignore, acting,
+    windowed, backToLatest: refresh, syncLatest, refreshMedia, pending: pendingHere, sendNow, ignore, acting,
+    hasLater: windowed && later !== null, loadingLater, loadLater, laterFailed,
     busyIn: tid ? busyMap[tid] ?? null : null, clearBusy: () => { if (tid) setBusy(tid, null); }, resetLegacy, phaseTid,
     runningIn: slots.runningIn() };
 }

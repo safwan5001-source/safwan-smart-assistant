@@ -376,7 +376,7 @@ def test_migration_is_idempotent_through_the_runner_and_by_hand():
     dsn = next(gen)
     try:
         with psycopg.connect(dsn, autocommit=True) as c:
-            assert migrate(c)[-1] == "0007"
+            assert migrate(c)[-1] == "0008"
             assert migrate(c) == []
             before = _catalog(c)
             sql = (MIGRATIONS_DIR / "0007_basht_threads.sql").read_bytes()
@@ -436,7 +436,7 @@ def test_upgrade_from_0006_with_data_changes_no_existing_row_and_takes_no_lock_b
                 held = set(c.execute("SELECT c.relname, l.mode FROM pg_locks l JOIN pg_class c ON c.oid = l.relation "
                                      "WHERE l.pid = pg_backend_pid() AND c.relname = ANY(%s)", (tables,)).fetchall())
             assert held <= {("accounts", "ShareRowExclusiveLock"), ("accounts", "AccessShareLock")}, held
-            assert migrate(c) == ["0007"]
+            assert migrate(c) == ["0007", "0008"]
             assert {t: c.execute(f"SELECT md5(coalesce(string_agg(x::text, '|' ORDER BY x::text), '')) FROM {t} x").fetchone()[0] for t in tables} == snap
             assert c.execute("SELECT count(*) FROM basht_threads").fetchone()[0] == 0  # no backfill: the legacy row is claimed at first use
     finally:
@@ -458,7 +458,7 @@ def test_a_busy_accounts_table_makes_the_migration_fail_fast_instead_of_queueing
             assert time.monotonic() - started < 15
             blocker.execute("ROLLBACK")
             assert c.execute("SELECT to_regclass('basht_threads')").fetchone()[0] is None
-            assert migrate(c) == ["0007"]
+            assert migrate(c) == ["0007", "0008"]
     finally:
         next(gen, None)
 

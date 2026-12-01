@@ -93,6 +93,7 @@ SIGNED_ROUTES = {
     ("POST", "/internal/v1/basht/threads/list"),
     ("POST", "/internal/v1/basht/threads/get"),
     ("POST", "/internal/v1/basht/threads/create"),
+    ("POST", "/internal/v1/basht/threads/read"),  # B6-2: the owner has read a conversation (404 unless BASHT_THREADS and BASHT_READ_STATE are on)
     ("POST", "/internal/v1/basht/threads/patch"),
     ("POST", "/internal/v1/basht/threads/send"),
     ("POST", "/internal/v1/basht/threads/sends/status"),

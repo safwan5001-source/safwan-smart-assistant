@@ -1,0 +1,20 @@
+/* B6-3: global search over the owner's conversations. Tokens only; RTL by logical properties; 44 px targets. */
+.gs { display: grid; gap: 10px; }
+.gs-input { min-height: 48px; }
+.gs-chips { margin-inline: 0; padding-inline: 0; flex-wrap: wrap; overflow: visible; }
+.gs-chip { min-height: 44px; }
+.gs-note { margin: 4px 2px; display: flex; align-items: center; gap: 8px; }
+.gs-count { margin: 0 2px; font-size: 13px; }
+.gs-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.gs-item { display: block; }
+.gs-hit { display: grid; gap: 6px; width: 100%; min-height: 44px; padding: 10px 12px; text-align: start; border-radius: var(--radius); border: 1px solid transparent; }
+.gs-hit:hover, .gs-hit:focus-visible { background: var(--accent-soft); border-color: var(--accent-border); }
+.gs-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12.5px; color: var(--muted); }
+.gs-who { font-weight: 600; color: var(--text); }
+.gs-snippet { font-size: 14.5px; line-height: 1.65; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3; line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.gs-snippet mark { background: var(--gold-soft); color: var(--text); border-radius: 4px; padding: 0 2px; font-weight: 700; box-decoration-break: clone; -webkit-box-decoration-break: clone; }
+.gs-state { display: grid; gap: 6px; justify-items: start; padding: 12px; border: 1px dashed var(--border-strong); border-radius: var(--radius); background: var(--surface-2); }
+.gs-state p { margin: 0; }
+.gs-state[data-state="error"] { border-color: var(--danger); }
+.gs-scope { display: block; margin-block-start: 2px; }
+.gs-results { display: grid; gap: 8px; max-height: 50dvh; overflow-y: auto; overscroll-behavior: contain; padding-inline-end: 2px; }

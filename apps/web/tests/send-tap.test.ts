@@ -40,7 +40,7 @@ describe("the app shell: an activity change re-renders the orbs, not the chrome"
   it("navigation, tab links, the top actions and the search dialog are made once per route", () => {
     expect(shell).toMatch(/const navLinks = useMemo\(\(\) => NAV\.map\(\(n\) => \(\n[^]*?\n  \)\), \[pathname\]\);\n  const tabLinks/);
     expect(shell).toMatch(/const tabLinks = useMemo\(\(\) => TABS\.map\(\(n\) => \{\n[^]*?\n  \}\), \[pathname\]\);\n  const topActions/);
-    expect(shell).toMatch(/const search = useMemo\(\(\) => <SearchDialog open=\{searchOpen\} onClose=\{closeSearch\} \/>, \[searchOpen, closeSearch\]\);/);
+    expect(shell).toMatch(/const search = useMemo\(\(\) => <SearchDialog open=\{searchOpen\} onClose=\{closeSearch\} initialMode=\{searchMode\} \/>, \[searchOpen, closeSearch, searchMode\]\);/);
     expect(shell).toMatch(/const topActions = useMemo\(/);
     expect(shell).toMatch(/const BELL = <NotificationBell \/>;/);
     expect(shell).not.toMatch(/onClose=\{\(\) => setSearchOpen\(false\)\}/);

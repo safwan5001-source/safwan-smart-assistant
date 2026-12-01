@@ -34,7 +34,9 @@ const BELL = <NotificationBell />;
 
 function Shell({ children, pathname }: { children: ReactNode; pathname: string }) {
   const [searchOpen, setSearchOpen] = useState(false);
-  const openSearch = useCallback(() => setSearchOpen(true), []);
+  /** B6-3: «chats» opens the search on the owner's conversations (the chat screen asks for it); anything else: the app search as before. */
+  const [searchMode, setSearchMode] = useState<"app" | "chats">("app");
+  const openSearch = useCallback(() => { setSearchMode("app"); setSearchOpen(true); }, []);
   const closeSearch = useCallback(() => setSearchOpen(false), []);
   const router = useRouter();
   const { status, refresh } = useAssistant();
@@ -44,7 +46,10 @@ function Shell({ children, pathname }: { children: ReactNode; pathname: string }
   const st = AGENT_STATE_TEXT[state];
 
   useEffect(() => {
-    const open = () => setSearchOpen(true);
+    const open = (e?: Event) => {
+      setSearchMode((e as CustomEvent<{ mode?: string }> | undefined)?.detail?.mode === "chats" ? "chats" : "app");
+      setSearchOpen(true);
+    };
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement | null;
       const typing = !!t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
@@ -78,7 +83,7 @@ function Shell({ children, pathname }: { children: ReactNode; pathname: string }
       <Icon name="search" size={18} /><span>بحث شامل</span><span className="kbd kbd-hint">⌘K</span>
     </button>
   ), [openSearch]);
-  const search = useMemo(() => <SearchDialog open={searchOpen} onClose={closeSearch} />, [searchOpen, closeSearch]);
+  const search = useMemo(() => <SearchDialog open={searchOpen} onClose={closeSearch} initialMode={searchMode} />, [searchOpen, closeSearch, searchMode]);
 
   return (
     // B5 (D-B5-2): on a phone the conversation has its own header (features/chat/chat-header); the app's top bar is hidden there by

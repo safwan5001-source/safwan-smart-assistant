@@ -69,7 +69,7 @@ describe("every deliberate focus request scrolls once, the same message included
     const hook = readFileSync(new URL("../features/chat/use-basht.ts", import.meta.url), "utf8");
     expect(hook).toMatch(/const requestFocus = useCallback\(\(id: string\) => \{ setFocusId\(id\); setFocusReq\(\(n\) => n \+ 1\); \}, \[\]\);/);
     // B5 (A12): loading earlier rows no longer focuses one (the list keeps the position); search hits are the only focus requests
-    expect(hook.match(/requestFocus\((firstShown|firstRow|messageId|hitId)\)/g)?.length).toBe(3);
+    expect(hook.match(/requestFocus\((firstShown|firstRow|messageId|hitId)\)/g)?.length).toBe(6); // B6-3: the thread hook's jumpTo asks for focus in four places (on screen / after its own newest page loaded (E2) / window / paged-in rows)
     expect(hook).not.toMatch(/requestFocus\((firstShown|firstRow)\)/);
     expect(hook).toMatch(/focusId, focusReq, setFocusId/);
   });

@@ -149,7 +149,10 @@ describe("browser client (B1/B2)", () => {
     expect(JSON.parse(String(seen.at(-1)![1]!.body))).toEqual({ message: "x", images: [{ mime: "image/jpeg", data: "AAAA" }] });
     expect(await c.newConversation()).toEqual({ at: 1, earlier: true });
     expect(await c.search("تقرير")).toEqual([]);
-    expect(seen.at(-1)![0]).toBe(`/api/basht/search?q=${encodeURIComponent("تقرير")}`);
+    // B6 (m-d): the query is in the BODY of a POST, never in the URL
+    expect(seen.at(-1)![0]).toBe("/api/basht/search");
+    expect(seen.at(-1)![1]!.method).toBe("POST");
+    expect(JSON.parse(String(seen.at(-1)![1]!.body))).toEqual({ q: "تقرير" });
     expect(bashtMediaUrl("agent:main:app:owner", "msg-1", "a".repeat(32))).toBe(`/api/basht/media?key=agent%3Amain%3Aapp%3Aowner&msg=msg-1&ref=${"a".repeat(32)}`);
   });
   it("photo refusals become Arabic messages", async () => {

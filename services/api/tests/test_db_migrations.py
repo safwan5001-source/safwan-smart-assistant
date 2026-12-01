@@ -15,6 +15,12 @@ def test_discover_real_migrations_are_contiguous_and_checksummed():
         assert m.checksum == hashlib.sha256((MIGRATIONS_DIR / m.filename).read_bytes()).hexdigest()
 
 
+def test_0008_is_the_b6_read_state_migration_and_the_chain_is_unbroken():
+    found = discover()
+    assert [m.version for m in found] == [f"{i:04d}" for i in range(1, len(found) + 1)]
+    assert {m.version: m.filename for m in found}["0008"] == "0008_basht_thread_reads.sql"
+
+
 def test_discover_rejects_gaps_bad_names_and_duplicates(tmp_path: Path):
     (tmp_path / "0001_a.sql").write_text("SELECT 1;")
     (tmp_path / "0003_c.sql").write_text("SELECT 1;")
