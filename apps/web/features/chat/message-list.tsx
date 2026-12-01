@@ -43,6 +43,8 @@ const MessageList = forwardRef<MessageListHandle, MessageListProps>(function Mes
   const keyRef = useRef(listKey);
   const restore = useRef<{ key: string; sawLoading: boolean; at: number } | null>(null);
   const userUp = useRef(false);
+  /** The top sentinel is within the observer's margin now (its last report): read when upward scrolling becomes eligible (Codex P2). */
+  const nearTop = useRef(false);
   const [jump, setJump] = useState(false);
   const [newRows, setNewRows] = useState(0);
   /** What the status region says now: the LATEST thing to say — a new announcement when the screen gives one, the jump's count
@@ -144,7 +146,7 @@ const MessageList = forwardRef<MessageListHandle, MessageListProps>(function Mes
   useEffect(() => {
     const el = top.current, root = log.current;
     if (!el || !root || typeof IntersectionObserver === "undefined" || !hasEarlier) return;
-    const io = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting) && userUp.current && ready && !loadingOlder) onLoadEarlier(); },
+    const io = new IntersectionObserver((es) => { nearTop.current = es.some((e) => e.isIntersecting); if (nearTop.current && userUp.current && ready && !loadingOlder) onLoadEarlier(); },
       { root, rootMargin: "600px 0px 0px 0px" });
     io.observe(el);
     return () => io.disconnect();
@@ -157,7 +159,11 @@ const MessageList = forwardRef<MessageListHandle, MessageListProps>(function Mes
     if (restore.current) return;
     const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
     stick.current = isAtBottom(el.scrollHeight, el.scrollTop, el.clientHeight);
+    const wasUp = userUp.current;
     if (!stick.current) userUp.current = true;
+    // Codex P2: a conversation that opened with the top already within the margin (a position restored near the top) got its only
+    // observer report before scrolling up made loading eligible; the sentinel's state is read now instead of waiting for a change
+    if (!wasUp && userUp.current && nearTop.current && hasEarlier && ready && !loadingOlder) onLoadEarlier();
     if (stick.current && newRows) setNewRows(0);
     setJump(jumpVisible(gap, el.clientHeight, stick.current ? 0 : newRows));
     capture();
