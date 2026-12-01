@@ -58,22 +58,35 @@ the API) with `B7_API_DIR=<a checkout carrying it>` until the merge; afterwards 
     reads as a pause. Both show «أكمل الرفع» (never restarted by itself); a visible upload with no progress for 45 s is paused too.
 13. **Office without `files_office`**: Word/Excel/PowerPoint picked for BASHT are kept on the device (the existing «ملفاتي» path) and the
     line says «محلي فقط الآن».
-14. **Legacy conversation.** Documents are offered only with independent conversations (threads) on; the legacy tid inside threads mode
-    is offered too (the API decides; it refuses `files` only on the legacy `/send` path).
+14. **Independent conversations only** (coordinator decision): «إلى باشت», its picker and drag and drop exist only in an independent
+    conversation with `files_v1` — never in the legacy conversation (not even in threads mode), never with the capability off.
 15. **Global search «ملفات»** opens `/files?tab=basht` with the name handed over in memory + this tab's sessionStorage (read once,
     removed): never in a URL.
-16. **The usage meter** shows the API's rolling 24 h upload quota (`quota` of the first list page); a library-size meter appears too if the
-    status ever carries `files.usage {count, bytes}` (CONTRACT §5; the API does not send it yet).
+16. **The usage meter** shows the library's size from the status (`files.usage {count, bytes}`, passed on by the API with files_v1)
+    against the 2 GB soft limit (warn 70%, danger 85%); without it, the API's rolling 24 h upload quota (`quota` of the first list page).
 17. **Nothing of B7 is stored on the device**: no IndexedDB, no cache; the `basht-attachments-v1` prefix is never used; sign-out stops and
     forgets the upload queues.
 
+## Fix round (coordinator decisions, the API's latest changes)
+
+18. **Retry of a failed turn with documents** sends the TEXT only (never the `sent` ids: they reached the conversation with the original
+    message); the retry bar says «المستندات باقية في سياق المحادثة من رسالتك الأصلية؛ تُعاد كتابتك وحدها.». A failed turn of documents
+    only offers no retry.
+19. **Staged files** (uploaded, never sent) are in the library, labelled «لم تُرسل بعد · تُحذف تلقائيًا <time>» (`expiresAt`, else 24 h
+    after upload) with «احذفه الآن».
+20. **`kinds`** (≤ 8) on `files/list` for «نصوص» (txt, md, json) and «جداول» (csv, xlsx, xls); the page still filters the loaded rows.
+21. **Extract `transcoded`**: a neutral note «حُوّل ترميز الملف إلى UTF-8.» (the chip still reads «جاهز للإرسال»).
+22. **7,000 characters with documents**: a counter near the cap and a refusal on the device; the API's 400 `message_too_long_with_files`
+    is passed on and is a definite refusal (the draft stays).
+23. **`files_not_delivered`** (502, or 409): the BFF's send call reads a 502 body for this one code (`callBackend` `read502`, sends only);
+    the browser treats it as definite for the documents: «لم تصل المرفقات، أعد المحاولة», the draft and the chips stay (the API stages
+    the ids again; the next send carries them). Note: the TEXT of that turn did reach the engine (its run is real), so a resend repeats it.
+24. **Definite engine refusals on upload** (409 `conflict` / `idem_reused`, 400 `bad_request` + `digest_mismatch` | `incomplete`,
+    411 `length_required`) have their own Arabic text and are never offered as «إعادة المحاولة» (the owner removes and picks the file again).
+
 ## Open questions
 
-- **Retry of a failed turn with documents.** «إعادة المحاولة» after a reply failed re-sends the same ids, which are `sent` by then
-  (409 `file_unavailable` / `sent`); the documents were handed to that message, so the phone cannot re-upload them by itself. Proposal
-  (A): accept ids `sent` with a message of the same conversation whose run failed, or bind them to the successor as for a definite refusal.
-- **Library contents.** `files/list` includes `staged` files (uploaded, not yet sent). The web shows them like any other; confirm that
-  is intended (they expire after 24 h).
-- **`kind` filter.** The API takes one `kind`; the library's «نصوص» / «جداول» groups (several kinds) are filtered on the page over the
-  loaded rows. Suggest `kind` as a list.
+- (from 23) `files_not_delivered` after the engine accepted the turn: resending repeats the owner's text in the conversation. If that is
+  not wanted, the API could offer a «files only» follow-up, or the web could resend the documents alone with a short fixed text.
+
 - **Names in the access log.** The download URL carries the file id (random, opaque), as the API doc notes.
