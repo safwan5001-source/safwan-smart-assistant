@@ -137,6 +137,23 @@ describe("the composer's markup", () => {
     expect(sent).toHaveBeenCalledTimes(1); // a fine pointer: Enter sends
     await act(async () => { root.unmount(); });
     host.remove();
+  });  it("Codex P2: a viewport resize (keyboard over a multi-line draft, rotation) measures the 35% limit again, without a text change", async () => {
+    const host = document.createElement("div"); document.body.append(host);
+    let root!: Root;
+    Object.defineProperty(window, "matchMedia", { configurable: true, value: (q: string) => ({ matches: false, media: q, addEventListener: noop, removeEventListener: noop, addListener: noop, removeListener: noop }) });
+    const raf = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb: FrameRequestCallback) => { cb(0); return 1; });
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 844 });
+    await act(async () => { root = createRoot(host); root.render(createElement(Composer, props({ draft: "سطر\nسطر\nسطر\nسطر" }))); });
+    const ta = host.querySelector("textarea")!;
+    const before = ta.style.maxHeight;
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 400 }); // the keyboard took the lower half
+    await act(async () => { window.dispatchEvent(new Event("resize")); });
+    expect(before).not.toBe("");
+    expect(ta.style.maxHeight).not.toBe(before);
+    expect(parseFloat(ta.style.maxHeight)).toBeLessThanOrEqual(Math.round(400 * 0.35));
+    await act(async () => { root.unmount(); });
+    raf.mockRestore();
+    host.remove();
   });
 });
 

@@ -8,7 +8,7 @@
  *
  * The mic is unchanged: a voice note through BASHT's engine when it transcribes, browser dictation otherwise — one button either way.
  */
-import { useLayoutEffect, type ReactNode, type RefObject } from "react";
+import { useEffect, useLayoutEffect, type ReactNode, type RefObject } from "react";
 import Icon from "@/components/icon";
 import { useMediaQuery } from "@/lib/hooks";
 import { autosize } from "@/lib/autosize";
@@ -56,6 +56,19 @@ export default function Composer({ conv, inputRef, onSend, onStop, running, stop
     const f = requestAnimationFrame(() => autosize(el, window.visualViewport?.height ?? window.innerHeight));
     return () => cancelAnimationFrame(f);
   }, [draft, inputRef]);
+  // Codex P2: the keyboard opening over a multi-line draft, or a rotation, changes the visible viewport without changing the text:
+  // the 35% limit (an inline max-height) is measured again then, once per frame however many resize events arrive
+  useEffect(() => {
+    const vv = typeof window !== "undefined" ? window.visualViewport : null;
+    let f = 0;
+    const again = () => {
+      cancelAnimationFrame(f);
+      f = requestAnimationFrame(() => { const el = inputRef.current; if (el) autosize(el, window.visualViewport?.height ?? window.innerHeight); });
+    };
+    vv?.addEventListener("resize", again);
+    window.addEventListener("resize", again);
+    return () => { cancelAnimationFrame(f); vv?.removeEventListener("resize", again); window.removeEventListener("resize", again); };
+  }, [inputRef]);
   return (
     <div className="composer">
       {children}
