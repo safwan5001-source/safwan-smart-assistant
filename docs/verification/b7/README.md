@@ -17,3 +17,8 @@ Run (a disposable PostgreSQL; before the merge, the API package's checkout):
       pnpm --filter @safwan/web exec playwright test -c e2e/chat-ui/playwright.config.mjs b7-
 
 Memory of the BFF with three concurrent 15 MB uploads: `node e2e/b7-upload-mem.mjs` (see the final report for the numbers).
+
+Performance (open-50 script time, Chromium iPhone 13 emulation, CPU ×4, `PERF_ONLY=open node e2e/chat-ui/perf-b6.mjs 9`, three rounds
+of 9 samples each, interleaved on the same machine): `perf-open50.json`. origin/main 88 ms pooled median (per round 88/86/97),
+B7 flag off 97 ms (87/116/94), B7 flag on (`PERF_STACK=b7`, real API with BASHT_FILES) 99 ms (95/91/107). This machine is over the
+80 ms budget for origin/main itself; the spread between rounds (load average 0.7–2.4) is larger than the differences.
