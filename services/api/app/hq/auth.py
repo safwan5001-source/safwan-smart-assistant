@@ -73,6 +73,8 @@ BROKER_ROUTES = frozenset({
     "hq_effect_get", "hq_approval_consume", "hq_usage", "hq_broker_event",
     # P2 Track C: business fingerprints (cross-task duplicates; the legacy proposal path) and egress grant checks
     "hq_business_check", "hq_business_legacy_reserve", "hq_business_legacy_resolve", "hq_egress_check",
+    # Phase 3 (P2-R M7): the persistent search meter
+    "hq_search_consume",
 })
 H_GW, H_AGENT, H_TS, H_NONCE, H_SIG = "x-hq-gw", "x-hq-agent", "x-hq-ts", "x-hq-nonce", "x-hq-sig"
 GW_HEADERS = (H_GW, H_AGENT, H_TS, H_NONCE, H_SIG)

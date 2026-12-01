@@ -133,3 +133,22 @@ def test_request_rate_limit(hq, owner_sql):
     for i in range(3):
         ok(_req(hq, "ibdaa", f"site{i}-example.com"))
     assert code(_req(hq, "ibdaa", "site9-example.com")) == "egress_request_rate_limited"
+
+
+def test_search_meter_is_persistent_atomic_and_broker_only(hq, owner_sql):
+    """P2-R M7 (HQ 0009): the broker consumes per attested agent and day; caps hold across restarts (DB state); refusals counted."""
+    seed(hq)
+    owner_sql.execute("UPDATE hq.limits SET value = 3 WHERE name = 'search_queries_per_agent_per_day'")
+    owner_sql.execute("UPDATE hq.limits SET value = 250 WHERE name = 'search_query_chars_per_agent_per_day'")
+    body = {"agent_id": "rawaj", "query_chars": 100}
+    assert ok(hq.broker("rawaj", f"{P}/egress/search/consume", body))["allowed"] is True
+    assert ok(hq.broker("rawaj", f"{P}/egress/search/consume", body))["allowed"] is True
+    r = ok(hq.broker("rawaj", f"{P}/egress/search/consume", body))                # 300 chars > 250: refused
+    assert r["allowed"] is False and r["query_chars"] == 200
+    assert ok(hq.broker("rawaj", f"{P}/egress/search/consume", {"agent_id": "rawaj", "query_chars": 40}))["allowed"] is True
+    assert ok(hq.broker("rawaj", f"{P}/egress/search/consume", {"agent_id": "rawaj", "query_chars": 1}))["allowed"] is False  # 4th query
+    assert ok(hq.broker("mimar", f"{P}/egress/search/consume", {"agent_id": "mimar", "query_chars": 1}))["allowed"] is True  # per agent
+    row = owner_sql.execute("SELECT queries, query_chars, refused FROM hq.search_usage WHERE agent_id = 'rawaj'").fetchone()
+    assert row == (3, 240, 2)
+    assert code(hq.broker("rawaj", f"{P}/egress/search/consume", {"agent_id": "mimar", "query_chars": 1})) == "search_of_another_agent"
+    assert code(hq.agent("rawaj", f"{P}/egress/search/consume", body, auto_session=False)) in ("broker_only", "forbidden")

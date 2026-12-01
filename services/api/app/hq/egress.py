@@ -216,3 +216,16 @@ def set_category(conn: psycopg.Connection, p: Principal, *, category: str, descr
     return {"category": category, "domains": hosts,
             "agents": [r["agent_id"] for r in _all(conn, "SELECT agent_id FROM hq.egress_category_agents WHERE category = %s"
                                                            " ORDER BY 1", (category,))]}
+
+
+def search_consume(conn: psycopg.Connection, p: Principal, *, agent_id: str, query_chars: int) -> dict:
+    """P2-R M7 (HQ 0009): the broker consumes one search for an ATTESTED agent before calling the provider. Persistent, per agent and
+    budget-day; refused once the daily query or query-character cap would be exceeded (owner-tunable in hq.limits)."""
+    if not p.is_broker:
+        raise _err(403, "broker_only")
+    if p.agent_id != agent_id:
+        raise _err(403, "search_of_another_agent")
+    r = conn.execute("SELECT allowed, queries, query_chars, max_queries, max_chars, day FROM hq.search_consume(%s, %s)",
+                     (agent_id, query_chars)).fetchone()
+    return {"allowed": bool(r[0]), "queries": r[1], "query_chars": r[2], "max_queries": r[3], "max_chars": r[4], "day": r[5].isoformat()}
+

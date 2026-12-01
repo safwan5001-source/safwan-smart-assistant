@@ -991,6 +991,16 @@ def hq_egress_check(body: EgressCheckIn, p: Principal = Depends(require_hq_princ
     return _run(p, run)
 
 
+class SearchConsumeIn(_M):
+    agent_id: str = Field(pattern=AGENT)
+    query_chars: int = Field(ge=1, le=2000)
+
+
+@router.post("/egress/search/consume")
+def hq_search_consume(body: SearchConsumeIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: egress_mod.search_consume(c, pp, agent_id=body.agent_id, query_chars=body.query_chars))
+
+
 class EgressCategoryIn(_M):
     category: str = Field(pattern=r"^[a-z][a-z0-9_-]{1,31}$")
     description: str = Field(min_length=1, max_length=200)
