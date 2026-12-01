@@ -1,4 +1,4 @@
-"""Who is calling the HQ control plane. Exactly four principals, each with its own key:
+"""Who is calling the HQ control plane. Exactly five principals, each with its own key:
 
   owner  the app BFF, with the EXISTING service signature (SERVICE_AUTH_SECRET, app/service_auth.py) and a signed acting account
          (`x-svc-acct`, i.e. a verified owner session). Nothing changes in that mechanism; it is reused as is.
@@ -7,6 +7,9 @@
   BROKER the executor of external effects (R1.2, R4 M8), HMAC key HQ_BROKER_SECRET, asserting the TD-A agent it executes for.
          Limited to the routes in app/hq/router.py BROKER_ROUTES (403 broker_route_forbidden elsewhere, decided here, before body
          validation). It needs neither gateway key.
+
+DISPATCHER (Phase 4, M9) the control plane's wake-up dispatcher, HMAC key HQ_DISPATCHER_SECRET, x-hq-agent fixed to `dispatcher`.
+         Limited to DISPATCHER_ROUTES (403 dispatcher_route_forbidden elsewhere); in SQL it is its own narrow principal (0011).
 
 A gateway asserts the agentId that its own runtime resolved (never the model's text). The assertion is inside the signature, so a
 key for one gateway can neither sign for the other gateway nor change the asserted agent. The binding rules are enforced here AND
@@ -65,6 +68,17 @@ TDA_AGENT_KEY_PREFIX = "HQ_GATEWAY_TDA_SECRET_"
 BROKER_CONTEXT = "basht-hq-broker-v1"
 BROKER = "BROKER"
 BROKER_SECRET = "HQ_BROKER_SECRET"
+# Phase 4 (M9): the control plane's wake-up dispatcher has its OWN service identity instead of borrowing the owner's BFF
+# signature. Key HQ_DISPATCHER_SECRET (>= 32 bytes, distinct from every other key), context "basht-hq-dispatcher-v1", header
+# x-hq-gw: DISPATCHER with x-hq-agent: dispatcher, nonce domain "hq-dispatcher:". It may call ONLY the routes below; in the
+# database it is hq.principal = 'dispatcher' (migrations_hq/0011): it reads pending dispatches and the tasks / agents they name,
+# runs the wake-up gates, binds a hook:hq: session ONLY for a task that has a pending dispatch to that agent, marks dispatches and
+# writes audit rows. It never reads tenant data, never creates / transitions / approves anything and never changes quota state.
+DISPATCHER = "DISPATCHER"
+DISPATCHER_AGENT = "dispatcher"
+DISPATCHER_SECRET = "HQ_DISPATCHER_SECRET"
+DISPATCHER_CONTEXT = "basht-hq-dispatcher-v1"
+DISPATCHER_ROUTES = frozenset({"hq_task_dispatch"})
 # The broker's route allowlist, by endpoint function name in app/hq/router.py (docs/hq/HQ-CONTROL-PLANE-COORDINATION.md §7.3).
 # Every other HQ route refuses the broker with 403 broker_route_forbidden (tested route by route).
 BROKER_ROUTES = frozenset({
@@ -75,6 +89,8 @@ BROKER_ROUTES = frozenset({
     "hq_business_check", "hq_business_legacy_reserve", "hq_business_legacy_resolve", "hq_egress_check",
     # Phase 3 (P2-R M7): the persistent search meter
     "hq_search_consume",
+    # Phase 4 (track V2): the visual quality gate reads the APPROVED brand assets of the acted-for agent's tenant
+    "hq_visual_asset_gate",
 })
 H_GW, H_AGENT, H_TS, H_NONCE, H_SIG = "x-hq-gw", "x-hq-agent", "x-hq-ts", "x-hq-nonce", "x-hq-sig"
 GW_HEADERS = (H_GW, H_AGENT, H_TS, H_NONCE, H_SIG)
@@ -89,7 +105,7 @@ _TS_RE = re.compile(r"[0-9]{1,12}")
 
 @dataclass(frozen=True)
 class Principal:
-    kind: str                      # "owner" | "agent" | "broker"
+    kind: str                      # "owner" | "agent" | "broker" | "dispatcher"
     gateway: str | None = None     # "TD-A" | "TD-B" for agents; "TD-A" (the acted-for agent's domain) for the broker
     agent_id: str | None = None    # agents: the asserted agent; broker: the TD-A agent it executes for
     account_id: UUID | None = None
@@ -104,6 +120,10 @@ class Principal:
         return self.kind == "broker"
 
     @property
+    def is_dispatcher(self) -> bool:
+        return self.kind == "dispatcher"
+
+    @property
     def is_gateway_agent(self) -> bool:
         return self.kind == "agent"
 
@@ -116,17 +136,21 @@ class Principal:
         """Actor reference stored in rows (created_by, decided_by, ...)."""
         if self.is_broker:
             return "broker"
+        if self.is_dispatcher:
+            return "dispatcher"
         return f"owner:{self.account_id}" if self.is_owner else f"agent:{self.agent_id}"
 
     @property
     def short_ref(self) -> str:
         if self.is_broker:
             return "broker"
+        if self.is_dispatcher:
+            return "dispatcher"
         return "owner" if self.is_owner else f"agent:{self.agent_id}"
 
     @property
     def audit_gateway(self) -> str | None:
-        return BROKER if self.is_broker else self.gateway
+        return BROKER if self.is_broker else DISPATCHER if self.is_dispatcher else self.gateway
 
 
 def gw_canonical(gw: str, method: str, target: str, ts: int, nonce: str, body_hash: str, agent: str) -> bytes:
@@ -154,9 +178,17 @@ def broker_sign(secret: bytes, method: str, target: str, ts: int, nonce: str, bo
     return hmac.new(secret, broker_canonical(method, target, ts, nonce, body_sha256(body), agent), hashlib.sha256).hexdigest()
 
 
+def dispatcher_canonical(method: str, target: str, ts: int, nonce: str, body_hash: str, agent: str) -> bytes:
+    return "\n".join([DISPATCHER_CONTEXT, DISPATCHER, method.upper(), target, str(ts), nonce, body_hash, agent]).encode("utf-8")
+
+
+def dispatcher_sign(secret: bytes, method: str, target: str, ts: int, nonce: str, body: bytes, agent: str = DISPATCHER_AGENT) -> str:
+    return hmac.new(secret, dispatcher_canonical(method, target, ts, nonce, body_sha256(body), agent), hashlib.sha256).hexdigest()
+
+
 def assertion_allowed(gateway: str, agent_id: str) -> bool:
     """Static half of the binding rule (the registry half is checked in SQL by app/hq/db.py)."""
-    if agent_id == "owner":
+    if agent_id in ("owner", DISPATCHER_AGENT, "broker"):     # service identities are never agents
         return False
     if agent_id in OVERSIGHT_AGENTS:
         return gateway == "TD-B"
@@ -173,7 +205,7 @@ def _unavailable(reason: str) -> HTTPException:
     return HTTPException(status_code=503, detail={"code": "hq_gateway_unconfigured"})
 
 
-_ALL_KEY_NAMES = (*GATEWAY_SECRETS.values(), BROKER_SECRET)
+_ALL_KEY_NAMES = (*GATEWAY_SECRETS.values(), BROKER_SECRET, DISPATCHER_SECRET)
 
 
 def agent_key_name(agent_id: str) -> str:
@@ -237,6 +269,17 @@ def gateway_keys(gateway: str) -> list[bytes]:
     return keys
 
 
+def dispatcher_keys() -> list[bytes]:
+    try:
+        keys = _principal_keys(DISPATCHER_SECRET)
+    except ValueError:
+        keys = None
+    if keys is None:
+        log.error("hq auth unavailable: dispatcher key missing, short or shared")
+        raise HTTPException(status_code=503, detail={"code": "hq_dispatcher_unconfigured"})
+    return keys
+
+
 def broker_keys() -> list[bytes]:
     try:
         keys = _principal_keys(BROKER_SECRET)
@@ -260,14 +303,19 @@ async def _verify_gateway(request: Request, store: NonceStore | None) -> Princip
     gw, agent, ts_raw, nonce, sig = (h.get(n) for n in GW_HEADERS)
     if not gw or not agent or not ts_raw or not nonce or not sig:
         raise _deny("missing headers")
-    if (gw not in GATEWAY_SECRETS and gw != BROKER) or not _AGENT_RE.fullmatch(agent) or not _TS_RE.fullmatch(ts_raw) \
+    if (gw not in GATEWAY_SECRETS and gw not in (BROKER, DISPATCHER)) or not _AGENT_RE.fullmatch(agent) or not _TS_RE.fullmatch(ts_raw) \
             or not _NONCE_RE.fullmatch(nonce) or not _SIG_RE.fullmatch(sig):
         raise _deny("malformed headers")
     is_broker = gw == BROKER
+    is_dispatcher = gw == DISPATCHER
+    if is_dispatcher and agent != DISPATCHER_AGENT:
+        raise _deny("malformed headers")
     mode = tda_key_mode() if gw == "TD-A" else "domain"
     # (key list, canonical builder, key scope) pairs that may verify this call
     if is_broker:
         verifiers = [(broker_keys(), "broker", None)]
+    elif is_dispatcher:
+        verifiers = [(dispatcher_keys(), "dispatcher", None)]
     elif mode == "required":
         if not assertion_allowed("TD-A", agent):
             raise _deny("no TD-A key can sign for this agent")
@@ -296,6 +344,7 @@ async def _verify_gateway(request: Request, store: NonceStore | None) -> Princip
     target = request.url.path + (("?" + request.url.query) if request.url.query else "")
     bh = body_sha256(body)
     messages = {"broker": lambda: broker_canonical(request.method, target, ts, nonce, bh, agent),
+                "dispatcher": lambda: dispatcher_canonical(request.method, target, ts, nonce, bh, agent),
                 "domain": lambda: gw_canonical(gw, request.method, target, ts, nonce, bh, agent),
                 "agent": lambda: gw_agent_canonical(request.method, target, ts, nonce, bh, agent)}
     matched, key_scope = False, None
@@ -309,13 +358,19 @@ async def _verify_gateway(request: Request, store: NonceStore | None) -> Princip
     if abs(time.time() - ts) > SKEW_SECONDS:
         raise _deny("timestamp outside window at claim time")
     try:
-        fresh = await run_in_threadpool(store.claim, ("hq-broker:" if is_broker else "hq-gw:") + nonce,
+        domain = "hq-broker:" if is_broker else "hq-dispatcher:" if is_dispatcher else "hq-gw:"
+        fresh = await run_in_threadpool(store.claim, domain + nonce,
                                         NONCE_TTL_SECONDS)  # domain-separated from BFF nonces and from each other
     except Exception as exc:  # noqa: BLE001 - any store failure fails closed
         log.error("hq nonce store error: %s", type(exc).__name__)
         raise HTTPException(status_code=503, detail={"code": "service_auth_unavailable"}) from None
     if not fresh:
         raise _deny("replayed nonce")
+    if is_dispatcher:
+        if _endpoint_name(request) not in DISPATCHER_ROUTES:
+            log.warning("hq dispatcher called a route outside its allowlist")
+            raise HTTPException(status_code=403, detail={"code": "dispatcher_route_forbidden"})
+        return Principal(kind="dispatcher", agent_id=DISPATCHER_AGENT)
     if is_broker:
         if not assertion_allowed("TD-A", agent):   # the broker executes for TD-A agents only: never miyar/haseen/owner
             log.warning("hq broker asserted an agent outside TD-A")

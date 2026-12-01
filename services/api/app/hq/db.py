@@ -30,6 +30,10 @@ def hq_transaction(conn: psycopg.Connection, principal: Principal, *, statement_
             conn.execute("SELECT set_config('hq.principal', 'owner', true), set_config('hq.agent_id', '', true),"
                          " set_config('hq.gateway', '', true), set_config('hq.owner_ref', %s, true)",
                          (str(principal.account_id) if principal.account_id else "",))
+        elif principal.is_dispatcher:
+            # Phase 4 (M9): the dispatcher's own narrow SQL principal (migrations_hq/0011): no agent, no gateway, no owner ref
+            conn.execute("SELECT set_config('hq.principal', 'dispatcher', true), set_config('hq.agent_id', '', true),"
+                         " set_config('hq.gateway', '', true), set_config('hq.owner_ref', '', true)")
         else:
             if principal.gateway is None or principal.agent_id is None or not assertion_allowed(principal.gateway, principal.agent_id):
                 raise ScopeRefused("agent_not_in_gateway_domain")

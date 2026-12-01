@@ -215,7 +215,7 @@ def _effective(conn: psycopg.Connection, p: Principal, pool: dict, s: dict, now:
         level, awaiting = "exhausted", False
     else:
         level, awaiting = _level(pct, s), pool["state"] == "exhausted"
-        if not awaiting and level != pool["state"]:
+        if not awaiting and level != pool["state"] and not p.is_dispatcher:   # the dispatcher never changes quota state
             _transition(conn, p, pool["pool_id"], level, None, f"usage {pct}% of {cap}")
     return {"pool_id": pool["pool_id"], "label": pool["label"], "billing": pool["billing"], "allowed": pool["allowed"],
             "level": level, "awaiting_probe": awaiting, "exhausted_until": pool["exhausted_until"],
@@ -243,6 +243,8 @@ def _require_gateway_or_owner(p: Principal, agent_id: str | None) -> None:
         raise _err(403, "broker_route_forbidden")
     if p.is_owner:
         return
+    if p.is_dispatcher:
+        raise _err(403, "dispatcher_route_forbidden")
     if not p.is_gateway_agent:
         raise _err(403, "gateway_principals_only")
     if agent_id is not None and p.agent_id != agent_id:
@@ -355,7 +357,8 @@ def decide(cls: str, chain: list[dict], s: dict) -> dict:
 
 
 def route(conn: psycopg.Connection, p: Principal, *, agent_id: str, run_kind: str) -> dict:
-    _require_gateway_or_owner(p, agent_id)
+    if not (p.is_dispatcher and run_kind == "task"):      # Phase 4 M9: the dispatcher asks only the `task` route, read-only
+        _require_gateway_or_owner(p, agent_id)
     if run_kind not in RUN_KINDS:
         raise _err(422, "run_kind_invalid")
     if run_kind == "dev" and not p.is_owner:

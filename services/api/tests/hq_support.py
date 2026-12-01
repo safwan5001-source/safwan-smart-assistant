@@ -22,7 +22,7 @@ from fastapi.testclient import TestClient
 from psycopg.conninfo import make_conninfo
 
 from app.db.migrate import migrate
-from app.hq.auth import Principal, broker_sign, gw_agent_sign, gw_sign
+from app.hq.auth import Principal, broker_sign, dispatcher_sign, gw_agent_sign, gw_sign
 from app.hq.db import hq_transaction
 from app.hq.migrate import migrate_hq
 from app.service_auth import sign
@@ -32,6 +32,7 @@ SVC_SECRET = "hq-test-bff-secret-0123456789abcdef-0123456789"
 TDA_SECRET = "hq-test-td-a-secret-0123456789abcdef-012345678"
 TDB_SECRET = "hq-test-td-b-secret-0123456789abcdef-012345678"
 BROKER_SECRET = "hq-test-broker-secret-0123456789abcdef-0123456"
+DISPATCHER_SECRET = "hq-test-dispatcher-secret-0123456789abcdef-01"
 OWNER_ACCOUNT = UUID("33333333-3333-4333-8333-333333333333")
 GATEWAY_OF = {"main": "TD-A", "mizan": "TD-A", "mimar": "TD-A", "rawaj": "TD-A", "ibdaa": "TD-A", "miyar": "TD-B", "haseen": "TD-B"}
 SECRET_OF = {"TD-A": TDA_SECRET, "TD-B": TDB_SECRET}
@@ -99,8 +100,9 @@ def hq_env(monkeypatch, hq_db) -> HQDatabase:
     monkeypatch.setenv("HQ_GATEWAY_TDA_SECRET", TDA_SECRET)
     monkeypatch.setenv("HQ_GATEWAY_TDB_SECRET", TDB_SECRET)
     monkeypatch.setenv("HQ_BROKER_SECRET", BROKER_SECRET)
+    monkeypatch.setenv("HQ_DISPATCHER_SECRET", DISPATCHER_SECRET)
     for var in ("SERVICE_NONCE_STORE", "SERVICE_AUTH_SECRET_PREVIOUS", "BROWSER_SERVICE_TOKEN",
-                "HQ_GATEWAY_TDA_SECRET_PREVIOUS", "HQ_GATEWAY_TDB_SECRET_PREVIOUS", "HQ_BROKER_SECRET_PREVIOUS", "HQ_TDA_KEY_MODE"):
+                "HQ_GATEWAY_TDA_SECRET_PREVIOUS", "HQ_GATEWAY_TDB_SECRET_PREVIOUS", "HQ_BROKER_SECRET_PREVIOUS", "HQ_DISPATCHER_SECRET_PREVIOUS", "HQ_TDA_KEY_MODE"):
         monkeypatch.delenv(var, raising=False)
     import os
     for var in [v for v in os.environ if v.startswith("HQ_GATEWAY_TDA_SECRET_")]:   # P2-C per-agent sub-keys: none by default
@@ -193,6 +195,15 @@ class HQClient:
                                                                    "x-hq-nonce": nonce, "x-hq-sig": sig,
                                                                    "content-type": "application/json"})
 
+    def dispatcher(self, path: str, body=None, method: str = "POST", secret: str | None = None, nonce: str | None = None,
+                   ts: int | None = None, agent: str = "dispatcher"):
+        """Signs as the DISPATCHER principal (HQ_DISPATCHER_SECRET, context basht-hq-dispatcher-v1; Phase 4 M9)."""
+        raw, ts, nonce = self._body(body), ts or int(time.time()), nonce or secrets.token_urlsafe(24)
+        sig = dispatcher_sign((secret or DISPATCHER_SECRET).encode(), method, path, ts, nonce, raw, agent)
+        return self.c.request(method, path, content=raw, headers={"x-hq-gw": "DISPATCHER", "x-hq-agent": agent,
+                                                                   "x-hq-ts": str(ts), "x-hq-nonce": nonce, "x-hq-sig": sig,
+                                                                   "content-type": "application/json"})
+
 
 @pytest.fixture
 def hq(hq_env) -> HQClient:
@@ -206,7 +217,9 @@ BOUND_PATHS = frozenset({"/tasks", "/tasks/get", "/tasks/list", "/tasks/transiti
                          "/effects/unknown", "/effects/fail", "/effects/retry", "/usage", "/preflight", "/knowledge/propose",
                          "/knowledge/search", "/broker/events",
                          # P2 Track C
-                         "/business/fingerprints/check", "/business/fingerprints/reserve", "/business/fingerprints/resolve"})
+                         "/business/fingerprints/check", "/business/fingerprints/reserve", "/business/fingerprints/resolve",
+                         # Phase 4
+                         "/visual-assets/propose", "/visual-assets/list", "/visual-assets/gate"})
 
 
 def ok(resp, status: int = 200) -> dict:
@@ -295,6 +308,10 @@ def broker_principal(agent: str) -> Principal:
     return Principal(kind="broker", gateway="TD-A", agent_id=agent)
 
 
+DISPATCHER = Principal(kind="dispatcher", agent_id="dispatcher")
+
+
 __all__ = ["hq_template", "hq_login", "hq_db", "owner_sql", "hq_env", "hq", "HQClient", "HQDatabase", "P", "ok", "code", "seed",
            "new_task", "start", "grant", "bind", "session_for", "as_principal", "OWNER", "agent_principal", "broker_principal", "make_app",
-           "DIGEST_A", "DIGEST_B", "SVC_SECRET", "TDA_SECRET", "TDB_SECRET", "BROKER_SECRET", "OWNER_ACCOUNT", "GATEWAY_OF"]
+           "DIGEST_A", "DIGEST_B", "SVC_SECRET", "TDA_SECRET", "TDB_SECRET", "BROKER_SECRET", "OWNER_ACCOUNT", "GATEWAY_OF",
+           "DISPATCHER_SECRET", "DISPATCHER"]

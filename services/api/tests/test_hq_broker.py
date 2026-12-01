@@ -117,7 +117,9 @@ def test_every_route_outside_the_allowlist_refuses_the_broker_before_body_valida
                              # P2 Track C: cross-task duplicate check / legacy proposal path, egress grant check
                              "hq_business_check", "hq_business_legacy_reserve", "hq_business_legacy_resolve", "hq_egress_check",
                              # Phase 3 (P2-R M7): the persistent search meter
-                             "hq_search_consume"}
+                             "hq_search_consume",
+                             # Phase 4 (track V2): approved brand assets for the visual quality gate
+                             "hq_visual_asset_gate"}
     refused = 0
     for route in hq_router.routes:
         method = sorted(route.methods)[0]

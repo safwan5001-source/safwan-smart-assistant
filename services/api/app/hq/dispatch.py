@@ -28,6 +28,8 @@ import psycopg
 from .auth import Principal
 
 NOT_DELEGABLE_BY_MAIN = ("main", "miyar", "haseen")
+OVERSEERS = ("miyar", "haseen")
+DELEGATION_KINDS = ("work", "audit_request")
 WAKEABLE_READINESS = ("active", "restricted", "lab")
 MAX_ATTEMPTS = 5
 HOOK_TIMEOUT_S = 5
@@ -43,24 +45,32 @@ def _coordinator(p: Principal) -> bool:
 
 
 def delegate(conn: psycopg.Connection, p: Principal, *, tenant: str, title: str, assignee: str, brief: str, idempotency_key: str,
-             parent_task_id: UUID | None = None) -> dict:
+             parent_task_id: UUID | None = None, kind: str = "work") -> dict:
+    """kind `work`: a specialist (never main / miyar / haseen when BASHT delegates). kind `audit_request` (Phase 4): BASHT's
+    administrative authority to ASSIGN an audit / inspection to miyar or haseen; the overseer alone (or the owner) then moves it
+    and writes its judgment as an append-only report (migrations_hq/0011 tasks_audit_independence_guard)."""
     from .store import _one, audit, create_task
 
     if not _coordinator(p):
         raise _err(403, "owner_or_coordinator_only", tenant=tenant)
-    if not p.is_owner and assignee in NOT_DELEGABLE_BY_MAIN:
+    if kind not in DELEGATION_KINDS:
+        raise _err(422, "delegation_kind_invalid", tenant=tenant)
+    if kind == "audit_request":
+        if assignee not in OVERSEERS:
+            raise _err(422, "audit_request_goes_to_oversight", tenant=tenant)
+    elif not p.is_owner and assignee in NOT_DELEGABLE_BY_MAIN:
         raise _err(403, "not_delegable_by_main", tenant=tenant)
     r = create_task(conn, p, tenant=tenant, title=title, idempotency_key=idempotency_key, assignee=assignee,
-                    parent_task_id=parent_task_id)
+                    parent_task_id=parent_task_id, kind=kind)
     task = r["task"]
-    conn.execute("INSERT INTO hq.task_dispatches (tenant_id, task_id, agent_id, brief, requested_by) VALUES (%s, %s, %s, %s, %s)"
-                 " ON CONFLICT (tenant_id, task_id) DO NOTHING", (tenant, task["task_id"], assignee, brief.strip(), p.short_ref))
+    conn.execute("INSERT INTO hq.task_dispatches (tenant_id, task_id, agent_id, brief, requested_by, kind) VALUES (%s, %s, %s, %s, %s, %s)"
+                 " ON CONFLICT (tenant_id, task_id) DO NOTHING", (tenant, task["task_id"], assignee, brief.strip(), p.short_ref, kind))
     d = _one(conn, "SELECT status, reason, attempts, brief FROM hq.task_dispatches WHERE tenant_id = %s AND task_id = %s",
              (tenant, task["task_id"]))
     if d is not None and d.pop("brief") != brief.strip():
         raise _err(409, "idempotency_key_reused_with_different_request", tenant=tenant)     # P3-R M6: never silently drop a new brief
     if r["created"]:
-        audit(conn, p, "task.delegate", "pending", tenant=tenant, task=task["task_id"], detail={"assignee": assignee})
+        audit(conn, p, "task.delegate", "pending", tenant=tenant, task=task["task_id"], detail={"assignee": assignee, "kind": kind})
     return {"created": r["created"], "task": task, "dispatch": d}
 
 
@@ -94,6 +104,12 @@ SENDER: Callable[[str, str, dict], tuple[int, str]] = _http_post     # replaced 
 
 
 def _message(row: dict) -> str:
+    if row.get("kind") == "audit_request":
+        return (f"BASHT HQ audit request {row['task_id']} (tenant {row['tenant_id']}) assigned by BASHT: {row['title']}\n\n"
+                f"Scope:\n{row['brief']}\n\n"
+                "BASHT assigns the audit; the judgment is yours alone. Inspect with your own read-only tools, record findings with "
+                "your oversight tools (raise a finding / hold as your policy requires: they go to the owner, not to BASHT), and hand "
+                "the audit result back with hq__task_report. Nobody but you or the owner can close, cancel or reassign this request.")
     return (f"BASHT HQ task {row['task_id']} (tenant {row['tenant_id']}) delegated by BASHT: {row['title']}\n\n"
             f"Brief:\n{row['brief']}\n\n"
             "Work only on this task. Update its status with hq__task_update, hand your result back with hq__task_report "
@@ -103,10 +119,11 @@ def _message(row: dict) -> str:
 
 def dispatch_pending(conn: psycopg.Connection, p: Principal, *, limit: int = 20) -> dict:
     from . import quota as quota_mod
-    from .store import _all, audit, bind_session, preflight_reasons, require_owner
+    from .store import _all, audit, bind_session, preflight_reasons, require_owner  # noqa: F401
 
-    require_owner(p)
-    rows = _all(conn, "SELECT d.tenant_id, d.task_id, d.agent_id, d.brief, d.attempts, t.title, t.state, t.assignee, a.trust_domain, a.readiness"
+    if not (p.is_owner or p.is_dispatcher):                            # Phase 4 M9: the dispatcher's own identity (owner kept
+        require_owner(p)                                               # for a manual sweep from the app)
+    rows = _all(conn, "SELECT d.tenant_id, d.task_id, d.agent_id, d.brief, d.attempts, d.kind, t.title, t.state, t.assignee, a.trust_domain, a.readiness"
                       " FROM hq.task_dispatches d JOIN hq.tasks t USING (tenant_id, task_id) JOIN hq.agents a ON a.agent_id = d.agent_id"
                       " WHERE d.status = 'pending' ORDER BY d.updated_at LIMIT %s FOR UPDATE OF d SKIP LOCKED", (limit,))
     out = []

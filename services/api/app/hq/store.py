@@ -31,6 +31,7 @@ EFFECT_MAX_ATTEMPTS = 3
 TDA_EXECUTING_STATES = ("assigned", "in_progress", "awaiting_approval", "effect_pending")
 UNRESOLVED_EFFECT_STATES = ("pending", "in_flight", "unknown")
 OVERSIGHT_TASK_KINDS = ("evidence_request", "remediation_request")
+AUDIT_TASK_KIND = "audit_request"          # Phase 4: BASHT assigns, the overseer judges (migrations_hq/0011)
 CHAINS = ("audit_events", "oversight_alerts", "gateway_tool_events")
 ALERT_THRESHOLDS = (50, 80, 100)
 
@@ -229,8 +230,8 @@ def _event(conn: psycopg.Connection, p: Principal, tenant: str, task: UUID | str
 def create_task(conn: psycopg.Connection, p: Principal, *, tenant: str, title: str, idempotency_key: str,
                 assignee: str | None = None, parent_task_id: UUID | None = None, project_id: UUID | None = None,
                 due_at: datetime | None = None, kind: str = "work") -> dict:
-    if p.is_broker:
-        raise HQError(403, "broker_route_forbidden", tenant=tenant)
+    if p.is_broker or p.is_dispatcher:
+        raise HQError(403, "broker_route_forbidden" if p.is_broker else "dispatcher_route_forbidden", tenant=tenant)
     if p.is_overseer:
         # R4 L5: oversight proposes evidence / remediation requests (always `proposed`, accepted only by the OWNER, R5 L5),
         # never work for TD-A agents; reading the tenant is enough to ask for evidence about it
@@ -238,7 +239,11 @@ def create_task(conn: psycopg.Connection, p: Principal, *, tenant: str, title: s
             raise HQError(403, "oversight_task_kind_forbidden", tenant=tenant)
         require_tenant(conn, tenant, "read")
     else:
-        if kind != "work" and not p.is_owner:
+        main = p.is_gateway_agent and p.gateway == "TD-A" and p.agent_id == "main"
+        if kind == AUDIT_TASK_KIND and (p.is_owner or main):
+            if assignee not in ("miyar", "haseen"):
+                raise HQError(422, "audit_request_goes_to_oversight", tenant=tenant)
+        elif kind != "work" and not p.is_owner:
             # R5 L5: the request kinds mark oversight-originated (owner-decided) tasks; TD-A agents create work only
             raise HQError(403, "task_kind_forbidden", tenant=tenant)
         require_tenant(conn, tenant, "draft")
@@ -294,13 +299,23 @@ def list_tasks(conn: psycopg.Connection, p: Principal, *, tenant: str | None = N
 
 def transition_task(conn: psycopg.Connection, p: Principal, *, tenant: str, task_id: UUID, to_state: str,
                     assignee: str | None = None, note: str | None = None) -> dict:
-    require_tenant(conn, tenant, "draft")
+    if p.is_broker or p.is_dispatcher:
+        raise HQError(403, "broker_route_forbidden" if p.is_broker else "dispatcher_route_forbidden", tenant=tenant)
+    require_tenant(conn, tenant, "read" if p.is_overseer else "draft")   # an overseer only ever reaches its own audit task below
     task = _one(conn, f"SELECT {_TASK_COLS} FROM hq.tasks WHERE tenant_id = %s AND task_id = %s"
                       " AND hq.agent_can_access(tenant_id, 'read') FOR UPDATE", (tenant, task_id))
     if task is None:
         raise HQError(404, "task_not_found", tenant=tenant)
     coordinator = p.is_owner or (p.gateway == "TD-A" and p.agent_id == "main")
-    if p.is_overseer:
+    if task["kind"] == AUDIT_TASK_KIND and not p.is_owner:
+        # Phase 4: BASHT assigned it, but only the assigned overseer moves it (independence of the judgment); main cannot cancel,
+        # close, block or reassign it. migrations_hq/0011 tasks_audit_independence_guard enforces the same in the database.
+        if task["assignee"] != p.agent_id or not p.is_overseer:
+            raise HQError(403, "audit_request_assignee_only", tenant=tenant, task=task_id)
+        if assignee is not None and assignee != task["assignee"]:
+            raise HQError(403, "audit_request_assignment_owner_only", tenant=tenant, task=task_id)
+        coordinator = False
+    elif p.is_overseer:
         raise HQError(403, "oversight_has_no_execution_powers", tenant=tenant, task=task_id)
     if task["kind"] in OVERSIGHT_TASK_KINDS and not p.is_owner:
         # R5 L5: an overseer's evidence / remediation request leaves `proposed` only by an OWNER decision, and only the owner
@@ -1018,8 +1033,10 @@ _SQLSTATE_MAP = {"HQ403": (403, "tenant_forbidden"), "HQ404": (404, "task_not_fo
 def bind_session(conn: psycopg.Connection, p: Principal, *, agent_id: str, session_key: str, tenant: str, task_id: UUID,
                  ttl_seconds: int | None, gateway: str | None = None) -> dict:
     """Owner / control-plane only: written when the CP wakes `agent_id` for `task_id` through the gateway's /hooks with the
-    session key it chose (`hook:hq:<id>`). Idempotent for the same task; a live binding to another task is a 409."""
-    require_owner(p)
+    session key it chose (`hook:hq:<id>`). Idempotent for the same task; a live binding to another task is a 409.
+    Phase 4 (M9): the dispatcher principal too, and in SQL only for a task with a PENDING dispatch to exactly that agent."""
+    if not p.is_dispatcher:
+        require_owner(p)
     td = conn.execute("SELECT trust_domain FROM hq.agents WHERE agent_id = %s", (agent_id,)).fetchone()
     if td is None or td[0] is None:
         raise HQError(422, "agent_has_no_gateway", tenant=tenant)

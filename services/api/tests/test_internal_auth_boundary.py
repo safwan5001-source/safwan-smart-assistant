@@ -221,6 +221,10 @@ HQ_ROUTES = {
     ("POST", "/internal/v1/hq/tasks/dispatch"),
     ("POST", "/internal/v1/hq/tasks/report"),
     ("POST", "/internal/v1/hq/tasks/reports"),
+    ("POST", "/internal/v1/hq/visual-assets/propose"),
+    ("POST", "/internal/v1/hq/visual-assets/decide"),
+    ("POST", "/internal/v1/hq/visual-assets/list"),
+    ("POST", "/internal/v1/hq/visual-assets/gate"),
 }
 HQ_MOUNTED = _hq.enabled()  # evaluated like app/main.py, at import time
 # The signature dependency, and its two larger-body variants (same check; 10 MiB raw audio, 19 MiB photo JSON) — each only on

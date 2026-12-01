@@ -14,6 +14,7 @@ the tenant. The broker may call only the routes in `auth.BROKER_ROUTES` (403 bro
 """
 from __future__ import annotations
 
+import json
 import logging
 import re
 import sys
@@ -33,6 +34,7 @@ from . import knowledge_import as kimport
 from . import quota as quota_mod
 from . import org as org_mod
 from . import dispatch as dispatch_mod
+from . import visual_assets as visual_mod
 from . import store
 from . import usage as meter
 from .auth import BROKER_ROUTES, Principal, require_hq_principal  # noqa: F401 - BROKER_ROUTES names endpoints below
@@ -1169,13 +1171,14 @@ class DelegateIn(_M):
     brief: str = Field(min_length=1, max_length=4000)
     idempotency_key: str = Field(pattern=r"^[A-Za-z0-9_.:-]{8,128}$")
     parent_task_id: UUID | None = None
+    kind: Literal["work", "audit_request"] = "work"
 
 
 @router.post("/tasks/delegate")
 def hq_task_delegate(body: DelegateIn, p: Principal = Depends(require_hq_principal)) -> dict:
     return _run(p, lambda c, pp: dispatch_mod.delegate(c, pp, tenant=body.tenant_id, title=body.title, assignee=body.assignee,
                                                         brief=body.brief, idempotency_key=body.idempotency_key,
-                                                        parent_task_id=body.parent_task_id))
+                                                        parent_task_id=body.parent_task_id, kind=body.kind))
 
 
 class DispatchIn(_M):
@@ -1212,3 +1215,58 @@ def hq_task_reports(body: TaskRef, p: Principal = Depends(require_hq_principal))
         return dispatch_mod.list_reports(c, pp, tenant=s.tenant, task_id=s.task_uuid)
     return {"reports": _run(p, run)}
 
+
+# ── Phase 4: visual identity asset registry (track V2, HQ track 0011) ───────────────────────────────────────────────────
+class VisualProposeIn(_Bound):
+    tenant_id: str | None = Field(default=None, pattern=TENANT)
+    name: str = Field(pattern=r"^[a-z0-9][a-z0-9_.-]{1,63}$")
+    kind: Literal["logo", "wordmark", "icon", "palette", "typography", "template", "pattern", "photo", "other"]
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    media_type: str = Field(pattern=r"^(image|application|font)/[a-z0-9.+-]{1,60}$")
+    storage_ref: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_./-]{0,255}$")
+    protected_regions: list[dict] = Field(default_factory=list, max_length=20)
+    rules: dict = Field(default_factory=dict)
+
+
+@router.post("/visual-assets/propose")
+def hq_visual_asset_propose(body: VisualProposeIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    if ".." in body.storage_ref.split("/") or len(json.dumps(body.rules)) > 6000:
+        raise HTTPException(status_code=422, detail={"code": "visual_asset_invalid"})
+    def run(c: psycopg.Connection, pp: Principal) -> dict:
+        s = _scope(c, pp, body)                                    # a specialist proposes from its bound task session
+        return visual_mod.propose(c, pp, tenant=s.tenant, name=body.name, kind=body.kind, sha256=body.sha256,
+                                  media_type=body.media_type, storage_ref=body.storage_ref,
+                                  protected_regions=body.protected_regions, rules=body.rules)
+    return _run(p, run)
+
+
+class VisualDecideIn(_M):
+    tenant_id: str = Field(pattern=TENANT)
+    asset_id: UUID
+    decision: Literal["approve", "reject", "retire"]
+    note: str | None = Field(default=None, max_length=200)
+
+
+@router.post("/visual-assets/decide")
+def hq_visual_asset_decide(body: VisualDecideIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: visual_mod.decide(c, pp, tenant=body.tenant_id, asset_id=body.asset_id, decision=body.decision,
+                                                    note=body.note))
+
+
+class VisualListIn(_Bound):
+    tenant_id: str | None = Field(default=None, pattern=TENANT)
+    status: Literal["proposed", "approved", "retired", "rejected"] | None = None
+
+
+@router.post("/visual-assets/list")
+def hq_visual_asset_list(body: VisualListIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return {"assets": _run(p, lambda c, pp: visual_mod.list_assets(c, pp, tenant=_scope(c, pp, body).tenant, status=body.status))}
+
+
+class VisualGateIn(_Bound):
+    tenant_id: str | None = Field(default=None, pattern=TENANT)
+
+
+@router.post("/visual-assets/gate")
+def hq_visual_asset_gate(body: VisualGateIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return {"assets": _run(p, lambda c, pp: visual_mod.gate_set(c, pp, tenant=_scope(c, pp, body).tenant))}
