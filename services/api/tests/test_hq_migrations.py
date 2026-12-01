@@ -203,3 +203,25 @@ def test_hq_runner_cli_refuses_without_owner_url(monkeypatch, capsys):
 
     monkeypatch.delenv("MIGRATION_DATABASE_URL", raising=False)
     assert main([]) == 2
+
+
+def test_upgrade_from_0007_to_0009_preserves_data(fresh_db, tmp_path):
+    """Phase 3 upgrade path: a database at HQ 0007 with live data takes 0008 (quota sentinel) and 0009 (search meter) in place;
+    existing rows survive, the new seeds land, and a second run is a no-op."""
+    old = tmp_path / "hq0007"
+    old.mkdir()
+    for f in sorted(HQ_MIGRATIONS_DIR.glob("*.sql")):
+        if f.name[:4] <= "0007":
+            (old / f.name).write_text(f.read_text())
+    with psycopg.connect(fresh_db, autocommit=True) as conn:
+        migrate(conn)
+        assert migrate_hq(conn, old)[-1] == "0007"
+        conn.execute("INSERT INTO hq.tenants (tenant_id, display_name) VALUES ('upgrade-t', 'Upgrade tenant')")
+        before = conn.execute("SELECT count(*) FROM hq.audit_events").fetchone()[0]
+        assert migrate_hq(conn) == ["0008", "0009"]
+        assert conn.execute("SELECT count(*) FROM hq.tenants WHERE tenant_id = 'upgrade-t'").fetchone()[0] == 1
+        assert conn.execute("SELECT count(*) FROM hq.audit_events").fetchone()[0] >= before
+        assert conn.execute("SELECT pool_id FROM hq.quota_pools WHERE NOT allowed").fetchall() == [("P3",)]
+        assert conn.execute("SELECT class FROM hq.quota_agent_classes WHERE agent_id = 'main'").fetchone()[0] == "C0"
+        assert conn.execute("SELECT value FROM hq.limits WHERE name = 'search_queries_per_agent_per_day'").fetchone()[0] == 150
+        assert migrate_hq(conn) == []
