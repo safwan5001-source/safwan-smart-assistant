@@ -132,7 +132,19 @@ async function upload(req: Request, ctx: FilesCtx): Promise<Response> {
   });
   const drain = async () => {
     const until = Date.now() + DRAIN_MS;
-    try { for (let seen = total; seen <= size && Date.now() < until;) { const { done, value } = await reader.read(); if (done) break; seen += value.byteLength; } }
+    // every read is raced against the time that is left: a browser that stalls without closing must not hold the answer (and the upload slot)
+    // past DRAIN_MS (Codex P2); on expiry the reader is cancelled below, which ends the pending read
+    const timedOut = Symbol("drain-deadline");
+    try {
+      for (let seen = total; seen <= size;) {
+        const left = until - Date.now();
+        if (left <= 0) break;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const r = await Promise.race([reader.read(), new Promise<typeof timedOut>((res) => { timer = setTimeout(() => res(timedOut), left); })]).finally(() => clearTimeout(timer));
+        if (r === timedOut || r.done) break;
+        seen += r.value.byteLength;
+      }
+    }
     catch { /* the browser went away */ }
     finally { await reader.cancel().catch(() => {}); }
   };

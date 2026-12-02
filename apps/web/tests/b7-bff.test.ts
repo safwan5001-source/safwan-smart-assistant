@@ -154,6 +154,25 @@ describe("POST /api/basht/files — streamed upload", () => {
     const r2 = await send(upReq(PDF));
     expect(await r2.json()).toEqual({ error: "unsupported_type", reason: "archive" });
   });
+  it("Codex P2: an early answer while the browser stalls mid-body (connection open, no more bytes) is still sent once the drain deadline passes", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      let cancelled = false;
+      const stalled = new ReadableStream<Uint8Array>({ start(c) { c.enqueue(PDF.subarray(0, 100)); }, cancel() { cancelled = true; } }); // 100 bytes, then silence
+      const h: Record<string, string> = { ...session, "content-type": "application/octet-stream", "content-length": String(PDF.byteLength), "idempotency-key": IDEM,
+        "x-file-name": encodeFileName("تقرير المبيعات.pdf"), "x-content-sha256": sha(PDF) };
+      const req = new Request(`https://${HOST}/api/basht/files`, { method: "POST", headers: h, body: stalled as unknown as BodyInit, ...({ duplex: "half" } as object) });
+      upload.mockImplementationOnce(async () => ok(429, { detail: { code: "busy" } })); // the API answered early, without reading
+      let done = false;
+      const p = send(req).then((r) => { done = true; return r; });
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(done).toBe(false);                       // still draining
+      await vi.advanceTimersByTimeAsync(40_000);      // past DRAIN_MS (60 s)
+      const r = await p;
+      expect(r.status).toBe(429);
+      expect(cancelled).toBe(true);                   // the stalled reader was cancelled, not left pending
+    } finally { vi.useRealTimers(); }
+  });
   it("a 404 from the API (its flag off) shuts the door until the next status read", async () => {
     upAnswer = () => ok(404, { detail: { code: "not_found" } });
     expect((await (await send(upReq(PDF))).json()).error).toBe("files_unavailable");
