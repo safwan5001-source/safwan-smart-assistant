@@ -19,6 +19,8 @@ export type UploadItem = {
   key: string; name: string; size: number; kind: FileKind; idem: string; phase: UploadPhase; loaded: number;
   error: { code: UploadCode | PrecheckCode; text: string; retryable: boolean } | null;
   file: ServerFile | null; extract: Extract | null;
+  /** the document is in a send that BASHT has not answered yet: it can be neither removed nor deleted on the server (Codex P2) */
+  locked?: boolean;
 };
 export type SentFile = { id: string; name: string; kind: FileKind; size: number; extract: Extract | null };
 export type QueueSummary = { count: number; bytes: number; busy: boolean; blocked: boolean; ready: number; version: number };
@@ -81,7 +83,7 @@ export function createUploadQueue(deps: UploadDeps) {
   let stallTimer: unknown = null;
   const subs = new Set<() => void>();
 
-  const view = (e: Entry): UploadItem => ({ key: e.key, name: e.name, size: e.size, kind: e.kind, idem: e.idem, phase: e.phase, loaded: e.loaded, error: e.error, file: e.file, extract: e.extract });
+  const view = (e: Entry): UploadItem => ({ key: e.key, name: e.name, size: e.size, kind: e.kind, idem: e.idem, phase: e.phase, loaded: e.loaded, error: e.error, file: e.file, extract: e.extract, ...(e.locked ? { locked: true } : {}) });
   const emit = (coarse = true) => {
     items = entries.map(view);
     if (coarse) {
@@ -205,7 +207,7 @@ export function createUploadQueue(deps: UploadDeps) {
     /** «إلغاء» (during the upload) / «إزالة» (any time): the request is aborted; a staged copy on the server is discarded (best effort). */
     remove(key: string) {
       const e = entries.find((x) => x.key === key);
-      if (!e) return;
+      if (!e || e.locked) return; // a document of a send in flight stays until the send's outcome is known
       e.cancelled = true;
       // every byte already left: aborting would not stop the server from keeping it (it cannot tell) — wait for its answer and discard
       if (e.phase === "extracting" && e.xhr) e.discardOnAnswer = true;
@@ -229,6 +231,9 @@ export function createUploadQueue(deps: UploadDeps) {
     noteHidden() { if (running) running.sawHidden = true; },
     /** The documents ready to go with the next message. */
     ready(): SentFile[] { return entries.filter((e) => e.phase === "ready" && e.file).map((e) => ({ id: e.file!.id, name: e.file!.name || e.name, kind: e.file!.kind, size: e.file!.size, extract: e.extract })); },
+    /** The documents of a send under way: they cannot be removed (and so never deleted on the server) until `unlock` (refused) or `handOff` (accepted). */
+    lock(ids: string[]) { const s = new Set(ids); for (const e of entries) if (e.file && s.has(e.file.id)) e.locked = true; emit(); },
+    unlock(ids: string[]) { const s = new Set(ids); for (const e of entries) if (e.file && s.has(e.file.id)) e.locked = false; emit(); },
     /** After BASHT accepted the message: those documents now belong to it (they leave the composer, nothing is deleted). */
     handOff(ids: string[]) { const gone = new Set(ids); entries = entries.filter((e) => !(e.file && gone.has(e.file.id))); emit(); },
     /** A send refused because a staged id is no longer usable (expired / not found): upload those again (a new key: a new staged copy). */

@@ -536,10 +536,11 @@ export default function ChatScreen() {
           // B2: a model that does not read images would never see them — say so before sending
           if (photos.length && modelReadsImages(model.state?.model.id, model.models) === false
             && !(await confirm({ title: "النموذج الحالي لا يقرأ الصور", message: "لن يرى باشت الصور مع هذا النموذج. يمكنك اختيار نموذج يقرأ الصور من زر النموذج، أو الإرسال على أي حال.", confirmLabel: "إرسال على أي حال" }))) return;
+          docs.queue?.lock(docFiles.map((f) => f.id)); // the same for the documents: no removal (nor server delete) while the send is in flight
           pics.lock(photos.map((p) => p.id)); // until accepted, the sent photos cannot be removed or revoked (ownership in transit)
           try { await basht.send(text, photos, threadsOn ? { tid: sendKey, ...docsOpt } : {}); clearSent(); pics.clear(photos.map((p) => p.id)); // the draft is cleared only once BASHT accepted the turn (B4: or recorded it as unknown/interrupted)
             if (docFiles.length) docs.queue?.handOff(docFiles.map((f) => f.id)); } // the documents now belong to the message
-          catch (e) { pics.unlock(photos.map((p) => p.id)); if (stillHere() && !(e instanceof ThreadError && e.code === "busy")) setAgentPhase("reply_failed");
+          catch (e) { pics.unlock(photos.map((p) => p.id)); docs.queue?.unlock(docFiles.map((f) => f.id)); if (stillHere() && !(e instanceof ThreadError && e.code === "busy")) setAgentPhase("reply_failed");
             // B7: a staged document the API can no longer use (expired, already sent) is uploaded again; the reason is said in clear Arabic
             const fileReason = docFiles.length && kit && e instanceof ThreadError ? kit.sendFileRefusal(e.code, e.extra.reason) : undefined;
             if (fileReason) { if (fileReason.restage) docs.queue?.restage(docFiles.map((f) => f.id)); if (stillHere()) setNotice(fileReason.text); return; }

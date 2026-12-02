@@ -62,7 +62,10 @@ export default function BashtFilesTab({ usage, initialQuery }: { usage: FilesUsa
     } catch { toast("تعذّر تحميل المزيد.", "error"); } finally { setMore(false); }
   }, [next, more, asked, dir, group, toast]);
 
-  const shown = useMemo(() => viewLibrary(items, { group, q, sort }), [items, group, q, sort]);
+  // the rows the server answered for THIS query are shown as they came (it expands the query: variants a local filter would drop);
+  // while the owner is still typing, the rows already here are filtered locally for instant feedback
+  const confirmed = load.status === "ready" && q.trim() === asked;
+  const shown = useMemo(() => viewLibrary(items, { group, q: confirmed ? "" : q, sort }), [items, group, q, sort, confirmed]);
   const remove = async (f: LibraryFile) => {
     if (!(await confirm({ title: "حذف الملف من باشت؟", message: `سيُحذف «${f.name}» من الخادم نهائيًا. الرسائل التي أرسلته تبقى وتعرضه «غير متاح». نسخة «على جهازك» (إن حفظتها) لا تتأثر.`, confirmLabel: "حذف", tone: "danger" }))) return;
     setBusyId(f.id);

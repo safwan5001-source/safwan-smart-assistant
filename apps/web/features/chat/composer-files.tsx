@@ -57,7 +57,7 @@ function Chip({ it, queue }: { it: UploadItem; queue: UploadQueue }) {
           : it.phase === "failed" && it.error?.retryable
             ? <button type="button" className="btn btn-sm fchip-act" onClick={() => queue.retry(it.key)}><Icon name="repeat" size={16} />إعادة المحاولة</button>
             : null}
-        <button type="button" className="icon-btn fchip-x" onClick={() => queue.remove(it.key)}
+        <button type="button" className="icon-btn fchip-x" onClick={() => queue.remove(it.key)} disabled={it.locked === true}
           aria-label={(working ? "إلغاء رفع " : "إزالة ") + it.name}><Icon name="close" size={16} /></button>
       </div>
       {(it.phase === "uploading" || it.phase === "extracting") && (

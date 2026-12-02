@@ -1,5 +1,5 @@
 /** B7: the «مع باشت» library's pure view rules — kind groups, the name filter (the API's Arabic folding), the sort, the usage meter. */
-import { foldArabic } from "./arabic-search";
+import { foldArabic, termForms } from "./arabic-search";
 import { GROUP_KINDS, KIND_GROUP, LIBRARY_SOFT_BYTES, type FileKind, type KindGroup, type LibraryFile } from "./basht-files";
 
 export type GroupChip = "all" | KindGroup;
@@ -15,7 +15,8 @@ export const nameMatches = (name: string, q: string): boolean => {
   const t = foldArabic(q).trim();
   if (!t) return true;
   const n = foldArabic(name);
-  return t.split(/\s+/).every((w) => n.includes(w));
+  // each word also by its stems (الفاتورة -> فاتورة): the server expands the query the same way (Codex P2)
+  return t.split(/\s+/).every((w) => termForms(w).some((f) => n.includes(f)));
 };
 export function viewLibrary(items: LibraryFile[], o: { group: GroupChip; q: string; sort: SortKey }): LibraryFile[] {
   const out = items.filter((f) => (o.group === "all" || KIND_GROUP[f.kind] === o.group) && nameMatches(f.name, o.q));

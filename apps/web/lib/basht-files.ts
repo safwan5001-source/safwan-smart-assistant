@@ -85,9 +85,11 @@ export function sniff(kind: FileKind, head: Uint8Array, fullyRead: boolean): Pre
     return startsWith(head, ZIP_EMPTY) ? "empty" : "corrupt";
   }
   if (kind === "xls") return startsWith(head, OLE) ? null : startsWith(head, ZIP) ? "unsupported_type" : "corrupt";
-  // txt / md / csv / json: valid UTF-8 without NUL. A multi-byte character cut at the end of `head` is not an error unless the file ended.
+  // txt / md / csv / json are always NAMED as text here, like the API's `sniff`: UTF-16 with a BOM, or 8-bit text (Windows-1256 …) without NUL bytes,
+  // goes on — the engine transcodes it to UTF-8 (warning `transcoded`) or refuses it. Only a NUL byte (binary) is refused on the device.
+  if ((head[0] === 0xff && head[1] === 0xfe) || (head[0] === 0xfe && head[1] === 0xff)) return null;
   if (head.includes(0)) return "not_utf8_text";
-  try { new TextDecoder("utf-8", { fatal: true }).decode(head, { stream: !fullyRead }); } catch { return "not_utf8_text"; }
+  void fullyRead;
   return null;
 }
 

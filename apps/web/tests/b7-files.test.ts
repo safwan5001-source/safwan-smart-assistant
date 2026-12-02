@@ -46,10 +46,11 @@ describe("device pre-check", () => {
     expect(sniff("xls", new Uint8Array([0x50, 0x4b, 3, 4]), false)).toBe("unsupported_type");
     expect(sniff("txt", enc("مرحبا بالعالم"), true)).toBeNull();
     expect(sniff("csv", new Uint8Array([0x61, 0, 0x62]), true)).toBe("not_utf8_text");
-    expect(sniff("json", new Uint8Array([0xff, 0xfe, 0x41]), true)).toBe("not_utf8_text");
-    const cut = enc("نص").slice(0, 3); // half of «ص»
-    expect(sniff("md", cut, false)).toBeNull();
-    expect(sniff("md", cut, true)).toBe("not_utf8_text");
+    // Codex P2: a text file NAMED as text may be UTF-16 (BOM) or Windows-1256: it goes on, the engine transcodes it (as the API's sniff does)
+    expect(sniff("json", new Uint8Array([0xff, 0xfe, 0x41, 0x00]), true)).toBeNull();
+    expect(sniff("txt", new Uint8Array([0xfe, 0xff, 0x00, 0x41]), true)).toBeNull();
+    expect(sniff("csv", new Uint8Array([0xc7, 0xe1, 0xc7, 0xdf, 0x2c, 0x31]), true)).toBeNull(); // Windows-1256 «الا»
+    expect(sniff("md", enc("نص").slice(0, 3), true)).toBeNull();
     expect(sniff("txt", new Uint8Array(), true)).toBe("empty");
   });
   it("every refusal says why in Arabic, with the limits in figures", () => {
@@ -234,6 +235,25 @@ describe("the upload queue (XMLHttpRequest, one at a time, stable Idempotency-Ke
     FakeXhr.all[1].answer(201, staged());
     h.q.remove(h.q.getSnapshot()[0].key);
     expect(h.discarded).toEqual([FID]);
+  });
+  it("Codex P2: a document of a send in flight is locked: remove() does nothing (no server delete); unlock (send refused) allows it again; handOff drops it without deleting", async () => {
+    const h = harness();
+    await h.q.add([pdf()], { office: true }); await h.flush();
+    FakeXhr.all[0].answer(201, staged());
+    const key = h.q.getSnapshot()[0].key;
+    h.q.lock([FID]);
+    expect(h.q.getSnapshot()[0].locked).toBe(true);
+    h.q.remove(key);
+    expect(h.q.getSnapshot()).toHaveLength(1); expect(h.discarded).toEqual([]);
+    h.q.unlock([FID]);
+    expect(h.q.getSnapshot()[0].locked).toBeFalsy();
+    h.q.lock([FID]); h.q.handOff([FID]);
+    expect(h.q.getSnapshot()).toEqual([]); expect(h.discarded).toEqual([]);
+  });
+  it("Codex P2: the name filter also matches the stem the API expands to (الفاتورة -> فاتورة.pdf)", () => {
+    expect(nameMatches("فاتورة.pdf", "الفاتورة")).toBe(true);
+    expect(nameMatches("فاتورة.pdf", "بالفاتورة")).toBe(true);
+    expect(nameMatches("عقد.pdf", "الفاتورة")).toBe(false);
   });
   it("cancel after the last byte left (extracting): the request is NOT aborted; the server's copy is discarded once it answers", async () => {
     const h = harness();
