@@ -42,6 +42,8 @@ export type UploadDeps = {
   uuid: () => string;
   /** A document the owner removed after it was staged: best-effort delete on the server (it would expire in 24 h anyway). */
   discard?: (id: string) => void;
+  /** Cancel an upload BY ITS KEY: the server deletes what it stored for it, or discards the upload that is still on its way (an abort alone may never reach it). */
+  cancel?: (idem: string) => void;
   endpoint?: string;
   setTimer?: (f: () => void, ms: number) => unknown; clearTimer?: (t: unknown) => void; now?: () => number;
 };
@@ -62,6 +64,7 @@ export const browserUploadDeps = (): UploadDeps => ({
   online: () => typeof navigator === "undefined" || navigator.onLine !== false,
   hidden: () => typeof document !== "undefined" && document.visibilityState === "hidden",
   uuid: () => crypto.randomUUID().toLowerCase(),
+  cancel: (idem) => { void fetch("/api/basht/files/cancel", { method: "POST", credentials: "same-origin", keepalive: true, headers: { "content-type": "application/json" }, body: JSON.stringify({ idem }) }).catch(() => {}); },
   discard: (id) => { void fetch("/api/basht/files/delete", { method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" }, body: JSON.stringify({ id }) }).catch(() => {}); },
 });
 
@@ -228,6 +231,8 @@ export function createUploadQueue(deps: UploadDeps) {
       if (e.phase === "extracting" && e.xhr) e.discardOnAnswer = true;
       else e.xhr?.abort();
       if (e.file && deps.discard) deps.discard(e.file.id);
+      // a request that left (or may have left) the device: the server is told by KEY, whatever the abort did on the way
+      if (deps.cancel && (e.phase === "uploading" || e.phase === "extracting" || e.phase === "paused" || e.phase === "failed")) deps.cancel(e.idem);
       entries = entries.filter((x) => x !== e);
       emit(); pump();
     },

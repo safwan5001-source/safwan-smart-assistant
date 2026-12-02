@@ -153,7 +153,16 @@ async function upload(req: Request, ctx: FilesCtx): Promise<Response> {
       path: API, body, size, contentSha256: sha, headers: { "idempotency-key": idem, "x-file-name": nameHeader },
       account: ctx.account, timeoutMs: UPLOAD_TIMEOUT_MS, maxBytes: 16 * 1024, signal: ctx.signal, env: ctx.deps.env, fetchImpl: ctx.deps.fetchImpl, now: ctx.deps.now,
     });
-    if (ctx.signal?.aborted) return err("incomplete", 400); // the browser went away: nobody reads this answer
+    if (ctx.signal?.aborted) {
+      // The browser went away (a cancel, a lost connection) — but when every byte had already reached the API, the file IS stored and nobody will ever read
+      // this answer: it would sit in the library until it expires. A cancelled upload keeps nothing, so it is deleted here (best effort; never a retry of a
+      // file that already existed: that one belongs to an earlier answer).
+      if (r.kind === "ok" && (r.status === 200 || r.status === 201)) {
+        const j = obj(r.json), file = parseServerFile(j.file ?? j);
+        if (file && j.existing !== true) await discardOrphan(ctx, file.id);
+      }
+      return err("incomplete", 400);
+    }
     if (broken) { await drain(); return err(broken, broken === "length_mismatch" && total > size ? 413 : 400); }
     if (r.kind === "ok" && (r.status === 200 || r.status === 201)) {
       await drain(); // (a retry of a stored file is answered before its body is read)
@@ -220,6 +229,12 @@ async function download(id: string, ctx: FilesCtx): Promise<Response> {
 }
 
 // ── list / delete ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/** Delete a file the API stored for an upload whose browser is gone. NOT the browser's (aborted) signal: that would cancel this very call. */
+async function discardOrphan(ctx: FilesCtx, id: string): Promise<void> {
+  try {
+    await ctx.deps.callBackend({ path: `${API}/delete`, method: "POST", body: { id }, account: ctx.account, env: ctx.deps.env, timeoutMs: 20_000, maxBytes: 16 * 1024 });
+  } catch { /* the file then expires on its own (24 h) */ }
+}
 async function relay(ctx: FilesCtx, p: string, body: unknown, pick: (j: Record<string, unknown>) => unknown, timeoutMs = 20_000): Promise<Response> {
   const r = await ctx.deps.callBackend({ path: `${API}/${p}`, method: "POST", body, account: ctx.account, env: ctx.deps.env, timeoutMs, maxBytes: 256 * 1024, ...(ctx.signal ? { signal: ctx.signal } : {}) });
   if (r.kind === "ok" && r.status === 200) return json(pick(obj(r.json)));
@@ -239,7 +254,7 @@ async function relay(ctx: FilesCtx, p: string, body: unknown, pick: (j: Record<s
 export async function handleBashtFiles(req: Request, route: string, ctx: FilesCtx): Promise<Response | null> {
   if (route !== "files" && !route.startsWith("files/")) return null;
   const rest = route === "files" ? "" : route.slice("files/".length);
-  const known = (rest === "" && req.method === "POST") || ((rest === "list" || rest === "delete") && req.method === "POST") || (UUID.test(rest) && req.method === "GET");
+  const known = (rest === "" && req.method === "POST") || ((rest === "list" || rest === "delete" || rest === "cancel") && req.method === "POST") || (UUID.test(rest) && req.method === "GET");
   if (!known) return err("not_found", 404);
   if (!(await filesOn(ctx))) {
     if (rest === "" && req.body) await req.body.cancel().catch(() => {}); // a shut door never reads the upload
@@ -264,6 +279,13 @@ export async function handleBashtFiles(req: Request, route: string, ctx: FilesCt
     if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > 50) return err("bad_request", 400);
     body.limit = limit;
     return relay(ctx, "list", body, (j) => parseLibraryPage(j)); // (+ the API's quota on the first page, as usedBytes / dailyBytes)
+  }
+  if (rest === "cancel") {
+    // «إلغاء» / «إزالة» of an upload: the API deletes what that Idempotency-Key stored, or marks it so that an upload still on its way is discarded
+    const d = await ctx.readJsonCapped(req, 1024);
+    const idem = typeof d?.idem === "string" ? d.idem.toLowerCase() : "";
+    if (!d || !UUID.test(idem)) return err("bad_request", 400);
+    return relay(ctx, "cancel", { idem }, (j) => ({ cancelled: j.cancelled === true }));
   }
   if (rest === "delete") {
     const d = await ctx.readJsonCapped(req, 1024);

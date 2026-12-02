@@ -1137,6 +1137,44 @@ def download(file_id: str, settings: Settings = Depends(get_settings), call: Ser
         "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'; sandbox", "Cache-Control": "no-store"})
 
 
+class CancelBody(BaseModel):
+    idem: str = Field(min_length=36, max_length=36)
+
+
+@router.post("/cancel")
+def cancel(body: CancelBody, settings: Settings = Depends(get_settings), call: ServiceCall = Depends(gate)):
+    """The owner cancelled an upload (its chip was removed): whatever that Idempotency-Key brings, nothing is kept. Browsers differ in how far an
+    abort travels (a Chromium upload can be fully buffered by the server before the abort, so the chain never sees it): the cancel NAMES the upload.
+      - its file is already staged here -> deleted (never one that went into a message);
+      - nothing recorded yet (the upload is still on its way) -> a `deleted` marker row under the same id: the upload that lands afterwards finds
+        it, its engine copy is deleted and it answers «deleted» (the same path a deleted file's retry takes);
+      - sent / failed / deleted -> untouched.
+    Serialized with the recording of an upload (the same per-account lock), so one of the two always sees the other."""
+    account = bt._account(call)  # noqa: SLF001
+    if not FILE_ID_RE.fullmatch(body.idem):
+        raise _no(400, "bad_request", reason="bad_idempotency_key")
+    row_id = uuid5(FILES_NS, f"{account}:{body.idem}")
+    engine_id = None
+    with bt._db(settings) as conn, bt._scoped(conn, account):  # noqa: SLF001
+        bt._lock(conn, LOCK_FILES_QUOTA, account)  # noqa: SLF001
+        f = _file(conn.execute(f"SELECT {_COLS} FROM basht_files f WHERE f.id = %s FOR UPDATE", (row_id,)).fetchone())
+        if f is None:
+            conn.execute(
+                "INSERT INTO basht_files (id, account_id, engine_id, direction, name, kind, mime, size, sha256, state, deleted_at) "
+                "VALUES (%s, %s, %s, 'in', 'cancelled', 'txt', 'text/plain', 0, %s, 'deleted', now()) ON CONFLICT DO NOTHING",
+                (row_id, account, row_id.hex, "0" * 64))
+            outcome = "marked"
+        elif f.state == "staged":
+            conn.execute("UPDATE basht_files SET state = 'deleted', deleted_at = now() WHERE id = %s", (row_id,))
+            engine_id, outcome = f.engine_id, "deleted"
+        else:
+            outcome = "untouched"
+    if engine_id and engine_mode() == "on":
+        bt.engine_json("DELETE", f"/files/{engine_id}", timeout=DELETE_TIMEOUT)
+    _audit("cancel", status=outcome)
+    return {"cancelled": outcome != "untouched", "outcome": outcome}
+
+
 @router.post("/delete")
 def delete(body: IdBody, settings: Settings = Depends(get_settings), call: ServiceCall = Depends(gate)):
     """The owner deletes a file: the row becomes `deleted` FIRST (it is never listed, searched, sent or downloaded again), then the

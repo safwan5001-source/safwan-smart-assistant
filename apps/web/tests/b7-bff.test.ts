@@ -173,6 +173,16 @@ describe("POST /api/basht/files — streamed upload", () => {
       expect(cancelled).toBe(true);                   // the stalled reader was cancelled, not left pending
     } finally { vi.useRealTimers(); }
   });
+  it("files/cancel: relays the upload's key to the API; a bad key is a 400; GET is not a route", async () => {
+    answer = () => ok(200, { cancelled: true, outcome: "marked" });
+    const IDEM2 = "55555555-5555-4555-8555-555555555555";
+    const r = await post("files/cancel", { idem: IDEM2.toUpperCase() });
+    expect([r.status, await r.json()]).toEqual([200, { cancelled: true }]);
+    expect(calls.at(-1)).toMatchObject({ path: "/internal/v1/basht/files/cancel", body: { idem: IDEM2 }, account: ACCOUNT });
+    expect((await post("files/cancel", { idem: "nope" })).status).toBe(400);
+    expect((await post("files/cancel", {})).status).toBe(400);
+    expect((await get("files/cancel")).status).toBe(404);
+  });
   it("a 404 from the API (its flag off) shuts the door until the next status read", async () => {
     upAnswer = () => ok(404, { detail: { code: "not_found" } });
     expect((await (await send(upReq(PDF))).json()).error).toBe("files_unavailable");
@@ -187,6 +197,22 @@ describe("POST /api/basht/files — streamed upload", () => {
     const r = await send(upReq(PDF, {}, ctl.signal));
     expect(seen?.aborted).toBe(true);
     expect(r.status).toBe(400);
+  });
+  it("Codex/Chromium: the browser aborted AFTER the API stored the file -> that orphan is deleted (not with the aborted signal); an `existing` file is left alone", async () => {
+    const ctl = new AbortController();
+    upload.mockImplementationOnce(async (o: Up) => { await drain(o.body).catch(() => {}); ctl.abort(); return ok(201, staged); });
+    const r = await send(upReq(PDF, {}, ctl.signal));
+    expect(r.status).toBe(400);
+    const del = calls.filter((c) => c.path === "/internal/v1/basht/files/delete");
+    expect(del).toHaveLength(1);
+    expect(del[0].body).toEqual({ id: FID });
+    expect((backend.mock.calls.find((c) => (c[0] as Call).path === "/internal/v1/basht/files/delete")![0] as Call & { signal?: AbortSignal }).signal).toBeUndefined();
+    // a retry that found the file already there (existing: true) is NOT this attempt's file: nothing is deleted
+    calls.length = 0;
+    const ctl2 = new AbortController();
+    upload.mockImplementationOnce(async (o: Up) => { await drain(o.body).catch(() => {}); ctl2.abort(); return ok(200, { ...staged, existing: true }); });
+    await send(upReq(PDF, {}, ctl2.signal));
+    expect(calls.filter((c) => c.path === "/internal/v1/basht/files/delete")).toHaveLength(0);
   });
   it("uploads have their OWN budget (20 a minute): the 21st is 429 while a send-class write still passes", async () => {
     for (let i = 0; i < 20; i++) expect((await send(upReq(PDF))).status).toBe(201);

@@ -532,6 +532,50 @@ def test_search_types_messages_and_files_together_and_the_old_shape_without_type
     assert call(client, "/search", {"q": "x", "types": []}).status_code == 422
 
 
+def test_cancel_by_key_covers_every_timing_and_never_touches_a_sent_file(client, files_env, pg_owner, monkeypatch):
+    """Chromium cancel: the abort may never reach the chain, so the cancel NAMES the upload by its key (staged -> deleted; not yet recorded -> a
+    marker so that the upload that lands later is discarded; sent -> untouched)."""
+    engine, store = files_env
+    C = lambda idem: call(client, "/internal/v1/basht/files/cancel", {"idem": idem})  # noqa: E731
+    items = lambda: call(client, "/internal/v1/basht/files/list", {}).json()["items"]  # noqa: E731
+    # 1. already stored (staged): the row is deleted and the engine's copy too
+    k1 = str(uuid4())
+    up(client, PDF, "one.pdf", key=k1)
+    assert len(store.blobs) == 1
+    r = C(k1)
+    assert r.status_code == 200 and r.json() == {"cancelled": True, "outcome": "deleted"}
+    assert len(store.blobs) == 0, "the engine copy is gone"
+    assert items() == []
+    assert C(k1).json() == {"cancelled": False, "outcome": "untouched"}, "repeating it changes nothing"
+    # 2. nothing recorded yet (the upload is still on its way): a marker; an upload that lands afterwards is refused as deleted
+    k2 = str(uuid4())
+    assert C(k2).json() == {"cancelled": True, "outcome": "marked"}
+    late = upload(client, PDF, "late.pdf", key=k2)
+    assert late.status_code == 409 and late.json()["detail"]["code"] == "conflict"
+    assert items() == []
+    # 2b. the cancel arrives WHILE the upload streams: at its recording it is discarded (its engine copy deleted)
+    k3 = str(uuid4())
+    orig = bf._record_upload
+
+    def cancel_then_record(*a, **kw):
+        assert C(k3).json()["outcome"] == "marked"
+        return orig(*a, **kw)
+    monkeypatch.setattr(bf, "_record_upload", cancel_then_record)
+    r3 = upload(client, PDF, "inflight.pdf", key=k3)
+    monkeypatch.setattr(bf, "_record_upload", orig)
+    assert r3.status_code == 409
+    assert len(store.blobs) == 0, "the engine copy of the cancelled upload is deleted"
+    assert items() == []
+    # 3. a file that went into a message is never touched
+    k4 = str(uuid4())
+    f4 = up(client, TEXT, "sent.txt", key=k4)
+    t = new_thread(client)
+    send(client, t["tid"], K(9), "x", files=[f4["id"]])
+    assert C(k4).json() == {"cancelled": False, "outcome": "untouched"}
+    assert [x["id"] for x in items()] == [f4["id"]]
+    assert C("not-a-uuid").status_code in (400, 422)
+
+
 def test_list_sorts_the_whole_library_and_pages_in_that_order(client, files_env, pg_owner):
     """Codex P2: oldest / name / size order the WHOLE library (keyset pages), not just the newest page that was loaded."""
     engine, store = files_env

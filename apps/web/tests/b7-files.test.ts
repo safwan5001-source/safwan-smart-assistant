@@ -171,17 +171,18 @@ function harness(over: Partial<UploadDeps> = {}) {
   let n = 0, hidden = false, online = true, t = 1000;
   const timers: { f: () => void; at: number; id: number }[] = [];
   const discarded: string[] = [];
+  const cancelled: string[] = [];
   const deps: UploadDeps = {
     xhr: () => new FakeXhr(), digest: async () => "a".repeat(64), head: async (b, k) => new Uint8Array(await b.slice(0, k).arrayBuffer()),
     online: () => online, hidden: () => hidden, uuid: () => `00000000-0000-4000-8000-${String(++n).padStart(12, "0")}`,
-    discard: (id) => discarded.push(id), now: () => t,
+    discard: (id) => discarded.push(id), cancel: (k) => cancelled.push(k), now: () => t,
     setTimer: (f, ms) => { const id = timers.length + 1; timers.push({ f, at: t + ms, id }); return id; },
     clearTimer: (id) => { const i = timers.findIndex((x) => x.id === id); if (i >= 0) timers.splice(i, 1); }, ...over,
   };
   const q = createUploadQueue(deps);
   const flush = () => new Promise((r) => setTimeout(r, 0));
   const advance = (ms: number) => { t += ms; for (const x of [...timers].sort((a, b) => a.at - b.at)) if (x.at <= t) { timers.splice(timers.indexOf(x), 1); x.f(); } };
-  return { q, deps, flush, advance, discarded, setHidden: (v: boolean) => { hidden = v; }, setOnline: (v: boolean) => { online = v; } };
+  return { q, deps, flush, advance, discarded, cancelled, setHidden: (v: boolean) => { hidden = v; }, setOnline: (v: boolean) => { online = v; } };
 }
 const pdf = (name = "عقد.pdf", size = 5000) => new File([enc("%PDF-1.7\n"), new Uint8Array(size - 9)], name, { type: "application/pdf" });
 const staged = (id = FID, over: Record<string, unknown> = {}) => ({ file: { id, name: "عقد.pdf", kind: "pdf", mime: "application/pdf", size: 5000, expiresAt: 1 }, extract: { kind: "pdf", truncated: true, warnings: ["pages_truncated"], pages: 30, pagesRead: 20 }, ...over });
@@ -267,6 +268,25 @@ describe("the upload queue (XMLHttpRequest, one at a time, stable Idempotency-Ke
     expect(rb.accepted).toBe(0);
     expect(rb.refused).toHaveLength(2);
     expect(h.q.getSnapshot()).toHaveLength(3);
+  });
+  it("Chromium cancel: the server is told BY KEY (the abort may never reach it) in every phase that left the device; a queued chip sends nothing", async () => {
+    const h = harness();
+    await h.q.add([pdf("a.pdf"), pdf("b.pdf")], { office: true }); await h.flush();
+    const [first, second] = h.q.getSnapshot();
+    expect(first.phase).toBe("uploading"); expect(second.phase).toBe("queued");
+    h.q.remove(second.key);                                   // never sent: nothing to tell the server
+    expect(h.cancelled).toEqual([]);
+    h.q.remove(first.key);                                    // uploading: aborted AND named
+    expect(FakeXhr.all[0].aborted).toBe(true);
+    expect(h.cancelled).toEqual([first.idem]);
+    // after the last byte (extracting): the answer is still awaited and discarded by id, and the key is named too
+    await h.q.add([pdf("c.pdf")], { office: true }); await h.flush();
+    FakeXhr.all[1].progress(5000, 5000);
+    const c = h.q.getSnapshot()[0];
+    expect(c.phase).toBe("extracting");
+    h.q.remove(c.key);
+    expect(h.cancelled).toEqual([first.idem, c.idem]);
+    expect(FakeXhr.all[1].aborted).toBe(false);
   });
   it("cancel after the last byte left (extracting): the request is NOT aborted; the server's copy is discarded once it answers", async () => {
     const h = harness();

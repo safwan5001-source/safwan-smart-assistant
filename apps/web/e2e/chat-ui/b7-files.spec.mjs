@@ -6,7 +6,7 @@
 //   notes) · download · cancel · retry with the same Idempotency-Key · offline mid-upload → «أكمل الرفع» · /files tabs, search with Arabic
 //   folding, filters, delete with confirmation · global search «ملفات» · capability off = today's sheet and /files · axe light/dark.
 // Screenshots (small PNGs, CSS pixels) go to docs/verification/b7/ when B7_SHOTS=1.
-import { mkdirSync } from "node:fs";
+import { mkdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { test, expect, openChat, historyRows, axe, pageScrollsSideways, tick } from "./fixtures.mjs";
 import { apiHasFiles, root } from "../threads-stack.mjs";
@@ -36,6 +36,12 @@ async function pickToBasht(page, files) {
   await (await chooser).setFiles(files);
 }
 const chip = (page, name) => page.locator(".fchip", { hasText: name });
+/** The name this browser gives a plain `<a download=name>` of a blob (the platform's own behaviour: the app can be no better or worse than it). */
+async function platformSavedName(page, name) {
+  const dl = page.waitForEvent("download");
+  await page.evaluate((n) => { const u = URL.createObjectURL(new Blob(["%PDF-1.7"], { type: "application/pdf" })); const a = document.createElement("a"); a.href = u; a.download = n; document.body.appendChild(a); a.click(); a.remove(); }, name);
+  return (await dl).suggestedFilename();
+}
 
 test("upload → warnings before the send → send → the document on the message (original name, notes), download; axe", async ({ owner, page }, testInfo) => {
   owner.engine.state.fileDelayMs = 25; // slow enough to watch the progress bar
@@ -69,11 +75,25 @@ test("upload → warnings before the send → send → the document on the messa
   await expect(page.locator("[data-doc-guard]")).toContainText("ابدأ محادثة جديدة"); // the conversation with a document stays protected: said once, calmly
   await expect(page.locator("article.bubble.assistant").last()).toContainText("رد باشت على: لخّص التقرير", { timeout: 20_000 });
   await shot(page, "b7-3-message-document", testInfo, msgFile.locator("xpath=ancestor::article"));
+  // The download, on EVERY browser (WebKit is the product's; Chromium must not be waved through): (1) what the APP hands the browser — the anchor's
+  // `download` is exactly the original name and it is a blob of the downloaded bytes; (2) how the browser saves it — the same name as a plain anchor
+  // with that name gets in this very browser (this headless Chromium saves ANY all-Arabic anchor name as «download», with or without the app); on
+  // WebKit the name is also asserted outright; (3) the bytes saved are the bytes that were uploaded.
+  const ORIGINAL = "تقرير الربع طويل.pdf";
+  const platform = await platformSavedName(page, ORIGINAL);
+  await page.evaluate(() => {
+    window.__dl = [];
+    const click = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function (...a) { if (this.download) window.__dl.push({ name: this.download, blob: this.href.startsWith("blob:") }); return click.apply(this, a); };
+  });
   const dl = page.waitForEvent("download");
-  await msgFile.getByRole("button", { name: "تنزيل تقرير الربع طويل.pdf" }).click();
+  await msgFile.getByRole("button", { name: "تنزيل " + ORIGINAL }).click();
   const d = await dl;
-  expect(d.suggestedFilename().replace(/_/g, " ")).toBe("تقرير الربع طويل.pdf"); // (WebKit writes spaces as _ in a saved name)
+  expect(await page.evaluate(() => window.__dl)).toEqual([{ name: ORIGINAL, blob: true }]);
+  expect(d.suggestedFilename()).toBe(platform);
+  if (testInfo.project.use.browserName === "webkit" || !process.env.CHAT_UI_BROWSER || process.env.CHAT_UI_BROWSER === "webkit") expect(d.suggestedFilename().replace(/_/g, " ")).toBe(ORIGINAL); // (WebKit writes spaces as _ in a saved name)
   expect(engineUploads(owner).at(-1).status).toBe("complete"); // the API's streamed signature check passed and the bytes reached the store
+  expect(statSync(await d.path()).size).toBe(engineUploads(owner).at(-1).bytes); // the saved file is the uploaded one, byte for byte in size
 });
 
 test("cancel mid-upload; retry after «busy» keeps the SAME Idempotency-Key; offline mid-upload → «أكمل الرفع»", async ({ owner, page, context }) => {
