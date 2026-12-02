@@ -26,8 +26,9 @@ export const MAX_UPLOAD_BYTES = FILE_DEFAULTS.maxFileBytes;
 export const MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024;
 /** Uploads streaming through THIS process at once (memory/sockets bound, independent of the per-owner rate limit). */
 export const MAX_CONCURRENT_UPLOADS = 3;
-/** The API waits up to 120 s for the body and then up to 140 s for the engine (an Office extraction): 280 s in all. */
-export const UPLOAD_TIMEOUT_MS = 280_000;
+/** The API waits up to 120 s for the body and then up to 180 s for the engine (slot wait 15 s + extraction/OCR 130 s + PDF pre-check 20 s): 300 s in
+ *  all, so the BFF must allow MORE (330 s): a deadline below the API's own would cut an upload the engine is still committing. */
+export const UPLOAD_TIMEOUT_MS = 330_000;
 /** How long an unwanted rest of a body is drained (read and dropped) before the early answer goes back. */
 const DRAIN_MS = 60_000;
 /** The header the BROWSER declares the file's sha256 in (WebCrypto); the BFF passes it to the API as the signed x-svc-content-sha256. */

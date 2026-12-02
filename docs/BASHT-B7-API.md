@@ -177,7 +177,7 @@ and without a pool thread); that thread runs the single streamed `urllib` POST t
 (`UPLOAD_SLOTS`; a third is refused at once, 429 `busy`); a slot belongs to the engine thread from the moment it starts and is given back
 when that thread really ends (a bound on threads, not on requests). Deadlines: 120 s for the body (`UPLOAD_DEADLINE`), 175 s per socket
 operation and **180 s** for the engine's answer once the body is complete (engine worst case: 15 s waiting for its extractor slot +
-130 s extractor + precheck). **The BFF's deadline for this route stays 280 s.** The engine thread waits for each chunk on ONE pending
+130 s extractor + precheck). **The BFF's deadline for this route is 330 s (120 s body + 180 s engine answer = 300 s on the API, plus margin; the browser XHR 360 s).** The engine thread waits for each chunk on ONE pending
 queue get that is never cancelled while it waits (review: cancelling a get that had just completed at the poll timeout dropped a chunk);
 it checks the abort flag every 0.25 s, so a slow or vanished client releases the engine thread and its slot within a poll, never after a
 socket timeout. The database steps

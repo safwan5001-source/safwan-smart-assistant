@@ -92,7 +92,7 @@ describe("POST /api/basht/files — streamed upload", () => {
     expect(u.opts.account).toBe(ACCOUNT);
     expect(u.opts.headers).toEqual({ "idempotency-key": IDEM, "x-file-name": encodeFileName("تقرير المبيعات.pdf") });
     expect(u.opts.contentSha256).toBe(sha(PDF));
-    expect(u.opts.timeoutMs).toBe(280_000); // 120 s body + 140 s engine on the API side
+    expect(u.opts.timeoutMs).toBe(330_000); // 120 s body + 180 s engine on the API side, plus margin
   });
   it("refuses before reading a byte: no length (411), too large (413), empty, wrong type, bad key / name / hash (400)", async () => {
     const cases: [Record<string, string | null>, number, string][] = [

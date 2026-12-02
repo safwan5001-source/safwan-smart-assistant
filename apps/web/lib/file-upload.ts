@@ -46,8 +46,8 @@ export type UploadDeps = {
 export const PROGRESS_MS = 120;
 /** No progress at all for this long while the page is visible: the upload is stuck (a dead connection) and is given up as `paused`. */
 export const STALL_MS = 45_000;
-/** The BFF allows 280 s (the API: 120 s for the body + 140 s for the engine's extraction); the browser a little more. */
-export const XHR_TIMEOUT_MS = 300_000;
+/** The BFF allows 330 s (the API: 120 s for the body + 180 s for the engine's extraction); the browser a little more. */
+export const XHR_TIMEOUT_MS = 360_000;
 
 export const browserUploadDeps = (): UploadDeps => ({
   xhr: () => new XMLHttpRequest() as unknown as XhrLike,

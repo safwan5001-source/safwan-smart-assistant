@@ -32,7 +32,7 @@ items marked **WEB** or **ENG-1** need that package's agreement (or a v2 of the 
    (engine ids) as the original; a successor (new id after a definite refusal) carries them on `POST /threads/:tid/send`. A definite
    refusal must leave the engine's files sendable again (the API stages them again).
 7. **WEB — deadlines (settled after review).** The API allows 120 s for the body, then waits up to 180 s for the engine's answer
-   (15 s extractor slot + 130 s extractor + precheck). **The BFF's deadline for the upload route is 280 s.**
+   (15 s extractor slot + 130 s extractor + precheck). **The BFF's deadline for the upload route is 330 s (browser XHR 360 s).**
 8. **WEB — early answers.** The API may answer an upload before reading its body (an idempotent retry 200, 4xx refusals, 429 busy) and
    then the server closes the connection. The BFF's streamed `callBackend` must read the answer even when its own body upload is cut.
 
