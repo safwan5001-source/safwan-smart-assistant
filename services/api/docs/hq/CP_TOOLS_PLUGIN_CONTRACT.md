@@ -11,28 +11,32 @@ Migration 0018; design: `CP_TOOLS_DESIGN.md` section 14. Everything not listed h
 
 ### R5-1. `hq__task_delegate` / `hq__task_create` (main): top-level tasks have their own caps
 
-No request field changes on `POST /tasks/delegate` or `POST /tasks`. A task main creates WITHOUT `parent_task_id` (and not an owner-gated
-cross-tenant proposal), or under a parent that was itself created that way, is a "top-level" (main-rooted) task.
+No request field changes on `POST /tasks/delegate` or `POST /tasks`. Every task main creates is a "top-level" (main-rooted) task unless it
+is an owner-gated cross-tenant proposal (parent in another company) or its parent is a live task the OWNER created (revised after the
+round-5 review: before, only parentless tasks and their subtrees were).
 
 * **New field on EVERY task object** (every route that returns a task, including `task` in the `/tasks/delegate` reply): `origin`:
   `"main_top_level"` (main created it without a parent), `"main_top_level_tree"` (created under such a task), or `null`.
-* **New errors** for a top-level creation by main (HTTP status, `detail.code`, extra `detail` fields). Surface them to BASHT; never retry
+* **New errors** for a creation by main (HTTP status, `detail.code`, extra `detail` fields; the "applies to" column says which). Surface them to BASHT; never retry
   a 4xx automatically; the suggested message is what the tool should tell the model:
 
 | status | `detail.code` | extra | when | message for BASHT |
 |---|---|---|---|---|
+| 409 | `parent_not_live` | - | EVERY creation (any caller, `POST /tasks` and `/tasks/delegate`): `parent_task_id` (or, for a cross-tenant delegation, the parent in the other company) is still `proposed` (awaiting the owner) or already done / failed / cancelled | "That parent task is not active (still awaiting the owner, or finished). Create the task under an active task, or without a parent." |
 | 403 | `top_level_needs_write_access` | - | main has only read / draft access to the tenant | "You may create a task without a parent only in a company where you hold write access. Delegate under an existing task of that company, or ask the owner." |
-| 423 | `held` | `reasons`: list of `kill_switch_global` / `kill_switch_agent` / `kill_switch_tenant` / `oversight_hold` | a kill switch or an oversight hold on main or on the tenant | "New top-level work for this company is on hold (kill switch / oversight hold). Do not retry; tell the owner." |
+| 423 | `held` | `reasons`: list of `kill_switch_global` / `kill_switch_agent` / `kill_switch_tenant` / `oversight_hold` | EVERY task main creates (also under an owner's task and cross-tenant proposals): a kill switch or an oversight hold on main, on the tenant or on the parent task | "New top-level work for this company is on hold (kill switch / oversight hold). Do not retry; tell the owner." |
 | 409 | `open_top_level_cap` | `open_max` (int) | main already has `open_max` open top-level tasks in this tenant (0 = the owner revoked it) | "You already have the maximum number of open top-level tasks in this company. Finish or close some, or delegate under an existing task." |
 | 429 | `top_level_rate_limited` | `per_hour` (int) | `per_hour` top-level tasks created in this tenant in the last hour (0 = revoked) | "Hourly limit for new top-level tasks in this company reached; wait before creating more." |
-| 422 | `content_refused` | - | title or brief failed the data-protection scan (secret, personal identifier, ANOTHER company's name, canary) | as for notes: "the text was refused by the data-protection scan; remove secrets, personal identifiers and other companies' names"; do not resend the same text |
-| 422 | `hidden_characters_refused` | - | invisible / control characters in title or brief | "remove invisible characters" |
+| 422 | `content_refused` | - | EVERY task main creates: title or brief failed the data-protection scan (secret, personal identifier, ANOTHER company's name, canary) | as for notes: "the text was refused by the data-protection scan; remove secrets, personal identifiers and other companies' names"; do not resend the same text |
+| 422 | `hidden_characters_refused` | - | EVERY task main creates: invisible / control characters in title or brief | "remove invisible characters" |
 | 429 | `content_refusal_rate_limited` | - | too many refused texts by main (shared with notes / artifacts / requests) | "too many refused writes, wait" |
 
   The `extra` fields are present when the API refuses; in the rare case the database's own copy of the check refuses (a race between two
   parallel calls) the same `code` comes without them, so treat them as optional.
-  The existing `429 delegation_rate_limited` (all tasks main creates, 20 / hour) is unchanged and checked first. Owner-gated cross-tenant
-  delegations (parent in another tenant) and tasks under an owner-created parent are NOT top-level: only `delegation_rate_limited` applies.
+  `403 top_level_needs_write_access`, `409 open_top_level_cap` and `429 top_level_rate_limited` apply to top-level tasks only; the hourly
+  cap counts every top-level task created in the last hour, also ones cancelled since. The existing `429 delegation_rate_limited` (all tasks
+  main creates, 20 / hour) is unchanged and checked first (after `parent_not_live`). Owner-gated cross-tenant delegations and tasks under a
+  live owner-created parent are NOT top-level: `delegation_rate_limited`, `held` and the content checks apply, not the caps.
   An exact replay (same idempotency key and request) is never refused by any of these: it returns the existing task (`created: false`).
 * Plugin risk table / local guard: keep `hq__task_delegate` / `hq__task_create` `main`-only; the CP is authoritative. Optional client-side
   courtesy: do not loop on 409 / 429 / 423.
