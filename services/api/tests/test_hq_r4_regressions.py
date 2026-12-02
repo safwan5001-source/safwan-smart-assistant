@@ -194,7 +194,7 @@ def test_P4_preflight_without_tenant_evaluates_the_bound_tenants_hold(hq, owner_
     assert code(hq.agent("main", f"{P}/effects/reserve", {"step": "s", "payload_digest": DIGEST_A})) == "tenant_required"
 
 
-# ── P5 / M4: overseers read only the tenants they can read, unless the owner grants all-tenants ───────────────────────
+# ── P5 / M4: overseers read only the tenants they can read, (no all-tenants switch since 0015) ───────────────────────
 def test_P5_overseer_reads_findings_and_audit_only_of_its_tenants(hq, hq_db):
     seed(hq, access={("mizan", "alpha"): "write", ("mizan", "beta"): "write", ("haseen", "beta"): "read", ("main", "alpha"): "write"})
     ok(hq.agent("haseen", f"{P}/oversight/alerts", {"severity": "high", "finding": "beta payroll file shows IBAN SA..",
@@ -216,15 +216,13 @@ def test_P5_overseer_reads_findings_and_audit_only_of_its_tenants(hq, hq_db):
         assert conn.execute("SELECT count(*) FROM hq.oversight_alerts WHERE tenant_id IS NOT NULL").fetchone()[0] == 0
         assert conn.execute("SELECT count(*) FROM hq.audit_events WHERE tenant_id IS NOT NULL").fetchone()[0] == 0
         assert conn.execute("SELECT count(*) FROM hq.oversight_holds").fetchone()[0] == 0
-    # explicit owner decision: all-tenants oversight for miyar (seeded OFF); an overseer cannot grant it to itself
-    assert code(hq.agent("miyar", f"{P}/oversight/scope", {"agent_id": "miyar", "all_tenants": True})) == "owner_only"
-    assert code(hq.agent("main", f"{P}/oversight/scope", {"agent_id": "miyar", "all_tenants": True})) == "oversight_endpoint_forbidden"
-    ok(hq.owner(f"{P}/oversight/scope", {"agent_id": "miyar", "all_tenants": True}))
+    # owner decision 2026-12-02 (migration 0015): there is NO all-tenants switch any more; the route is gone for everybody
+    for who in (None, "miyar", "main"):
+        r = hq.owner(f"{P}/oversight/scope", {"agent_id": "miyar", "all_tenants": True}) if who is None else \
+            hq.agent(who, f"{P}/oversight/scope", {"agent_id": "miyar", "all_tenants": True})
+        assert r.status_code in (404, 405)
     alerts, audit, holds = lists("miyar")
-    assert {a["tenant_id"] for a in alerts} == {None, "beta"} and "alpha" in {e["tenant_id"] for e in audit} and len(holds) == 1
-    assert {a["tenant_id"] for a in lists("haseen")[0]} == {None, "beta"}        # per overseer
-    ok(hq.owner(f"{P}/oversight/scope", {"agent_id": "miyar", "all_tenants": False}))
-    assert {a["tenant_id"] for a in lists("miyar")[0]} == {None}
+    assert {a["tenant_id"] for a in alerts} == {None} and {e["tenant_id"] for e in audit} == {None}     # unchanged: still per tenant
 
 
 # ── P6 / M5: one agent cannot starve another agent's audit export ─────────────────────────────────────────────────────

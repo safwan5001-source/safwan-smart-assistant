@@ -89,6 +89,8 @@ def _run(principal: Principal, fn: Callable[..., Any], *args: Any, **kwargs: Any
                 return fn(conn, principal, *args, **kwargs)
         except store.HQError as e:
             _audit_refusal(conn, principal, op, e.code, e.tenant, e.task)
+            if isinstance(e, cp_tools_mod.DLPRefusal):
+                _record_dlp_refusal(conn, principal, op, e)
             raise HTTPException(status_code=e.status, detail={"code": e.code, **store._plain(e.extra)}) from None
         except ScopeRefused as e:
             _audit_refusal(conn, principal, op, e.code, None, None)
@@ -115,6 +117,16 @@ def _audit_refusal(conn: psycopg.Connection, p: Principal, op: str, code: str, t
                           ("refused:" + code)[:60], None, Jsonb({})))
     except psycopg.Error as exc:  # best effort: the refusal itself is already decided
         log.error("hq refusal audit failed: %s", type(exc).__name__)
+
+
+def _record_dlp_refusal(conn: psycopg.Connection, p: Principal, op: str, e: "cp_tools_mod.DLPRefusal") -> None:
+    """The refused request rolled back, so its refusal is recorded in a transaction of its own (counts against the agent's refusal
+    limit, visible to the owner with its kind, raises an owner alert on repeated leak refusals): hq.dlp_refusal_record."""
+    try:
+        with hq_transaction(conn, p):
+            conn.execute("SELECT hq.dlp_refusal_record(%s, %s, %s)", (op if re.fullmatch(r"[a-z0-9_]{1,60}", op) else "call", e.dlp_kind, e.tenant))
+    except (psycopg.Error, ScopeRefused) as exc:      # best effort: the refusal itself is already decided
+        log.error("hq dlp refusal record failed: %s", type(exc).__name__)
 
 
 def _no_td_a(principal: Principal = Depends(require_hq_principal)) -> Principal:
@@ -718,14 +730,7 @@ def hq_broker_event(body: BrokerEventIn, p: Principal = Depends(require_hq_princ
     return _run(p, run)
 
 
-class OversightScopeIn(_M):
-    agent_id: Literal["miyar", "haseen"]
-    all_tenants: bool
-
-
-@router.post("/oversight/scope")
-def hq_oversight_scope(body: OversightScopeIn, p: Principal = Depends(_no_td_a)) -> dict:
-    return _run(p, lambda c, pp: store.set_oversight_scope(c, pp, agent_id=body.agent_id, all_tenants=body.all_tenants))
+# (POST /oversight/scope, the all_tenants switch, was removed: migrations_hq/0015, owner decision 2026-12-02)
 
 
 class AnchorIn(_M):
@@ -1317,14 +1322,16 @@ class GrantRequestDecideIn(_M):
     operations: list[str] | None = Field(default=None, min_length=1, max_length=8)    # approve only: a SUBSET of what was asked
     ttl_seconds: int | None = Field(default=None, ge=60, le=cp_tools_mod.GRANT_REQUEST_TTL_MAX)   # approve only: at most what was asked
     note: str | None = Field(default=None, max_length=1000)
+    caps: dict[str, int | float] | None = Field(default=None, max_length=8)     # approve only; default = the vocabulary's caps per operation
 
 
 @router.post("/grants/requests/decide")
 def hq_grant_request_decide(body: GrantRequestDecideIn, p: Principal = Depends(require_hq_principal)) -> dict:
-    if body.decision == "deny" and (body.operations is not None or body.ttl_seconds is not None):
+    if body.decision == "deny" and (body.operations is not None or body.ttl_seconds is not None or body.caps is not None):
         raise HTTPException(status_code=422, detail={"code": "deny_takes_no_grant_terms"})
     return _run(p, lambda c, pp: cp_tools_mod.decide_request(c, pp, request_id=body.request_id, decision=body.decision,
-                                                             operations=body.operations, ttl_seconds=body.ttl_seconds, note=body.note))
+                                                             operations=body.operations, ttl_seconds=body.ttl_seconds, note=body.note,
+                                                             caps=body.caps))
 
 
 class ArtifactPutIn(_Bound):
@@ -1418,7 +1425,9 @@ class OversightReadGrantIn(_M):
     allow_detail: bool = False
     window_from: datetime
     window_to: datetime
-    max_rows: int = Field(default=50, ge=1, le=oversight_read_mod.MAX_ROWS)
+    max_rows: int = Field(default=50, ge=1, le=oversight_read_mod.MAX_ROWS)                 # per call
+    max_total_rows: int = Field(default=1000, ge=1, le=oversight_read_mod.MAX_TOTAL_ROWS)    # over the grant's whole life
+    max_calls: int = Field(default=50, ge=1, le=oversight_read_mod.MAX_CALLS)                # reads over the grant's whole life
     ttl_seconds: int = Field(ge=60, le=oversight_read_mod.GRANT_TTL_MAX)
     reason: str = Field(min_length=1, max_length=1000)
 
@@ -1427,7 +1436,8 @@ class OversightReadGrantIn(_M):
 def hq_oversight_read_grant_create(body: OversightReadGrantIn, _audited: None = Depends(_audit_td_a_attempt), p: Principal = Depends(_no_td_a)) -> dict:
     return _run(p, lambda c, pp: oversight_read_mod.create_grant(
         c, pp, grantee=body.grantee, tenant_ids=body.tenant_ids, event_classes=list(body.event_classes), allow_detail=body.allow_detail,
-        window_from=body.window_from, window_to=body.window_to, max_rows=body.max_rows, ttl_seconds=body.ttl_seconds, reason=body.reason))
+        window_from=body.window_from, window_to=body.window_to, max_rows=body.max_rows, max_total_rows=body.max_total_rows,
+        max_calls=body.max_calls, ttl_seconds=body.ttl_seconds, reason=body.reason))
 
 
 class OversightReadGrantListIn(_M):
@@ -1465,3 +1475,15 @@ def hq_oversight_read(body: OversightReadIn, _audited: None = Depends(_audit_td_
     return _run(p, lambda c, pp: oversight_read_mod.read(c, pp, grant_id=body.grant_id, tenant_ids=body.tenant_ids,
                                                          event_classes=list(body.event_classes) if body.event_classes else None,
                                                          limit=body.limit, before_seq=body.before_seq, include_detail=body.include_detail))
+
+
+class DlpRefusalListIn(_M):
+    agent_id: str | None = Field(default=None, pattern=AGENT)
+    kind: Literal["secret", "leak", "hidden"] | None = None
+    limit: int = Field(default=100, ge=1, le=500)
+
+
+@router.post("/dlp/refusals/list")
+def hq_dlp_refusal_list(body: DlpRefusalListIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    """OWNER only: which scan refused what, for whom (the agents themselves only ever see `content_refused`)."""
+    return {"refusals": _run(p, lambda c, pp: cp_tools_mod.list_dlp_refusals(c, pp, agent_id=body.agent_id, kind=body.kind, limit=body.limit))}

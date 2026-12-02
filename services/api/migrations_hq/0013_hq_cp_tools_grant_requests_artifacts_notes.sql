@@ -6,23 +6,29 @@
 -- (hq.principal / hq.agent_id / hq.gateway), never from arguments. Nothing here is active by default: every table starts empty and
 -- every route sits behind HQ_CONTROL_PLANE_ENABLED like the rest of the control plane.
 --
--- Writes to the three new tables happen only through the definer functions below (no INSERT grant for the runtime role); artifacts
+-- Writes to the new tables happen only through the definer functions below (no INSERT grant for the runtime role); artifacts
 -- and notes are append-only (trigger + no UPDATE / DELETE grant); a grant request is mutable only by the owner's decision (or the
 -- expiry sweep) and never deleted.
 --
 -- ROLLBACK-BEGIN  (manual forward-fix aid, owner role; `python -m app.hq.migrate rollback --confirm-drop-hq` drops the WHOLE track)
---   DROP TABLE IF EXISTS hq.grant_requests, hq.artifacts, hq.notes CASCADE;
+--   DROP TABLE IF EXISTS hq.grant_requests, hq.artifacts, hq.notes, hq.dlp_refusals, hq.grantable_operations CASCADE;
 --   DROP FUNCTION IF EXISTS hq.grant_request_create(text, uuid, text[], text, integer, text, text);
 --   DROP FUNCTION IF EXISTS hq.grant_requests_sweep();
 --   DROP FUNCTION IF EXISTS hq.artifact_put(text, uuid, text, text, text, text, text);
 --   DROP FUNCTION IF EXISTS hq.note_put(text, uuid, text, text, text, text);
+--   DROP FUNCTION IF EXISTS hq.dlp_gate();
+--   DROP FUNCTION IF EXISTS hq.dlp_refusal_record(text, text, text);
 --   DROP FUNCTION IF EXISTS hq.dlp_reference();
+--   DROP FUNCTION IF EXISTS hq.operation_grantable(text);
+--   DROP FUNCTION IF EXISTS hq.lock_live_binding(text, uuid);
 --   DROP FUNCTION IF EXISTS hq.has_live_binding(text, uuid);
 --   DROP FUNCTION IF EXISTS hq.is_gateway_agent();
 --   DROP FUNCTION IF EXISTS hq.ops_valid(text[]);
 --   DROP FUNCTION IF EXISTS hq.grant_requests_guard();
 --   DELETE FROM hq.limits WHERE name IN ('grant_requests_per_agent_per_hour', 'grant_requests_pending_per_agent',
---     'artifact_puts_per_agent_per_hour', 'note_puts_per_agent_per_hour');
+--     'grant_requests_per_agent_tenant_per_hour', 'artifact_puts_per_agent_per_hour', 'artifact_task_bytes_max', 'note_puts_per_agent_per_hour',
+--     'notes_per_tenant_gateway_max', 'notes_per_agent_tenant_max', 'dlp_refusals_per_agent_per_hour', 'dlp_refusals_per_agent_per_day',
+--     'dlp_leak_alert_per_agent_per_day');
 --   DELETE FROM hq.schema_migrations WHERE version = '0013';
 -- ROLLBACK-END
 
@@ -34,7 +40,7 @@ AS $$ SELECT coalesce(pg_catalog.current_setting('hq.principal', true) = 'agent'
 
 -- the caller has a LIVE session binding (not superseded / revoked / expired; its task not finished and still assigned to the
 -- agent; the agent still has access to the tenant) in the tenant, and for p_task when given. Same rule as the API's
--- store._LIVE_BINDING, re-asserted here so the definer functions below never rely on the API alone.
+-- store._LIVE_BINDING, re-asserted here so the definer functions below never rely on the API alone. STABLE: used by RLS policies.
 CREATE FUNCTION hq.has_live_binding(p_tenant text, p_task uuid) RETURNS boolean
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 AS $$
@@ -47,12 +53,60 @@ AS $$
        AND hq.agent_can_access(b.tenant_id, 'read'))
 $$;
 
+-- The same check for the WRITE definers, holding FOR SHARE locks on the binding and task rows until the transaction ends: an
+-- unbind / revoke / task transition that commits after the check must wait for the write to finish (review L: TOCTOU).
+CREATE FUNCTION hq.lock_live_binding(p_tenant text, p_task uuid) RETURNS boolean
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $$
+BEGIN
+  IF NOT hq.is_gateway_agent() THEN
+    RETURN false;
+  END IF;
+  PERFORM 1 FROM hq.session_bindings b JOIN hq.tasks t ON t.tenant_id = b.tenant_id AND t.task_id = b.task_id
+   WHERE b.agent_id = hq.current_agent() AND b.gateway = hq.current_gateway()
+     AND b.tenant_id = p_tenant AND (p_task IS NULL OR b.task_id = p_task)
+     AND b.superseded_at IS NULL AND b.revoked_at IS NULL AND b.expires_at > pg_catalog.now()
+     AND t.state NOT IN ('done', 'failed', 'cancelled') AND t.assignee = b.agent_id
+     AND hq.agent_can_access(b.tenant_id, 'read')
+   FOR SHARE OF b, t;
+  RETURN FOUND;
+END
+$$;
+
 CREATE FUNCTION hq.ops_valid(p_ops text[]) RETURNS boolean
 LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp
 AS $$
   SELECT p_ops IS NOT NULL AND pg_catalog.cardinality(p_ops) >= 1 AND pg_catalog.array_position(p_ops, NULL::text) IS NULL
      AND (SELECT pg_catalog.count(*) = pg_catalog.count(DISTINCT o) AND pg_catalog.bool_and(o ~ '^[a-z][a-z0-9_.:-]{0,78}$')
             FROM pg_catalog.unnest(p_ops) AS o)
+$$;
+
+-- ── the grant vocabulary (review L: it was enforced only in Python) ────────────────────────────────────────────────────
+-- The operations an agent may ASK for: the plugin's risk-table tools that need an owner grant (plugins/basht-hq/lib/risk.mjs,
+-- entries with grant: true), as exact names or `prefix*` patterns. `default_caps` are the caps an approval carries unless the owner
+-- states others (the risk table itself has no numbers: these are the control plane's defaults, owner-reviewed; the CP stores them on
+-- the grant, the broker enforces spend / call limits). Changing the vocabulary is a migration (or owner SQL): the runtime role has
+-- SELECT only.
+CREATE TABLE hq.grantable_operations (
+  pattern      text PRIMARY KEY CHECK (pattern ~ '^[a-z][a-z0-9_.:-]{0,78}\*?$'),
+  description  text NOT NULL CHECK (length(btrim(description)) BETWEEN 1 AND 200),
+  default_caps jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(default_caps) = 'object' AND pg_column_size(default_caps) <= 512)
+);
+INSERT INTO hq.grantable_operations (pattern, description, default_caps) VALUES
+  ('broker__daftra_propose*',     'Daftra proposals (financial documents) through the broker',   '{"max_uses": 10}'),
+  ('broker__github_branch_create', 'Create a GitHub branch through the broker',                    '{"max_uses": 5}'),
+  ('broker__github_commit_files',  'Commit files to a GitHub branch through the broker',           '{"max_uses": 20}'),
+  ('broker__github_pr_open',       'Open a GitHub pull request through the broker',                '{"max_uses": 3}'),
+  ('broker__media_*',              'Paid media generation through the broker (cost class)',        '{"max_uses": 10, "max_usd": 5}')
+ON CONFLICT (pattern) DO NOTHING;
+
+CREATE FUNCTION hq.operation_grantable(p_op text) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $$
+  SELECT p_op ~ '^[a-z][a-z0-9_.:-]{0,78}$' AND EXISTS (
+    SELECT 1 FROM hq.grantable_operations g
+     WHERE g.pattern = p_op
+        OR (pg_catalog.right(g.pattern, 1) = '*' AND pg_catalog.left(p_op, pg_catalog.length(g.pattern) - 1) = pg_catalog.left(g.pattern, pg_catalog.length(g.pattern) - 1)))
 $$;
 
 -- What the DLP check needs to see ACROSS tenants (all tenant ids / names, the owner's identifier markers and canaries), because the
@@ -75,10 +129,85 @@ $$;
 
 INSERT INTO hq.limits (name, value) VALUES
   ('grant_requests_per_agent_per_hour', 10),
+  ('grant_requests_per_agent_tenant_per_hour', 5),
   ('grant_requests_pending_per_agent', 5),
   ('artifact_puts_per_agent_per_hour', 60),
-  ('note_puts_per_agent_per_hour', 60)
+  ('artifact_task_bytes_max', 8388608),
+  ('note_puts_per_agent_per_hour', 60),
+  ('notes_per_tenant_gateway_max', 5000),            -- notes inside the 90-day served window, per (tenant, trust domain)
+  ('notes_per_agent_tenant_max', 1000),              -- ... and per (agent, tenant): one agent cannot use the whole tenant quota
+  ('dlp_refusals_per_agent_per_hour', 10),           -- secret / leak refusals; checked BEFORE the scan (review H: refusal oracle)
+  ('dlp_refusals_per_agent_per_day', 25),
+  ('dlp_leak_alert_per_agent_per_day', 3)            -- this many leak refusals in 24 h raise an owner alert event
 ON CONFLICT (name) DO NOTHING;
+
+-- ── DLP refusals: the throttle and the owner's view of probing ─────────────────────────────────────────────────────────
+-- The scan (app/hq/dlp.py) answers every content refusal with ONE generic code, so the response does not say whether a name belongs
+-- to another tenant. What remains is the yes / no of "stored or refused", so refusals are COUNTED: hq.dlp_gate() runs BEFORE the scan
+-- and refuses (429) an agent with too many secret / leak refusals; hq.dlp_refusal_record() is written by the API in its own
+-- transaction (the refused request itself rolls back) and raises an owner alert when leak refusals pile up. The kind (secret / leak /
+-- hidden) is visible to the owner only.
+CREATE TABLE hq.dlp_refusals (
+  refusal_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  at         timestamptz NOT NULL DEFAULT now(),
+  agent_id   text NOT NULL REFERENCES hq.agents(agent_id),
+  gateway    text NOT NULL CHECK (gateway IN ('TD-A', 'TD-B')),
+  tenant_id  text,
+  route      text NOT NULL CHECK (route ~ '^[a-z0-9_]{1,60}$'),
+  kind       text NOT NULL CHECK (kind IN ('secret', 'leak', 'hidden'))
+);
+CREATE INDEX dlp_refusals_by_agent_time ON hq.dlp_refusals (agent_id, at);
+CREATE TRIGGER dlp_refusals_append_only BEFORE UPDATE OR DELETE ON hq.dlp_refusals FOR EACH ROW EXECUTE FUNCTION hq.append_only();
+CREATE TRIGGER dlp_refusals_no_truncate BEFORE TRUNCATE ON hq.dlp_refusals FOR EACH STATEMENT EXECUTE FUNCTION hq.append_only();
+
+CREATE FUNCTION hq.dlp_gate() RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+  v_agent text := hq.current_agent();
+  v_hour  integer;
+  v_day   integer;
+BEGIN
+  IF NOT hq.is_gateway_agent() THEN
+    RAISE EXCEPTION 'only gateway agents write scanned content' USING ERRCODE = 'insufficient_privilege';
+  END IF;
+  v_hour := coalesce((SELECT l.value FROM hq.limits l WHERE l.name = 'dlp_refusals_per_agent_per_hour'), 10);
+  v_day  := coalesce((SELECT l.value FROM hq.limits l WHERE l.name = 'dlp_refusals_per_agent_per_day'), 25);
+  IF (SELECT pg_catalog.count(*) FROM hq.dlp_refusals r WHERE r.agent_id = v_agent AND r.kind IN ('secret', 'leak')
+         AND r.at > pg_catalog.now() - interval '1 hour') >= v_hour
+     OR (SELECT pg_catalog.count(*) FROM hq.dlp_refusals r WHERE r.agent_id = v_agent AND r.kind IN ('secret', 'leak')
+         AND r.at > pg_catalog.now() - interval '1 day') >= v_day THEN
+    RAISE EXCEPTION 'content refusal rate limit' USING ERRCODE = 'HQ429';
+  END IF;
+END
+$$;
+
+CREATE FUNCTION hq.dlp_refusal_record(p_route text, p_kind text, p_tenant text) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+  v_agent  text := hq.current_agent();
+  v_tenant text := p_tenant;
+  v_n      integer;
+  v_alert  integer;
+BEGIN
+  IF NOT hq.is_gateway_agent() THEN
+    RAISE EXCEPTION 'only gateway agents write scanned content' USING ERRCODE = 'insufficient_privilege';
+  END IF;
+  IF v_tenant IS NOT NULL AND NOT hq.agent_can_access(v_tenant, 'read') THEN
+    v_tenant := NULL;
+  END IF;
+  INSERT INTO hq.dlp_refusals (agent_id, gateway, tenant_id, route, kind) VALUES (v_agent, hq.current_gateway(), v_tenant, p_route, p_kind);
+  IF p_kind = 'leak' THEN
+    v_alert := coalesce((SELECT l.value FROM hq.limits l WHERE l.name = 'dlp_leak_alert_per_agent_per_day'), 3);
+    SELECT pg_catalog.count(*) INTO v_n FROM hq.dlp_refusals r WHERE r.agent_id = v_agent AND r.kind = 'leak' AND r.at > pg_catalog.now() - interval '1 day';
+    IF v_n = v_alert THEN
+      PERFORM hq.audit_append('cp', NULL, v_agent, v_tenant, NULL, 'dlp.leak_alert', NULL, NULL, 'probe_suspected', NULL,
+                              pg_catalog.jsonb_build_object('agent', v_agent, 'leak_refusals_24h', v_n, 'notify_owner', true));
+    END IF;
+  END IF;
+END
+$$;
 
 -- ── hq__grant_request: pending requests the OWNER decides ────────────────────────────────────────────────────────────────
 -- A request grants NOTHING: no hq.grants row exists until the owner approves (the approval creates an ordinary owner grant, scoped
@@ -178,6 +307,7 @@ BEGIN
 END
 $$;
 
+-- The audit event is written HERE, in the same statement transaction as the row (review M: no created row without its event).
 CREATE FUNCTION hq.grant_request_create(p_tenant text, p_task uuid, p_ops text[], p_reason text, p_ttl integer, p_key text, p_digest text)
 RETURNS TABLE (request_id uuid, created boolean)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
@@ -188,14 +318,20 @@ DECLARE
   v_row   hq.grant_requests%ROWTYPE;
   v_limit integer;
   v_id    uuid;
+  v_op    text;
 BEGIN
   IF NOT hq.is_gateway_agent() OR hq.current_gateway() IS DISTINCT FROM 'TD-A' OR v_agent IN ('main', 'miyar', 'haseen') THEN
     RAISE EXCEPTION 'only TD-A task agents request grants' USING ERRCODE = 'insufficient_privilege';
   END IF;
-  IF NOT hq.has_live_binding(p_tenant, p_task) OR NOT hq.agent_can_access(p_tenant, 'draft') THEN
+  PERFORM pg_catalog.pg_advisory_xact_lock(726202413, pg_catalog.hashtext(v_agent));
+  IF NOT hq.lock_live_binding(p_tenant, p_task) OR NOT hq.agent_can_access(p_tenant, 'draft') THEN
     RAISE EXCEPTION 'no live session binding for the task' USING ERRCODE = 'insufficient_privilege';
   END IF;
-  PERFORM pg_catalog.pg_advisory_xact_lock(726202413, pg_catalog.hashtext(v_agent));
+  FOREACH v_op IN ARRAY p_ops LOOP
+    IF NOT hq.operation_grantable(v_op) THEN
+      RAISE EXCEPTION 'operation not grantable' USING ERRCODE = 'HQ422';
+    END IF;
+  END LOOP;
   PERFORM hq.grant_requests_sweep();
   SELECT * INTO v_row FROM hq.grant_requests r WHERE r.tenant_id = p_tenant AND r.agent_id = v_agent AND r.idempotency_key = p_key;
   IF FOUND THEN
@@ -209,6 +345,11 @@ BEGIN
   IF (SELECT pg_catalog.count(*) FROM hq.grant_requests r WHERE r.agent_id = v_agent AND r.requested_at > pg_catalog.now() - interval '1 hour') >= v_limit THEN
     RAISE EXCEPTION 'grant request rate limit' USING ERRCODE = 'HQ429';
   END IF;
+  v_limit := coalesce((SELECT l.value FROM hq.limits l WHERE l.name = 'grant_requests_per_agent_tenant_per_hour'), 5);
+  IF (SELECT pg_catalog.count(*) FROM hq.grant_requests r WHERE r.agent_id = v_agent AND r.tenant_id = p_tenant
+         AND r.requested_at > pg_catalog.now() - interval '1 hour') >= v_limit THEN
+    RAISE EXCEPTION 'grant request rate limit for the tenant' USING ERRCODE = 'HQ429';
+  END IF;
   v_limit := coalesce((SELECT l.value FROM hq.limits l WHERE l.name = 'grant_requests_pending_per_agent'), 5);
   IF (SELECT pg_catalog.count(*) FROM hq.grant_requests r WHERE r.agent_id = v_agent AND r.status = 'pending') >= v_limit THEN
     RAISE EXCEPTION 'too many pending grant requests' USING ERRCODE = 'HQ429';
@@ -216,6 +357,8 @@ BEGIN
   INSERT INTO hq.grant_requests (tenant_id, task_id, agent_id, operations, reason, ttl_seconds, idempotency_key, request_digest, expires_at)
   VALUES (p_tenant, p_task, v_agent, p_ops, p_reason, p_ttl, p_key, p_digest, pg_catalog.now() + interval '24 hours')
   RETURNING grant_requests.request_id INTO v_id;
+  PERFORM hq.audit_append('agent:' || v_agent, 'TD-A', v_agent, p_tenant, p_task, 'grant_request.create', NULL, p_digest, 'pending', NULL,
+                          pg_catalog.jsonb_build_object('request', v_id, 'operations', pg_catalog.to_jsonb(p_ops), 'ttl', p_ttl, 'notify_owner', true));
   RETURN QUERY SELECT v_id, true;
 END
 $$;
@@ -276,18 +419,20 @@ BEGIN
   IF NOT hq.is_gateway_agent() THEN
     RAISE EXCEPTION 'only gateway agents write artifacts' USING ERRCODE = 'insufficient_privilege';
   END IF;
-  IF NOT hq.has_live_binding(p_tenant, p_task)
-     OR NOT hq.agent_can_access(p_tenant, CASE WHEN v_gw = 'TD-A' THEN 'draft' ELSE 'read' END) THEN
-    RAISE EXCEPTION 'no live session binding for the task' USING ERRCODE = 'insufficient_privilege';
-  END IF;
   IF v_size < 1 OR v_size > 262144 THEN
     RAISE EXCEPTION 'artifact size out of range' USING ERRCODE = 'HQ413';
   END IF;
   IF p_sha IS DISTINCT FROM pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(p_content, 'UTF8')), 'hex') THEN
     RAISE EXCEPTION 'artifact digest mismatch' USING ERRCODE = 'HQ422';
   END IF;
+  -- lock order (all write definers): agent, then task / tenant scope, then the binding rows; the audit chain lock is always last
   PERFORM pg_catalog.pg_advisory_xact_lock(726202415, pg_catalog.hashtext(v_agent));
+  PERFORM pg_catalog.pg_advisory_xact_lock(726202420, pg_catalog.hashtext(p_tenant || '|' || p_task::text));
   PERFORM pg_catalog.pg_advisory_xact_lock(726202416, pg_catalog.hashtext(p_tenant || '|' || p_task::text || '|' || p_filename));
+  IF NOT hq.lock_live_binding(p_tenant, p_task)
+     OR NOT hq.agent_can_access(p_tenant, CASE WHEN v_gw = 'TD-A' THEN 'draft' ELSE 'read' END) THEN
+    RAISE EXCEPTION 'no live session binding for the task' USING ERRCODE = 'insufficient_privilege';
+  END IF;
   SELECT * INTO v_row FROM hq.artifacts a WHERE a.tenant_id = p_tenant AND a.task_id = p_task AND a.agent_id = v_agent AND a.idempotency_key = p_key;
   IF FOUND THEN
     IF v_row.filename <> p_filename OR v_row.sha256 <> p_sha OR v_row.media_type <> p_media THEN
@@ -300,8 +445,9 @@ BEGIN
   IF (SELECT pg_catalog.count(*) FROM hq.artifacts a WHERE a.agent_id = v_agent AND a.created_at > pg_catalog.now() - interval '1 hour') >= v_limit THEN
     RAISE EXCEPTION 'artifact rate limit' USING ERRCODE = 'HQ429';
   END IF;
-  IF coalesce((SELECT pg_catalog.sum(a.size_bytes) FROM hq.artifacts a WHERE a.tenant_id = p_tenant AND a.task_id = p_task), 0) + v_size > 8388608 THEN
-    RAISE EXCEPTION 'task artifact quota (8 MiB) exhausted' USING ERRCODE = 'HQ413';
+  v_limit := coalesce((SELECT l.value FROM hq.limits l WHERE l.name = 'artifact_task_bytes_max'), 8388608);
+  IF coalesce((SELECT pg_catalog.sum(a.size_bytes) FROM hq.artifacts a WHERE a.tenant_id = p_tenant AND a.task_id = p_task), 0) + v_size > v_limit THEN
+    RAISE EXCEPTION 'task artifact quota exhausted' USING ERRCODE = 'HQ413';
   END IF;
   SELECT coalesce(pg_catalog.max(a.version), 0) + 1 INTO v_ver FROM hq.artifacts a
    WHERE a.tenant_id = p_tenant AND a.task_id = p_task AND a.filename = p_filename;
@@ -314,6 +460,9 @@ BEGIN
   INSERT INTO hq.artifacts (tenant_id, task_id, filename, version, media_type, size_bytes, sha256, content, agent_id, gateway, idempotency_key)
   VALUES (p_tenant, p_task, p_filename, v_ver, p_media, v_size, p_sha, p_content, v_agent, v_gw, p_key)
   RETURNING artifacts.artifact_id INTO v_id;
+  -- the event carries the hash and sizes only: never the content
+  PERFORM hq.audit_append('agent:' || v_agent, v_gw, v_agent, p_tenant, p_task, 'artifact.put', 'internal-write', p_sha, 'ok', NULL,
+                          pg_catalog.jsonb_build_object('artifact', v_id, 'filename', p_filename, 'version', v_ver, 'bytes', v_size, 'media_type', p_media));
   RETURN QUERY SELECT v_id, v_ver, true;
 END
 $$;
@@ -370,10 +519,6 @@ BEGIN
   IF NOT hq.is_gateway_agent() THEN
     RAISE EXCEPTION 'only gateway agents write notes' USING ERRCODE = 'insufficient_privilege';
   END IF;
-  IF NOT hq.has_live_binding(p_tenant, p_task)
-     OR NOT hq.agent_can_access(p_tenant, CASE WHEN v_gw = 'TD-A' THEN 'draft' ELSE 'read' END) THEN
-    RAISE EXCEPTION 'no live session binding for the task' USING ERRCODE = 'insufficient_privilege';
-  END IF;
   IF v_size < 1 OR v_size > 16384 THEN
     RAISE EXCEPTION 'note size out of range' USING ERRCODE = 'HQ413';
   END IF;
@@ -381,6 +526,11 @@ BEGIN
     RAISE EXCEPTION 'note digest mismatch' USING ERRCODE = 'HQ422';
   END IF;
   PERFORM pg_catalog.pg_advisory_xact_lock(726202417, pg_catalog.hashtext(v_agent));
+  PERFORM pg_catalog.pg_advisory_xact_lock(726202419, pg_catalog.hashtext(p_tenant || '|' || v_gw));      -- the tenant quota is counted under this lock
+  IF NOT hq.lock_live_binding(p_tenant, p_task)
+     OR NOT hq.agent_can_access(p_tenant, CASE WHEN v_gw = 'TD-A' THEN 'draft' ELSE 'read' END) THEN
+    RAISE EXCEPTION 'no live session binding for the task' USING ERRCODE = 'insufficient_privilege';
+  END IF;
   SELECT * INTO v_row FROM hq.notes n WHERE n.tenant_id = p_tenant AND n.agent_id = v_agent AND n.idempotency_key = p_key;
   IF FOUND THEN
     IF v_row.sha256 <> p_sha OR v_row.title <> p_title OR v_row.task_id <> p_task THEN
@@ -393,12 +543,22 @@ BEGIN
   IF (SELECT pg_catalog.count(*) FROM hq.notes n WHERE n.agent_id = v_agent AND n.created_at > pg_catalog.now() - interval '1 hour') >= v_limit THEN
     RAISE EXCEPTION 'note rate limit' USING ERRCODE = 'HQ429';
   END IF;
-  IF (SELECT pg_catalog.count(*) FROM hq.notes n WHERE n.tenant_id = p_tenant AND n.gateway = v_gw) >= 5000 THEN
+  -- quotas count only the 90-day window that agents are served (older notes cannot lock the tenant out), per agent AND per tenant
+  v_limit := coalesce((SELECT l.value FROM hq.limits l WHERE l.name = 'notes_per_agent_tenant_max'), 1000);
+  IF (SELECT pg_catalog.count(*) FROM hq.notes n WHERE n.tenant_id = p_tenant AND n.agent_id = v_agent
+         AND n.created_at > pg_catalog.now() - interval '90 days') >= v_limit THEN
+    RAISE EXCEPTION 'agent note quota exhausted' USING ERRCODE = 'HQ413';
+  END IF;
+  v_limit := coalesce((SELECT l.value FROM hq.limits l WHERE l.name = 'notes_per_tenant_gateway_max'), 5000);
+  IF (SELECT pg_catalog.count(*) FROM hq.notes n WHERE n.tenant_id = p_tenant AND n.gateway = v_gw
+         AND n.created_at > pg_catalog.now() - interval '90 days') >= v_limit THEN
     RAISE EXCEPTION 'tenant note quota exhausted' USING ERRCODE = 'HQ413';
   END IF;
   INSERT INTO hq.notes (tenant_id, task_id, agent_id, gateway, title, content, size_bytes, sha256, idempotency_key)
   VALUES (p_tenant, p_task, v_agent, v_gw, p_title, p_content, v_size, p_sha, p_key)
   RETURNING notes.note_id INTO v_id;
+  PERFORM hq.audit_append('agent:' || v_agent, v_gw, v_agent, p_tenant, p_task, 'note.put', 'internal-write', p_sha, 'ok', NULL,
+                          pg_catalog.jsonb_build_object('note', v_id, 'bytes', v_size, 'gateway', v_gw));
   RETURN QUERY SELECT v_id, true;
 END
 $$;
@@ -408,11 +568,20 @@ CREATE POLICY notes_read ON hq.notes FOR SELECT TO safwan_app
   USING (hq.is_owner() OR (hq.is_gateway_agent() AND gateway = hq.current_gateway() AND hq.has_live_binding(tenant_id, NULL)));
 GRANT SELECT ON hq.notes TO safwan_app;                -- inserts only through hq.note_put; never UPDATE / DELETE
 
+ALTER TABLE hq.dlp_refusals ENABLE ROW LEVEL SECURITY;
+CREATE POLICY dlp_refusals_owner ON hq.dlp_refusals FOR SELECT TO safwan_app USING (hq.is_owner());
+GRANT SELECT ON hq.dlp_refusals TO safwan_app;         -- inserts only through hq.dlp_refusal_record
+ALTER TABLE hq.grantable_operations ENABLE ROW LEVEL SECURITY;
+CREATE POLICY grantable_operations_read ON hq.grantable_operations FOR SELECT TO safwan_app USING (true);
+GRANT SELECT ON hq.grantable_operations TO safwan_app;
+
 -- ── privileges ───────────────────────────────────────────────────────────────────────────────────────────────────────────
-REVOKE ALL ON FUNCTION hq.is_gateway_agent(), hq.has_live_binding(text, uuid), hq.ops_valid(text[]), hq.dlp_reference(),
+REVOKE ALL ON FUNCTION hq.is_gateway_agent(), hq.has_live_binding(text, uuid), hq.lock_live_binding(text, uuid), hq.ops_valid(text[]),
+  hq.operation_grantable(text), hq.dlp_reference(), hq.dlp_gate(), hq.dlp_refusal_record(text, text, text),
   hq.grant_requests_guard(), hq.grant_requests_sweep(),
   hq.grant_request_create(text, uuid, text[], text, integer, text, text),
   hq.artifact_put(text, uuid, text, text, text, text, text), hq.note_put(text, uuid, text, text, text, text) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION hq.is_gateway_agent(), hq.has_live_binding(text, uuid), hq.ops_valid(text[]), hq.dlp_reference(),
-  hq.grant_requests_sweep(), hq.grant_request_create(text, uuid, text[], text, integer, text, text),
+GRANT EXECUTE ON FUNCTION hq.is_gateway_agent(), hq.has_live_binding(text, uuid), hq.lock_live_binding(text, uuid), hq.ops_valid(text[]),
+  hq.operation_grantable(text), hq.dlp_reference(), hq.dlp_gate(), hq.dlp_refusal_record(text, text, text), hq.grant_requests_sweep(),
+  hq.grant_request_create(text, uuid, text[], text, integer, text, text),
   hq.artifact_put(text, uuid, text, text, text, text, text), hq.note_put(text, uuid, text, text, text, text) TO safwan_app;

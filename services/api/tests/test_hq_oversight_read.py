@@ -5,6 +5,9 @@ tenants, the event classes, the data window, the row cap and the expiry. No gran
 TD-A principals are refused and the refusal is audited; no wildcard tenant; every successful read is itself audited and rate-limited;
 the existing POST /audit/list is unchanged.
 """
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -12,7 +15,7 @@ import psycopg
 import pytest
 
 from tests.hq_support import *  # noqa: F403
-from tests.hq_support import P, agent_principal, as_principal, code, new_task, ok, seed
+from tests.hq_support import OWNER, P, agent_principal, as_principal, code, new_task, ok, seed
 
 REDUCED = {"seq", "at", "tenant_id", "task_id", "agent_id", "action", "class", "outcome", "risk", "hash"}
 
@@ -22,10 +25,12 @@ def window(back_h=24, fwd_h=1):
     return (now - timedelta(hours=back_h)).isoformat(), (now + timedelta(hours=fwd_h)).isoformat()
 
 
-def mk(hq, grantee="miyar", tenants=("alpha",), classes=("task",), detail=False, max_rows=50, ttl=3600, win=None, reason="annual review", **kw):
+def mk(hq, grantee="miyar", tenants=("alpha",), classes=("task",), detail=False, max_rows=50, ttl=3600, win=None, reason="annual review",
+       max_total_rows=5000, max_calls=500, **kw):
     wf, wt = win or window()
     return hq.owner(f"{P}/oversight/read-grants", {"grantee": grantee, "tenant_ids": list(tenants), "event_classes": list(classes),
                                                    "allow_detail": detail, "window_from": wf, "window_to": wt, "max_rows": max_rows,
+                                                   "max_total_rows": max_total_rows, "max_calls": max_calls,
                                                    "ttl_seconds": ttl, "reason": reason, **kw})
 
 
@@ -73,11 +78,18 @@ def test_read_is_limited_to_the_grants_tenants_classes_and_reduced(world, owner_
     assert "beta" not in {e["tenant_id"] for e in r["events"]}
     owner_sql.execute("SELECT hq.audit_append('owner', NULL, NULL, NULL, NULL, 'task.platform_wide', NULL, NULL, 'ok', NULL, '{}')")
     assert all(e["tenant_id"] is not None and e["action"] != "task.platform_wide" for e in ok(read(hq, "miyar", gid))["events"])
-    # the use itself is audited (who, which grant, how many rows) and recorded
-    a = rows(owner_sql, "SELECT actor, gateway, agent_id, tenant_id, outcome, detail FROM hq.audit_events WHERE action = 'oversight.read' ORDER BY seq")
+    # the use itself is audited (who, which grant, how many rows) and recorded: one aggregate event (no tenant) AND one event per tenant
+    # read, so each tenant's own trail shows it (review L)
+    a = rows(owner_sql, "SELECT actor, gateway, agent_id, tenant_id, outcome, detail FROM hq.audit_events WHERE action = 'oversight.read'"
+                        " AND tenant_id IS NULL ORDER BY seq")
     assert len(a) == 2 and a[0][:5] == ("agent:miyar", "TD-B", "miyar", None, "ok")
     assert a[0][5]["grant"] == gid and a[0][5]["rows"] == expect and a[0][5]["tenants"] == ["alpha", "gamma"] and a[0][5]["detail"] is False
     assert "alpha task" not in str(a[0][5])
+    per = rows(owner_sql, "SELECT tenant_id, detail FROM hq.audit_events WHERE action = 'oversight.read' AND tenant_id IS NOT NULL ORDER BY seq")
+    assert sorted({t for t, _ in per}) == ["alpha", "gamma"] and len(per) == 4
+    got = {t: d["rows"] for t, d in per[:2]}
+    assert got == {t: sum(1 for e in r["events"] if e["tenant_id"] == t) for t in ("alpha", "gamma")} and per[0][1]["grant"] == gid
+    assert all(d["aggregate_seq"] for _, d in per)
     u = rows(owner_sql, "SELECT grant_id::text, agent_id, rows_returned, detail_returned FROM hq.oversight_read_uses ORDER BY use_id")
     assert u[0] == (gid, "miyar", expect, False) and len(u) == 2
     assert ok(hq.owner(f"{P}/oversight/verify", None, method="GET"))["ok"] is True                    # the hash chain still verifies
@@ -94,7 +106,7 @@ def test_requests_outside_the_grant_are_refused_not_narrowed(world):
         assert read(hq, "miyar", gid, tenant_ids=[wild]).status_code == 422, wild                   # no wildcard, ever
     assert read(hq, "miyar", gid, tenant_ids=[]).status_code == 422 and read(hq, "miyar", gid, event_classes=[]).status_code == 422
     assert read(hq, "miyar", gid, event_classes=["agent"]).status_code == 422                       # not even a known class
-    assert read(hq, "miyar", gid, limit=0).status_code == 422 and read(hq, "miyar", gid, limit=201).status_code == 422
+    assert read(hq, "miyar", gid, limit=0).status_code == 422 and read(hq, "miyar", gid, limit=201).status_code == 422     # (schema)
     assert read(hq, "miyar", gid, tenant_id="alpha").status_code == 422 and read(hq, "miyar", gid, session_key="hook:hq:x").status_code == 422
     assert ok(read(hq, "miyar", gid, tenant_ids=["alpha"], event_classes=["task"], limit=5))["row_cap"] == 5
 
@@ -154,9 +166,9 @@ def test_overseers_cannot_issue_widen_or_revoke_their_own_access(world, hq_db):
     with as_principal(hq_db.runtime_dsn, agent_principal("haseen")) as c:
         assert c.execute("SELECT count(*) FROM hq.oversight_read_grants").fetchone()[0] == 0           # another overseer's grant: invisible
     with as_principal(hq_db.runtime_dsn, agent_principal("miyar")) as c, pytest.raises(psycopg.errors.InsufficientPrivilege):
-        c.execute("INSERT INTO hq.oversight_read_grants (grantee, tenant_ids, event_classes, window_from, window_to, max_rows, reason,"
-                  " expires_at, created_by) VALUES ('miyar', ARRAY['alpha','beta'], ARRAY['task'], now() - interval '1 day', now(), 200,"
-                  " 'self', now() + interval '1 day', 'owner:x')")
+        c.execute("INSERT INTO hq.oversight_read_grants (grantee, tenant_ids, event_classes, window_from, window_to, max_rows, max_total_rows,"
+                  " max_calls, reason, expires_at, created_by) VALUES ('miyar', ARRAY['alpha','beta'], ARRAY['task'], now() - interval '1 day', now(),"
+                  " 200, 200, 5, 'self', now() + interval '1 day', 'owner:x')")
     with as_principal(hq_db.runtime_dsn, agent_principal("mizan")) as c, pytest.raises(psycopg.errors.InsufficientPrivilege):
         c.execute("SELECT hq.oversight_read(%s, NULL, NULL, 10, NULL, false)", (gid,))                   # TD-A calling the definer directly
     with as_principal(hq_db.runtime_dsn, agent_principal("haseen")) as c, pytest.raises(psycopg.Error) as e:
@@ -203,6 +215,9 @@ def test_grant_creation_validation(world, owner_sql):
     assert mk(hq, grantee="mizan").status_code == 422 and mk(hq, grantee="main").status_code == 422     # overseers only
     assert mk(hq, classes=("agent",)).status_code == 422 and mk(hq, classes=("tenant",)).status_code == 422 and mk(hq, classes=()).status_code == 422
     assert mk(hq, max_rows=201).status_code == 422 and mk(hq, max_rows=0).status_code == 422
+    assert code(mk(hq, max_rows=50, max_total_rows=49)) == "oversight_grant_limits_out_of_range"                # a total below one call
+    assert mk(hq, max_total_rows=100_001).status_code == 422 and mk(hq, max_total_rows=0).status_code == 422
+    assert mk(hq, max_calls=0).status_code == 422 and mk(hq, max_calls=1001).status_code == 422
     assert mk(hq, ttl=30 * 24 * 3600 + 1).status_code == 422 and mk(hq, ttl=59).status_code == 422
     now = datetime.now(timezone.utc)
     assert code(mk(hq, win=((now - timedelta(days=91)).isoformat(), now.isoformat()))) == "window_invalid"
@@ -214,15 +229,15 @@ def test_grant_creation_validation(world, owner_sql):
     assert g["tenant_ids"] == ["alpha", "beta"] and g["event_classes"] == ["grant", "task"] and g["status"] == "active" and g["active"] is True
     assert rows(owner_sql, "SELECT count(*) FROM hq.oversight_read_grants")[0][0] == 1
     a = rows(owner_sql, "SELECT detail FROM hq.audit_events WHERE action = 'oversight_read_grant.create'")[0][0]
-    assert a["grantee"] == "miyar" and a["tenants"] == ["alpha", "beta"] and a["max_rows"] == 50
+    assert a["grantee"] == "miyar" and a["tenants"] == ["alpha", "beta"] and a["max_rows"] == 50 and a["max_total_rows"] == 5000 and a["max_calls"] == 500
     for sql in ("UPDATE hq.oversight_read_grants SET tenant_ids = ARRAY['alpha', 'beta', 'gamma']", "UPDATE hq.oversight_read_grants SET max_rows = 200",
                 "UPDATE hq.oversight_read_grants SET expires_at = expires_at + interval '1 day'", "DELETE FROM hq.oversight_read_grants",
                 "TRUNCATE hq.oversight_read_grants CASCADE", "TRUNCATE hq.oversight_read_uses"):
         with pytest.raises(psycopg.errors.InsufficientPrivilege):                                          # a grant is never widened or deleted
             owner_sql.execute(sql)
     with pytest.raises(psycopg.errors.CheckViolation):                                                      # not even by SQL: no wildcard, 30 days, 200 rows
-        owner_sql.execute("INSERT INTO hq.oversight_read_grants (grantee, tenant_ids, event_classes, window_from, window_to, max_rows, reason,"
-                          " expires_at, created_by) VALUES ('miyar', ARRAY['*'], ARRAY['task'], now() - interval '1 day', now(), 5, 'r',"
+        owner_sql.execute("INSERT INTO hq.oversight_read_grants (grantee, tenant_ids, event_classes, window_from, window_to, max_rows, max_total_rows,"
+                          " max_calls, reason, expires_at, created_by) VALUES ('miyar', ARRAY['*'], ARRAY['task'], now() - interval '1 day', now(), 5, 5, 5, 'r',"
                           " now() + interval '1 day', 'owner:x')")
 
 
@@ -234,7 +249,9 @@ def test_row_cap_and_pagination(world, owner_sql):
     assert total > 6
     first = ok(read(hq, "miyar", gid))
     assert first["returned"] == 3 and first["more"] is True and first["row_cap"] == 3
-    assert ok(read(hq, "miyar", gid, limit=200))["returned"] == 3                                           # a bigger ask is capped at the grant's
+    r = read(hq, "miyar", gid, limit=200)                                                                   # a bigger ask is REFUSED, not narrowed
+    assert (r.status_code, code(r)) == (403, "limit_above_grant")
+    assert (read(hq, "miyar", gid, limit=4).status_code, code(read(hq, "miyar", gid, limit=4))) == (403, "limit_above_grant")
     assert ok(read(hq, "miyar", gid, limit=2))["returned"] == 2
     seen, cursor, calls = [], None, 0
     while True:
@@ -246,7 +263,7 @@ def test_row_cap_and_pagination(world, owner_sql):
         assert page["next_before_seq"] == page["events"][-1]["seq"]
         cursor = page["next_before_seq"]
     assert len(seen) == total == len(set(seen)) and seen == sorted(seen, reverse=True) and calls == -(-total // 3)
-    assert rows(owner_sql, "SELECT sum(rows_returned) FROM hq.oversight_read_uses WHERE grant_id = %s", gid)[0][0] == 3 + 3 + 2 + total
+    assert rows(owner_sql, "SELECT sum(rows_returned) FROM hq.oversight_read_uses WHERE grant_id = %s", gid)[0][0] == 3 + 2 + total
 
 
 def test_data_window(world, owner_sql):
@@ -285,7 +302,7 @@ def test_list_grants_owner_all_overseer_own(world):
     g1, g2 = grant(hq, grantee="miyar"), grant(hq, grantee="haseen", tenants=("beta",))
     ok(read(hq, "miyar", g1))
     allg = ok(hq.owner(f"{P}/oversight/read-grants/list", {}))["grants"]
-    assert {g["grant_id"] for g in allg} == {g1, g2} and {g["grant_id"]: g["uses"] for g in allg}[g1] == 1
+    assert {g["grant_id"] for g in allg} == {g1, g2} and {g["grant_id"]: g["uses"] for g in allg}[g1] == 1 and {g["grant_id"]: g["rows_used"] for g in allg}[g2] == 0
     assert [g["grant_id"] for g in ok(hq.owner(f"{P}/oversight/read-grants/list", {"grantee": "haseen"}))["grants"]] == [g2]
     mine = ok(hq.agent("miyar", f"{P}/oversight/read-grants/list", {}))["grants"]
     assert [g["grant_id"] for g in mine] == [g1] and mine[0]["created_by"] == "owner" and mine[0]["tenant_ids"] == ["alpha"]
@@ -294,15 +311,27 @@ def test_list_grants_owner_all_overseer_own(world):
     assert ok(hq.agent("miyar", f"{P}/oversight/read-grants/list", {"active_only": True}))["grants"] == []
 
 
-def test_existing_audit_list_is_unchanged_and_independent(world, owner_sql):
+def test_audit_list_is_strictly_per_tenant_and_the_all_tenants_switch_is_gone(world, owner_sql, hq_db):
+    """Owner decision 2026-12-02 (migration 0015): /audit/list can never return another tenant's events to an overseer."""
     hq = world
     before = ok(hq.agent("miyar", f"{P}/audit/list", {"limit": 500}))["events"]
-    assert before and any(e["tenant_id"] == "beta" for e in before) and any("detail" in e and "actor" in e for e in before)     # as before: full rows
-    grant(hq)
+    assert before and any(e["tenant_id"] == "beta" for e in before) and any("detail" in e and "actor" in e for e in before)   # unchanged: full rows, tenants it reads
+    grant(hq)                                                                                                    # a read grant changes nothing here
     assert code(hq.agent("mizan", f"{P}/audit/list", {"limit": 5})) == "oversight_endpoint_forbidden"
-    gamma = [e for e in ok(hq.agent("miyar", f"{P}/audit/list", {"limit": 500}))["events"] if e["tenant_id"] == "gamma"]
-    assert gamma == []                                                    # all_tenants stays OFF: a grant does not change /audit/list at all
-    assert owner_sql.execute("SELECT all_tenants FROM hq.oversight_scopes WHERE agent_id = 'miyar'").fetchone()[0] is False
+    for agent in ("miyar", "haseen"):
+        evs = ok(hq.agent(agent, f"{P}/audit/list", {"limit": 500}))["events"]
+        assert {e["tenant_id"] for e in evs} <= {None, "alpha", "beta"}                                          # miyar / haseen have no access to gamma
+        assert "gamma" not in {e["tenant_id"] for e in evs}
+    assert rows(owner_sql, "SELECT count(*) FROM hq.audit_events WHERE tenant_id = 'gamma'")[0][0] > 0           # ... although gamma events exist
+    for sql in ("SELECT count(*) FROM hq.audit_events WHERE tenant_id = 'gamma'", "SELECT count(*) FROM hq.oversight_alerts WHERE tenant_id = 'gamma'",
+                "SELECT count(*) FROM hq.gateway_tool_events WHERE tenant_id = 'gamma'", "SELECT count(*) FROM hq.oversight_holds WHERE tenant_id = 'gamma'"):
+        with as_principal(hq_db.runtime_dsn, agent_principal("miyar")) as c:                                      # RLS alone
+            assert c.execute(sql).fetchone()[0] == 0
+    # no switch: no table, no route, no flag in the function
+    assert owner_sql.execute("SELECT to_regclass('hq.oversight_scopes')").fetchone()[0] is None
+    assert "all_tenants" not in owner_sql.execute("SELECT prosrc FROM pg_proc WHERE proname = 'oversight_can_see'").fetchone()[0]
+    assert hq.owner(f"{P}/oversight/scope", {"agent_id": "miyar", "all_tenants": True}).status_code in (404, 405)
+    assert hq.agent("miyar", f"{P}/oversight/scope", {"agent_id": "miyar", "all_tenants": True}).status_code in (404, 405)
 
 
 def test_no_grant_means_nothing_even_with_tenant_access(world):
@@ -310,3 +339,139 @@ def test_no_grant_means_nothing_even_with_tenant_access(world):
     # miyar can read alpha / beta through /audit/list (tenant access), but the oversight route needs a grant naming them
     assert code(read(hq, "miyar", str(uuid4()), tenant_ids=["alpha"])) == "oversight_read_grant_not_found"
     assert hq.agent("miyar", f"{P}/audit/oversight-read", {}, auto_session=False).status_code == 422             # grant_id is mandatory
+
+
+# ═══════════════════════════ round 2 (independent review): budgets, direct SQL, concurrency, per-grantee limits ═══════════════════════
+def call(dsn, agent, sql, params=()):
+    """One statement as `agent` in its own connection and transaction. Returns ('ok', value) or ('err', sqlstate)."""
+    try:
+        with as_principal(dsn, agent_principal(agent)) as c:
+            row = c.execute(sql, params).fetchone()
+            return "ok", (row[0] if row else None)
+    except psycopg.Error as exc:
+        return "err", getattr(exc, "sqlstate", None) or type(exc).__name__
+
+
+READ_SQL = "SELECT hq.oversight_read(%s, %s, %s, %s, %s, %s)"
+
+
+def test_definer_called_directly_refuses_everything_outside_the_grant(world, hq_db):
+    """Review L (weak tests): the API's schema validation hides the SQL layer, so call the definer itself with out-of-grant inputs."""
+    hq = world
+    gid = grant(hq, tenants=("alpha",), classes=("task",), max_rows=3)
+    d = hq_db.runtime_dsn
+    assert call(d, "miyar", READ_SQL, (gid, ["beta"], None, None, None, False)) == ("err", "HQ422")                 # tenant outside
+    assert call(d, "miyar", READ_SQL, (gid, ["*"], None, None, None, False)) == ("err", "HQ422")                    # a wildcard is just an unknown tenant
+    assert call(d, "miyar", READ_SQL, (gid, ["alpha", "gamma"], None, None, None, False)) == ("err", "HQ422")
+    assert call(d, "miyar", READ_SQL, (gid, None, ["effect"], None, None, False)) == ("err", "HQ422")               # class outside
+    assert call(d, "miyar", READ_SQL, (gid, None, None, None, None, True)) == ("err", "HQ422")                      # detail outside
+    assert call(d, "miyar", READ_SQL, (gid, None, None, 4, None, False)) == ("err", "HQ422")                        # limit above the grant: REFUSED
+    assert call(d, "miyar", READ_SQL, (gid, None, None, 0, None, False)) == ("err", "HQ422")
+    assert call(d, "miyar", READ_SQL, (gid, [], None, None, None, False)) == ("err", "HQ422")                       # an empty list never means "everything"
+    assert call(d, "miyar", READ_SQL, (gid, None, [], None, None, False)) == ("err", "HQ422")
+    assert call(d, "miyar", READ_SQL, (str(uuid4()), None, None, None, None, False)) == ("err", "HQ404")
+    assert call(d, "haseen", READ_SQL, (gid, None, None, None, None, False)) == ("err", "HQ404")                    # another overseer's grant
+    assert call(d, "mizan", READ_SQL, (gid, None, None, None, None, False)) == ("err", "42501")                     # TD-A: insufficient privilege
+    assert call(d, "main", READ_SQL, (gid, None, None, None, None, False)) == ("err", "42501")
+    kind, res = call(d, "miyar", READ_SQL, (gid, ["alpha"], ["task"], 3, None, False))
+    assert kind == "ok" and res["returned"] <= 3 and {e["tenant_id"] for e in res["events"]} == {"alpha"}
+
+
+def test_the_api_refuses_an_empty_list_and_a_limit_above_the_grant(world):
+    hq = world
+    gid = grant(hq, max_rows=3)
+    assert read(hq, "miyar", gid, tenant_ids=[]).status_code == 422 and read(hq, "miyar", gid, event_classes=[]).status_code == 422
+    r = read(hq, "miyar", gid, limit=4)
+    assert (r.status_code, code(r)) == (403, "limit_above_grant")
+    assert ok(read(hq, "miyar", gid, limit=3))["returned"] == 3
+
+
+def test_grant_lifetime_budgets_rows_and_calls(world, owner_sql):
+    """Review M: max_rows bounds a CALL, not the data a grant (or a stolen TD-B key) can pull: total rows and total calls do."""
+    hq = world
+    make_events(hq, n_alpha=6, n_beta=0)
+    g_rows = grant(hq, max_rows=3, max_total_rows=5)
+    r1, r2 = ok(read(hq, "miyar", g_rows)), ok(read(hq, "miyar", g_rows))
+    assert r1["returned"] == 3 and r2["returned"] == 2 and r2["more"] is True and r2["budget"]["rows_used"] == 5          # the last call is truncated
+    r3 = read(hq, "miyar", g_rows)
+    assert (r3.status_code, code(r3)) == (403, "oversight_read_budget_exhausted")
+    g_calls = grant(hq, max_rows=2, max_total_rows=1000, max_calls=2)
+    ok(read(hq, "miyar", g_calls))
+    assert ok(read(hq, "miyar", g_calls))["budget"] == {"calls_used": 2, "calls_max": 2, "rows_used": 4, "rows_max": 1000}
+    assert code(read(hq, "miyar", g_calls)) == "oversight_read_budget_exhausted"
+    assert rows(owner_sql, "SELECT count(*) FROM hq.oversight_read_uses")[0][0] == 4                                          # refusals are not uses
+    mine = {g["grant_id"]: g for g in ok(hq.agent("miyar", f"{P}/oversight/read-grants/list", {}))["grants"]}
+    assert mine[g_rows]["rows_used"] == 5 and mine[g_rows]["max_total_rows"] == 5 and mine[g_calls]["max_calls"] == 2
+
+
+def test_budget_is_exact_under_concurrent_reads(world, owner_sql, hq_db):
+    """Review L: real two-connection concurrency: 8 simultaneous reads against a 3-call budget -> exactly 3 succeed."""
+    hq = world
+    owner_sql.execute("UPDATE hq.limits SET value = 1000 WHERE name LIKE 'oversight_reads_per_%'")
+    gid = grant(hq, max_rows=2, max_total_rows=1000, max_calls=3)
+    with ThreadPoolExecutor(8) as ex:
+        res = list(ex.map(lambda _: call(hq_db.runtime_dsn, "miyar", READ_SQL, (gid, None, None, None, None, False)), range(8)))
+    assert sorted(k for k, _ in res).count("ok") == 3 and [v for k, v in res if k == "err"] == ["HQ403"] * 5
+    assert rows(owner_sql, "SELECT count(*), sum(rows_returned) FROM hq.oversight_read_uses WHERE grant_id = %s", gid)[0] == (3, 6)
+    gid2 = grant(hq, max_rows=2, max_total_rows=5, max_calls=100)                                                           # total rows, the same way
+    with ThreadPoolExecutor(8) as ex:
+        list(ex.map(lambda _: call(hq_db.runtime_dsn, "miyar", READ_SQL, (gid2, None, None, None, None, False)), range(8)))
+    assert rows(owner_sql, "SELECT sum(rows_returned) FROM hq.oversight_read_uses WHERE grant_id = %s", gid2)[0][0] == 5
+
+
+def test_rate_limit_is_exact_under_concurrency_and_aggregated_per_grantee(world, owner_sql, hq_db):
+    hq = world
+    owner_sql.execute("UPDATE hq.limits SET value = 4 WHERE name = 'oversight_reads_per_grant_per_minute'")
+    gid = grant(hq)
+    with ThreadPoolExecutor(10) as ex:
+        res = list(ex.map(lambda _: call(hq_db.runtime_dsn, "miyar", READ_SQL, (gid, None, None, 5, None, False)), range(10)))
+    assert [k for k, _ in res].count("ok") == 4 and [v for k, v in res if k == "err"] == ["HQ429"] * 6
+    # overlapping grants do not add up: the grantee's aggregate limit applies across all of its grants
+    owner_sql.execute("UPDATE hq.limits SET value = 1000 WHERE name = 'oversight_reads_per_grant_per_minute'")
+    owner_sql.execute("UPDATE hq.limits SET value = 5 WHERE name = 'oversight_reads_per_grantee_per_minute'")
+    g2, g3 = grant(hq), grant(hq)
+    out = [read(hq, "miyar", g).status_code for g in (g2, g3, g2, g3)]
+    assert out == [200, 429, 429, 429]                                      # 4 reads of the first grant + 1 = 5 already used in this minute
+    assert ok(read(hq, "haseen", grant(hq, grantee="haseen", tenants=("beta",))))["returned"] > 0       # another grantee has its own
+
+
+def test_a_read_in_flight_finishes_before_the_revocation_commits(world, owner_sql, hq_db):
+    """Review L (TOCTOU): the read holds the grant row FOR SHARE, so the owner's revoke waits for it; a read that starts after the
+    revoke is refused. (The claim is "no read STARTS after the revoke commits", not "a running read is cut off".)"""
+    hq = world
+    gid = grant(hq)
+    events: dict[str, float] = {}
+    revoke_sql = "UPDATE hq.oversight_read_grants SET status = 'revoked', revoked_by = 'owner:x', revoked_at = now() WHERE grant_id = %s"
+
+    def revoker():
+        with as_principal(hq_db.runtime_dsn, OWNER) as c:
+            c.execute(revoke_sql, (gid,))
+        events["revoked"] = time.monotonic()
+
+    a = psycopg.connect(hq_db.runtime_dsn, autocommit=True)
+    from app.hq.db import hq_transaction
+    try:
+        with hq_transaction(a, agent_principal("miyar")):
+            res = a.execute(READ_SQL, (gid, None, None, None, None, False)).fetchone()[0]
+            assert res["returned"] > 0
+            t = threading.Thread(target=revoker)
+            t.start()
+            time.sleep(0.8)
+            assert "revoked" not in events and t.is_alive()                  # blocked behind the in-flight read
+            events["read_done"] = time.monotonic()
+        t.join(10)
+    finally:
+        a.close()
+    assert events["revoked"] > events["read_done"]
+    assert call(hq_db.runtime_dsn, "miyar", READ_SQL, (gid, None, None, None, None, False)) == ("err", "HQ403")
+    assert rows(owner_sql, "SELECT count(*) FROM hq.oversight_read_uses WHERE grant_id = %s", gid)[0][0] == 1
+    assert rows(owner_sql, "SELECT bool_and(u.at <= g.revoked_at) FROM hq.oversight_read_uses u JOIN hq.oversight_read_grants g USING (grant_id)")[0][0]
+
+
+def test_per_tenant_trail_shows_the_read_to_the_owner(world, owner_sql):
+    hq = world
+    gid = grant(hq, tenants=("alpha", "beta"))
+    ok(read(hq, "miyar", gid))
+    per = [(e["tenant_id"], e["action"], e["outcome"]) for e in ok(hq.owner(f"{P}/audit/list", {"limit": 500}))["events"]
+           if e["action"] == "oversight.read" and e["tenant_id"]]
+    assert sorted(per) == [("alpha", "oversight.read", "ok"), ("beta", "oversight.read", "ok")]

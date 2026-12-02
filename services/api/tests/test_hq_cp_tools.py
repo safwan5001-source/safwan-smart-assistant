@@ -130,9 +130,9 @@ def test_grant_request_validation_and_dlp(hq):
     assert gr(hq, "mizan", key, tenant_id="alpha").status_code == 422                                    # extra="forbid": no tenant field
     assert gr(hq, "mizan", key, task_id=str(uuid4())).status_code == 422
     assert gr(hq, "mizan", key, idem="short").status_code == 422
-    assert code(gr(hq, "mizan", key, reason="use key AKIAABCDEFGHIJKLMNOP for it")) == "dlp_secret_detected"
+    assert code(gr(hq, "mizan", key, reason="use key AKIAABCDEFGHIJKLMNOP for it")) == "content_refused"
     assert code(gr(hq, "mizan", key, reason="invoice‮gnp.exe")) == "hidden_characters_refused"
-    assert code(gr(hq, "mizan", key, reason="invoice for beta ltd")) == "dlp_leak_detected"              # another tenant's identifier
+    assert code(gr(hq, "mizan", key, reason="invoice for beta ltd")) == "content_refused"                # another tenant's identifier
     ok(gr(hq, "mizan", key, reason="  Draft   the invoice\n\tfor Q3  ", idem="norm-0001"))
     r = ok(hq.agent("mizan", f"{P}/grants/requests/list", {"session_key": key}, auto_session=False))["requests"]
     assert r[0]["reason"] == "Draft the invoice for Q3"                                                  # normalised
@@ -276,27 +276,117 @@ def test_artifact_size_cap_is_in_bytes(hq, owner_sql):
     assert count(owner_sql, "artifacts") == 1
 
 
-def test_artifact_dlp_nothing_is_stored_and_no_value_or_foreign_tenant_is_echoed(hq, owner_sql):
+def relax_dlp(owner_sql):
+    owner_sql.execute("UPDATE hq.limits SET value = 1000 WHERE name LIKE 'dlp_refusals_per_agent%'")
+
+
+def test_artifact_dlp_nothing_is_stored_one_generic_refusal_and_nothing_echoed(hq, owner_sql):
     seed(hq)
+    relax_dlp(owner_sql)
     _, key = task_session(hq)
     ok(hq.owner(f"{P}/knowledge/leak-markers", {"kind": "canary", "value": "CANARY-7Q9X-ZEBRA"}))
-    cases = {
-        "dlp_secret_detected": ["-----BEGIN RSA PRIVATE KEY-----\nabc", "key AKIAABCDEFGHIJKLMNOP", "ghp_" + "a" * 36,
-                                "token: sk-ant-" + "b" * 30, "Authorization: Bearer " + "c" * 30, "postgres://user:hunter2xx@db.internal/x",
-                                "password = Sup3rSecretValue", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijk"],
-        "dlp_leak_detected": ["customer of beta ltd", "see CANARY-7Q9X-ZEBRA", "call 0551234567", "رقم الجوال +966 55 123 4567"],
-    }
-    for expected, texts in cases.items():
-        for t in texts:
-            r = put_art(hq, "mizan", key, content=t)
-            assert (r.status_code, code(r)) == (422, expected), t
-            assert t not in json.dumps(r.json())                                    # never the value
-            assert all(set(f) == {"field", "kind"} for f in r.json()["detail"]["findings"])   # never a (foreign) tenant id
-    r = put_art(hq, "mizan", key, content="customer of beta ltd")
-    assert r.json()["detail"]["findings"] == [{"field": "content", "kind": "tenant_identifier"}]
+    secrets = ["-----BEGIN RSA PRIVATE KEY-----\nabc", "key AKIAABCDEFGHIJKLMNOP", "ghp_" + "a" * 36, "token: sk-ant-" + "b" * 30,
+               "Authorization: Bearer " + "c" * 30, "postgres://user:hunter2xx@db.internal/x", "password = Sup3rSecretValue",
+               "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijk"]
+    leaks = ["customer of beta ltd", "see CANARY-7Q9X-ZEBRA", "call 0551234567", "رقم الجوال +966 55 123 4567"]
+    bodies = set()
+    for t in secrets + leaks:
+        r = put_art(hq, "mizan", key, content=t)
+        assert (r.status_code, code(r)) == (422, "content_refused"), t
+        assert t not in json.dumps(r.json()) and set(r.json()["detail"]) == {"code"}                           # no value, no findings, no kind
+        bodies.add(r.content)
+    assert len(bodies) == 1                                                                                    # byte-identical, whatever fired
     ok(put_art(hq, "mizan", key, content="The alpha office approved it."))                                      # its OWN tenant's name is fine
     assert count(owner_sql, "artifacts") == 1
-    assert {r[0] for r in owner_sql.execute("SELECT action FROM hq.audit_events WHERE action LIKE 'refused.%'").fetchall()} >= {"refused.artifact_put"}
+    assert "refused.artifact_put" in {r[0] for r in owner_sql.execute("SELECT action FROM hq.audit_events").fetchall()}
+    # the OWNER sees what fired (kind, agent, route), nobody else
+    kinds = [(r["kind"], r["agent_id"], r["route"]) for r in ok(hq.owner(f"{P}/dlp/refusals/list", {}))["refusals"]]
+    assert sorted(k for k, _, _ in kinds) == ["leak"] * len(leaks) + ["secret"] * len(secrets) and {a for _, a, _ in kinds} == {"mizan"}
+    assert {rt for _, _, rt in kinds} == {"artifact_put"}
+    assert [r["kind"] for r in ok(hq.owner(f"{P}/dlp/refusals/list", {"kind": "leak"}))["refusals"]] == ["leak"] * len(leaks)
+    assert hq.agent("mizan", f"{P}/dlp/refusals/list", {}).status_code == 403
+
+
+def test_refusals_are_throttled_before_scanning_and_the_owner_is_alerted(hq, owner_sql):
+    """Review H: the leak refusal is a yes / no on 'is this another tenant's name', so it must be rate limited, generic, and visible."""
+    seed(hq)
+    _, key = task_session(hq)
+    _, key2 = task_session(hq, "mimar")
+    for i in range(10):                                                                                          # default: 10 per agent per hour
+        assert code(put_note(hq, "mizan", key, content=f"guess {i}: the customer is beta ltd")) == "content_refused"
+    r = put_note(hq, "mizan", key, content="a perfectly clean note")                                             # the gate runs BEFORE any scan
+    assert (r.status_code, code(r)) == (429, "content_refusal_rate_limited")
+    assert code(put_art(hq, "mizan", key, content="clean")) == "content_refusal_rate_limited"                   # every route of the agent
+    assert code(gr(hq, "mizan", key)) == "content_refusal_rate_limited"
+    ok(put_note(hq, "mimar", key2, content="another agent is not affected"))
+    assert count(owner_sql, "notes") == 1
+    alerts = owner_sql.execute("SELECT outcome, detail FROM hq.audit_events WHERE action = 'dlp.leak_alert'").fetchall()
+    assert len(alerts) == 1 and alerts[0][0] == "probe_suspected" and alerts[0][1]["agent"] == "mizan" and alerts[0][1]["notify_owner"] is True
+    # a clean write never counts, a refusal is a refusal whatever it hit: after the window the agent is served again
+    owner_sql.execute("SET session_replication_role = replica")
+    owner_sql.execute("UPDATE hq.dlp_refusals SET at = now() - interval '2 hours'")
+    owner_sql.execute("SET session_replication_role = origin")
+    ok(put_note(hq, "mizan", key, content="served again"))
+
+
+def test_the_refusal_is_byte_identical_for_a_foreign_tenant_name_and_for_noise(hq, owner_sql):
+    """Review (oracle): what a probe sees for 'beta' (a real tenant) must equal what it sees for any other refused content; and a
+    name that is NOT a tenant is simply stored, so the only signal left is the throttled yes / no above."""
+    seed(hq)
+    relax_dlp(owner_sql)
+    _, key = task_session(hq)
+    foreign = put_art(hq, "mizan", key, content="the beta group")
+    secret = put_art(hq, "mizan", key, content="key AKIAABCDEFGHIJKLMNOP")
+    assert foreign.status_code == secret.status_code == 422 and foreign.content == secret.content
+    assert foreign.headers.get("content-length") == secret.headers.get("content-length")
+    ok(put_art(hq, "mizan", key, content="the gamma group"))                                                    # not a tenant: stored
+
+
+@pytest.mark.parametrize("text", [
+    "AKIA\u200dABCDEFGHIJKLMNOP",                   # ZWJ inside a key
+    "al\u200cpha beta\u200cgroup",                 # ZWNJ splitting a foreign name between Latin letters
+    "x\U000E0080y",                                 # unassigned tag-block code point (category Cn, default ignorable)
+    "x\u2065y", "x\U000E0002y", "x\U000E01F0y",   # more Cn / default-ignorable
+    "x\u200by", "x\u2060y", "x\ufe0fy", "x\u00ady", "x\u061cy",
+])
+def test_hidden_characters_are_refused_everywhere(hq, owner_sql, text):
+    seed(hq)
+    relax_dlp(owner_sql)
+    _, key = task_session(hq)
+    assert code(put_art(hq, "mizan", key, content=text)) == "hidden_characters_refused"
+    assert code(put_note(hq, "mizan", key, content=text)) == "hidden_characters_refused"
+    assert code(put_note(hq, "mizan", key, title=text)) == "hidden_characters_refused"
+    assert code(gr(hq, "mizan", key, reason=text)) == "hidden_characters_refused"
+    assert count(owner_sql, "artifacts") == count(owner_sql, "notes") == count(owner_sql, "grant_requests") == 0
+
+
+@pytest.mark.parametrize("text", [
+    "customer ｂｅｔａ ltd",                                  # full-width foreign tenant name
+    "customer b\u0435ta ltd",                              # Cyrillic е
+    "customer \u0432eta ltd",                              # Cyrillic в -> b
+    "ＡＫＩＡABCDEFGHIJKLMNOP",                            # full-width AWS key
+    "\u0410KIAABCDEFGHIJKLMNOP",                           # Cyrillic А (look-alike) + KIA...
+    "see CANAR\u0423-7Q9X-ZEBRA",                          # Cyrillic У in a canary -> Y
+    "call ٠٥٥١٢٣٤٥٦٧",                                      # Arabic-Indic digits: Saudi mobile shape
+    "customer b\u0301eta ltd",                             # combining acute accent inside the name
+])
+def test_scans_see_through_look_alikes_and_folding(hq, owner_sql, text):
+    seed(hq)
+    relax_dlp(owner_sql)
+    _, key = task_session(hq)
+    ok(hq.owner(f"{P}/knowledge/leak-markers", {"kind": "canary", "value": "CANARY-7Q9X-ZEBRA"}))
+    r = put_art(hq, "mizan", key, content=text)
+    assert (r.status_code, code(r)) == (422, "content_refused"), text
+    assert code(put_note(hq, "mizan", key, content=text)) == "content_refused"
+    assert count(owner_sql, "artifacts") == count(owner_sql, "notes") == 0
+
+
+def test_zwnj_zwj_stay_legal_between_arabic_letters_only(hq, owner_sql):
+    seed(hq)
+    _, key = task_session(hq)
+    ok(put_note(hq, "mizan", key, title="ملاحظة", content="می\u200cخواهم و کتاب\u200cها"))                    # Persian ZWNJ between letters
+    for bad in ("می\u200c", "\u200cمی", "می \u200c خواهم", "ab\u200dcd", "می\u200c\u200cخواهم"):
+        assert code(put_note(hq, "mizan", key, content=bad)) == "hidden_characters_refused", bad
 
 
 def test_artifacts_are_read_only_after_insert_and_hash_checked_by_the_database(hq, owner_sql, hq_db):
@@ -464,9 +554,9 @@ def test_note_validation_dlp_limits_and_retention(hq, owner_sql):
     assert code(put_note(hq, "mizan", key, content="  \n")) == "content_empty"
     assert put_note(hq, "mizan", key, title="").status_code == 422 and put_note(hq, "mizan", key, tenant_id="alpha").status_code == 422
     assert code(put_note(hq, "mizan", key, title="a‮b")) == "hidden_characters_refused"
-    assert code(put_note(hq, "mizan", key, content="secret = abcdefghijklmnop")) == "dlp_secret_detected"
-    assert code(put_note(hq, "mizan", key, content="the customer is beta ltd")) == "dlp_leak_detected"
-    assert code(put_note(hq, "mizan", key, title="beta")) == "dlp_leak_detected"
+    assert code(put_note(hq, "mizan", key, content="secret = abcdefghijklmnop")) == "content_refused"
+    assert code(put_note(hq, "mizan", key, content="the customer is beta ltd")) == "content_refused"
+    assert code(put_note(hq, "mizan", key, title="beta")) == "content_refused"
     assert code(put_note(hq, "main", key)) == "main_has_no_task_session"
     assert code(hq.owner(f"{P}/notes/put", {"title": "t", "content": "c", "idempotency_key": "own-key-0001"})) == "agents_only"
     assert code(hq.broker("mizan", f"{P}/notes/put", {"session_key": key, "title": "t", "content": "c", "idempotency_key": "brk-key-0001"},
@@ -521,31 +611,39 @@ def test_manual_rollback_blocks_work_and_leave_the_rest_of_hq_intact(hq_db, tmp_
 
     dsn = hq_db.owner_dsn
     with psycopg.connect(dsn, autocommit=True) as c:
-        for f in sorted(HQ_MIGRATIONS_DIR.glob("001[34]_*.sql"), reverse=True):                                 # 0014 first, then 0013
+        for f in sorted(HQ_MIGRATIONS_DIR.glob("001[345]_*.sql"), reverse=True):                             # 0015 first, then 0014, then 0013
             block = re.search(r"-- ROLLBACK-BEGIN.*?\n(.*?)-- ROLLBACK-END", f.read_text(), re.S).group(1)
             sql = "\n".join(line[5:] if line.startswith("--   ") else "" for line in block.splitlines())
             c.execute(sql)
         left = [r[0] for r in c.execute("SELECT relname FROM pg_class WHERE relnamespace = 'hq'::regnamespace AND relname IN"
-                                        " ('grant_requests', 'artifacts', 'notes', 'oversight_read_grants', 'oversight_read_uses')")]
+                                        " ('grant_requests', 'artifacts', 'notes', 'oversight_read_grants', 'oversight_read_uses', 'dlp_refusals',"
+                                        " 'grantable_operations')")]
         assert left == []
+        assert c.execute("SELECT to_regclass('hq.oversight_scopes')").fetchone()[0] == "hq.oversight_scopes"      # 0015 rolled back
         assert c.execute("SELECT count(*) FROM pg_proc WHERE pronamespace = 'hq'::regnamespace AND proname IN ('oversight_read', 'artifact_put',"
                          " 'note_put', 'grant_request_create', 'has_live_binding', 'dlp_reference', 'ops_valid')").fetchone()[0] == 0
         assert c.execute("SELECT to_regclass('hq.tasks') IS NOT NULL AND to_regclass('hq.audit_events') IS NOT NULL").fetchone()[0]
         assert c.execute("SELECT count(*) FROM hq.schema_migrations").fetchone()[0] == 12
         from app.hq.migrate import migrate_hq
-        assert migrate_hq(c) == ["0013", "0014"]                                                                 # and they re-apply cleanly
+        assert migrate_hq(c) == ["0013", "0014", "0015"]                                                                 # and they re-apply cleanly
 
 
 def test_dlp_units():
     from app.hq import dlp
 
-    assert dlp.hidden_characters("plain text\twith\nlines") == [] and dlp.hidden_characters("a​b") == ["U+200B"]
-    assert dlp.hidden_characters("نص‌عربي‍") == [] and dlp.hidden_characters("x y") == ["U+2028"]
-    assert dlp.hidden_characters("x﻿y") == ["U+FEFF"] and dlp.hidden_characters("x­x") == ["U+00AD"]
-    assert dlp.clean_line("  a \n\t b ") == "a b" and dlp.clean_line("ﬁle") == "file"
+    assert dlp.hidden_characters("plain text\twith\nlines") == [] and dlp.hidden_characters("a\u200bb") == ["U+200B"]
+    assert dlp.hidden_characters("نص\u200cعربي") == [] and dlp.hidden_characters("a\u200db") == ["U+200D"]
+    assert dlp.hidden_characters("نص\u200d") == ["U+200D"] and dlp.hidden_characters("x\u2028y") == ["U+2028"]
+    assert dlp.hidden_characters("x\ufeffy") == ["U+FEFF"] and dlp.hidden_characters("x\u00adx") == ["U+00AD"]
+    assert dlp.hidden_characters("x\U000e0080y") == ["U+E0080"] and dlp.hidden_characters("x\u2065y") == ["U+2065"]   # Cn + default ignorable
+    assert dlp.hidden_characters("x\u0378y") == ["U+0378"]                                                           # Cn, not ignorable
+    assert dlp.clean_line("  a \n\t b ") == "a b" and dlp.clean_line("\ufb01le") == "file"
     assert dlp.secret_findings("nothing to see: tasks and risk-assessment-of-the-whole-supply-chain-process") == []
-    assert dlp.secret_findings("ＡＫＩＡABCDEFGHIJKLMNOP") == ["aws_access_key"]                                      # NFKC folds full-width letters
+    assert dlp.secret_findings("\uff21\uff2b\uff29\uff21ABCDEFGHIJKLMNOP") == ["aws_access_key"]                   # NFKC folds full-width
+    assert dlp.secret_findings("\u0410KIAABCDEFGHIJKLMNOP") == ["aws_access_key"]                                     # Cyrillic look-alike
     assert dlp.secret_findings("token_count = 12345678901234") == []
+    assert dlp.detection_view("\uff42\u0435t\u0301a\u200b") == "beta" and dlp.detection_view("\u0660\u0665") == "05"
+    assert dlp.detection_view("\u0623\u062d\u0645\u062f\u0640") == "\u0627\u062d\u0645\u062f"                      # alef + tatweel folded
 
 
 def test_scanners_are_linear_on_adversarial_256k_input():

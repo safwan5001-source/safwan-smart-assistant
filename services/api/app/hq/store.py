@@ -164,10 +164,12 @@ def resolve_scope(conn: psycopg.Connection, p: Principal, *, session_key: str | 
             raise HQError(422, "task_required", tenant=tenant)
         return Scope(tenant, task)
     row = _one(conn, _LIVE_BINDING + " AND b.session_key = hq.logical_hook_key(%(a)s, %(k)s)", {"a": p.agent_id, "k": session_key})
+    # a refusal is attributed to the BOUND tenant (or none), never to a tenant the caller typed: otherwise an agent could write
+    # `refused.*` rows into another tenant's audit trail at will
     if row is None:
-        raise HQError(404, "session_not_bound", tenant=tenant)
+        raise HQError(404, "session_not_bound")
     if tenant is not None and tenant != row["tenant_id"]:
-        raise HQError(409, "tenant_not_bound", tenant=tenant)
+        raise HQError(409, "tenant_not_bound", tenant=row["tenant_id"])
     if task is not None and task != row["task_id"]:
         raise HQError(409, "task_not_bound", tenant=row["tenant_id"])
     return Scope(row["tenant_id"], row["task_id"], row["binding_id"])
@@ -1168,19 +1170,6 @@ def list_gateway_events(conn: psycopg.Connection, p: Principal, *, limit: int) -
     return _all(conn, "SELECT seq, at, client_at, gateway, agent_id, tool, risk, params_digest, outcome, run_id, tool_call_id,"
                       " session_key_digest, binding_id, tenant_id, task_id, claimed_task_id, duration_ms, encode(hash, 'hex') AS hash"
                       " FROM hq.gateway_tool_events WHERE hq.oversight_can_see(tenant_id) ORDER BY seq DESC LIMIT %s", (limit,))
-
-
-# ── R1.2: oversight scope (R4 M4) ──────────────────────────────────────────────────────────────────────────────────────
-def set_oversight_scope(conn: psycopg.Connection, p: Principal, *, agent_id: str, all_tenants: bool) -> dict:
-    """Owner only. Seeded OFF: an overseer reads findings / audit / holds / gateway events only of tenants it can read (plus
-    tenant-less rows). `all_tenants` is the explicit owner decision that makes it cross-tenant."""
-    require_owner(p)
-    row = _one(conn, "UPDATE hq.oversight_scopes SET all_tenants = %s, updated_by = %s, updated_at = now() WHERE agent_id = %s"
-                     " RETURNING agent_id, all_tenants, updated_by, updated_at", (all_tenants, p.ref, agent_id))
-    if row is None:
-        raise HQError(422, "not_an_overseer")
-    audit(conn, p, "oversight.scope", "all_tenants" if all_tenants else "own_tenants", detail={"agent": agent_id})
-    return row
 
 
 # ── R1.2: broker audit events (R4 M8) ──────────────────────────────────────────────────────────────────────────────────
