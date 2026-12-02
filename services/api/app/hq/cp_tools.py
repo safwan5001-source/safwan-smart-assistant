@@ -145,7 +145,8 @@ def request_grant(conn: psycopg.Connection, p: Principal, *, session_key: str | 
         raise _err(422, "reason_length", tenant=s.tenant, task=task)
     require_tenant(conn, s.tenant, "draft")
     dlp_check(conn, p, s.tenant, {"reason": text})
-    digest = _sha(json.dumps({"ops": ops, "reason": text, "ttl": ttl_seconds}, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+    digest = _sha(json.dumps({"tenant": s.tenant, "task": str(task), "ops": ops, "reason": text, "ttl": ttl_seconds}, sort_keys=True,
+                             separators=(",", ":"), ensure_ascii=False))     # the TASK is part of the request: one key never spans two tasks
     try:
         with conn.transaction():
             r = conn.execute("SELECT * FROM hq.grant_request_create(%s, %s, %s, %s, %s, %s, %s)",

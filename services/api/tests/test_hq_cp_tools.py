@@ -147,6 +147,8 @@ def test_grant_request_idempotency_and_limits(hq, owner_sql):
     assert count(owner_sql, "grant_requests") == 1 and len(audit_rows(owner_sql, "grant_request.create")) == 1
     assert code(gr(hq, "mizan", key, idem="idem-key-0001", ttl=900)) == "idempotency_key_reused_with_different_request"
     assert code(gr(hq, "mizan", key, idem="idem-key-0001", ops=["broker__github_pr_open"])) == "idempotency_key_reused_with_different_request"
+    _, key_b = task_session(hq, title="second task")                                                      # one key never spans two tasks
+    assert code(gr(hq, "mizan", key_b, idem="idem-key-0001")) == "idempotency_key_reused_with_different_request"
     for i in range(4):                                                                                    # 5 pending is the cap
         ok(gr(hq, "mizan", key, idem=f"idem-fill-{i:04d}"))
     assert code(gr(hq, "mizan", key, idem="idem-over-0001")) == "grant_request_rate_limited"
@@ -160,6 +162,9 @@ def test_grant_request_authz_matrix(hq):
     assert code(hq.owner(f"{P}/grants/requests", {"operations": [OP], "reason": REASON, "idempotency_key": "own-key-0001"})) == "agents_only"
     assert code(gr(hq, "main", key)) == "main_has_no_task_session"
     assert code(gr(hq, "miyar", mkey)) == "oversight_has_no_execution_powers"                             # overseers have none
+    assert code(hq.agent("miyar", f"{P}/grants/requests/list", {"session_key": mkey}, auto_session=False)) == "oversight_has_no_execution_powers"
+    assert code(hq.agent("main", f"{P}/grants/requests/list", {})) == "main_has_no_task_session"
+    assert code(hq.agent("main", f"{P}/grants/requests/decide", {"request_id": str(uuid4()), "decision": "approve"})) == "owner_only"
     body = {"operations": [OP], "reason": REASON, "idempotency_key": "nokey-00001"}
     assert code(hq.agent("mizan", f"{P}/grants/requests", body, auto_session=False)) == "session_binding_required"
     assert code(gr(hq, "mimar", key)) == "session_not_bound"                                               # someone else's session key
@@ -541,3 +546,21 @@ def test_dlp_units():
     assert dlp.secret_findings("nothing to see: tasks and risk-assessment-of-the-whole-supply-chain-process") == []
     assert dlp.secret_findings("ＡＫＩＡABCDEFGHIJKLMNOP") == ["aws_access_key"]                                      # NFKC folds full-width letters
     assert dlp.secret_findings("token_count = 12345678901234") == []
+
+
+def test_scanners_are_linear_on_adversarial_256k_input():
+    """A 256 KiB artifact must not be able to burn CPU in the scanners (no catastrophic backtracking)."""
+    import time
+
+    from app.hq import dlp
+
+    n = 256 * 1024
+    ref = {"tenants": [{"tenant_id": f"t{i}x", "display_name": f"Company Number {i}"} for i in range(50)],
+           "markers": [{"tenant_id": "t1x", "kind": "identifier", "value": f"ID{i}-123456"} for i in range(50)]}
+    start = time.monotonic()
+    for v in ("eyJ" * (n // 3), "sk-" * (n // 3), "a://b:" * (n // 6), "token=" * (n // 6), "-----BEGIN " * (n // 11), "1 " * (n // 2),
+              "SA12 " * (n // 5), "\uff21" * n, "bearer " * (n // 7), "a." * (n // 2)):
+        dlp.secret_findings(v)
+        dlp.hidden_characters(v)
+        dlp.leak_findings_for("t0x", {"content": v}, ref)
+    assert time.monotonic() - start < 20            # ~4 s measured on a loaded 2-core box; quadratic behaviour would take minutes

@@ -9,12 +9,16 @@
 --
 -- ROLLBACK-BEGIN  (manual forward-fix aid, owner role; `python -m app.hq.migrate rollback --confirm-drop-hq` drops the WHOLE track)
 --   DROP FUNCTION IF EXISTS hq.oversight_read(uuid, text[], text[], integer, bigint, boolean);
+--   DROP INDEX IF EXISTS hq.audit_events_by_tenant_seq;
 --   DROP TABLE IF EXISTS hq.oversight_read_uses, hq.oversight_read_grants CASCADE;
 --   DROP FUNCTION IF EXISTS hq.oversight_read_grants_guard();
 --   DROP FUNCTION IF EXISTS hq.tenant_ids_valid(text[]);
 --   DELETE FROM hq.limits WHERE name IN ('oversight_reads_per_grant_per_minute', 'oversight_reads_per_grant_per_hour');
 --   DELETE FROM hq.schema_migrations WHERE version = '0014';
 -- ROLLBACK-END
+
+-- the read scans the newest rows of the GRANTED tenants only (otherwise a quiet tenant would scan the whole trail)
+CREATE INDEX audit_events_by_tenant_seq ON hq.audit_events (tenant_id, seq DESC);
 
 INSERT INTO hq.limits (name, value) VALUES
   ('oversight_reads_per_grant_per_minute', 10),
