@@ -908,3 +908,15 @@ def test_grant_requests_have_a_per_tenant_limit(hq, owner_sql):
     ok(gr(hq, "mizan", ka, idem="tenant-lim-0002"))
     assert code(gr(hq, "mizan", ka, idem="tenant-lim-0003")) == "grant_request_rate_limited"
     ok(gr(hq, "mizan", kb, idem="tenant-lim-0004"))                                                          # one noisy tenant does not use up the others
+
+
+def test_parallel_probes_cannot_all_pass_the_refusal_gate(hq, owner_sql):
+    """The gate holds a per-agent lock until the request's transaction ends and the refusal is committed (own connection) before the
+    answer: 14 parallel probes get exactly 10 answers of 'refused' and 4 x 429, never 14 answers."""
+    seed(hq)
+    _, key = task_session(hq)
+    with ThreadPoolExecutor(14) as ex:
+        res = list(ex.map(lambda i: put_note(hq, "mizan", key, content=f"probe {i}: the customer is beta ltd"), range(14)))
+    codes = sorted((r.status_code, r.json()["detail"]["code"]) for r in res)
+    assert codes == [(422, "content_refused")] * 10 + [(429, "content_refusal_rate_limited")] * 4
+    assert owner_sql.execute("SELECT count(*) FROM hq.dlp_refusals WHERE kind = 'leak'").fetchone()[0] == 10

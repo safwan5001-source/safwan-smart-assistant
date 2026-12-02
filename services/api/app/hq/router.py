@@ -89,8 +89,6 @@ def _run(principal: Principal, fn: Callable[..., Any], *args: Any, **kwargs: Any
                 return fn(conn, principal, *args, **kwargs)
         except store.HQError as e:
             _audit_refusal(conn, principal, op, e.code, e.tenant, e.task)
-            if isinstance(e, cp_tools_mod.DLPRefusal):
-                _record_dlp_refusal(conn, principal, op, e)
             raise HTTPException(status_code=e.status, detail={"code": e.code, **store._plain(e.extra)}) from None
         except ScopeRefused as e:
             _audit_refusal(conn, principal, op, e.code, None, None)
@@ -117,16 +115,6 @@ def _audit_refusal(conn: psycopg.Connection, p: Principal, op: str, code: str, t
                           ("refused:" + code)[:60], None, Jsonb({})))
     except psycopg.Error as exc:  # best effort: the refusal itself is already decided
         log.error("hq refusal audit failed: %s", type(exc).__name__)
-
-
-def _record_dlp_refusal(conn: psycopg.Connection, p: Principal, op: str, e: "cp_tools_mod.DLPRefusal") -> None:
-    """The refused request rolled back, so its refusal is recorded in a transaction of its own (counts against the agent's refusal
-    limit, visible to the owner with its kind, raises an owner alert on repeated leak refusals): hq.dlp_refusal_record."""
-    try:
-        with hq_transaction(conn, p):
-            conn.execute("SELECT hq.dlp_refusal_record(%s, %s, %s)", (op if re.fullmatch(r"[a-z0-9_]{1,60}", op) else "call", e.dlp_kind, e.tenant))
-    except (psycopg.Error, ScopeRefused) as exc:      # best effort: the refusal itself is already decided
-        log.error("hq dlp refusal record failed: %s", type(exc).__name__)
 
 
 def _no_td_a(principal: Principal = Depends(require_hq_principal)) -> Principal:

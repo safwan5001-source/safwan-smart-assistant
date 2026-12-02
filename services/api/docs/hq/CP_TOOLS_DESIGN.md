@@ -105,7 +105,10 @@ owner-reviewed values; an approval stores them on the grant (or the owner's expl
 A request names concrete operations only (no `*`); `hq__*` tools are not grantable.
 
 Text scanning (`app/hq/dlp.py`), in this order, over reasons, titles, artifact and note content:
-0. `hq.dlp_gate()`: refuses (429) an agent over its refusal limit BEFORE anything is scanned or loaded;
+0. `hq.dlp_gate()`: refuses (429) an agent over its refusal limit BEFORE anything is scanned or loaded, and holds a per-agent advisory lock
+   until the request's transaction ends, so an agent's scans run one at a time; the refusal is committed by the API on a connection of its
+   own (`hq.dlp_refusal_record`) BEFORE the 422 is answered (the refused request itself rolls back). Parallel probes therefore cannot all
+   pass the gate: 14 parallel probes get exactly 10 refusals and 4 x 429 (test);
 1. hidden characters: controls (except TAB/LF/CR), U+2028/9, surrogates, private use, every unassigned code point (Cn), the whole
    Default_Ignorable_Code_Point property, every other Cf character; ZWNJ / ZWJ only between two letters of a joining script;
 2. secrets (private keys, AWS/GitHub/Slack/Google/`sk-` keys, JWT, bearer headers, credential URLs, `password = ...` assignments);

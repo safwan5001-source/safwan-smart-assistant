@@ -58,8 +58,8 @@ def _err(status: int, code: str, **extra: Any):
 
 
 class DLPRefusal(HQError):
-    """A content refusal. `dlp_kind` (secret / leak / hidden) is NOT part of the response: the router records it for the owner and
-    counts it against the agent's refusal limit (hq.dlp_refusal_record) in its own transaction, because this request rolls back."""
+    """A content refusal. `dlp_kind` (secret / leak / hidden) is NOT part of the response; it was recorded for the owner and counted
+    against the agent's refusal limit (hq.dlp_refusal_record) on a separate connection before this was raised."""
 
     def __init__(self, code: str, kind: str, *, tenant: str | None, task: UUID | None = None) -> None:
         super().__init__(422, code, tenant=tenant, task=task)
@@ -109,9 +109,38 @@ def _sql_error(exc: psycopg.Error, *, tenant: str | None, task: UUID | None, wha
     return None
 
 
-def dlp_check(conn: psycopg.Connection, p: Principal, tenant: str, fields: dict[str, str], *, task: UUID | None = None) -> None:
-    """Rate gate (BEFORE any scanning), hidden characters, secrets, then the knowledge-import leak detector. A secret and a leak give
-    the SAME response (422 content_refused, no findings); the kind is recorded for the owner by the router. Nothing is stored."""
+def _record_refusal(p: Principal, route: str, kind: str, tenant: str | None) -> None:
+    """Commit the refusal on a connection of its own BEFORE answering: the refused request rolls back, and the next scan of the same
+    agent (serialised by hq.dlp_gate's lock until this request's transaction ends) must already see it. Fails closed (503)."""
+    from fastapi import HTTPException
+
+    from ..config import get_settings
+    from ..db.connection import DatabaseUnavailable, connect_runtime
+    from .db import hq_transaction
+
+    settings = get_settings()
+    try:
+        conn = connect_runtime(settings.database_url, production=settings.is_production, application_name="safwan-hq")
+    except DatabaseUnavailable:
+        raise HTTPException(status_code=503, detail={"code": "hq_db_unavailable"}) from None
+    try:
+        with hq_transaction(conn, p):
+            conn.execute("SELECT hq.dlp_refusal_record(%s, %s, %s)", (route, kind, tenant))
+    except psycopg.Error:
+        raise HTTPException(status_code=503, detail={"code": "hq_db_error"}) from None
+    finally:
+        conn.close()
+
+
+def _refuse(p: Principal, route: str, code: str, kind: str, tenant: str | None, task: UUID | None) -> DLPRefusal:
+    _record_refusal(p, route, kind, tenant)
+    return DLPRefusal(code, kind, tenant=tenant, task=task)
+
+
+def dlp_check(conn: psycopg.Connection, p: Principal, tenant: str, fields: dict[str, str], *, route: str, task: UUID | None = None) -> None:
+    """Rate gate (BEFORE any scanning; it also serialises this agent's scans), hidden characters, secrets, then the knowledge-import
+    leak detector. A secret and a leak give the SAME response (422 content_refused, no findings); the kind is recorded for the owner
+    and counted against the agent's refusal limit before the answer leaves. Nothing is stored."""
     try:
         with conn.transaction():
             conn.execute("SELECT hq.dlp_gate()")
@@ -120,12 +149,12 @@ def dlp_check(conn: psycopg.Connection, p: Principal, tenant: str, fields: dict[
             raise _err(429, "content_refusal_rate_limited", tenant=tenant, task=task) from None
         raise
     if any(dlp.hidden_characters(v) for v in fields.values()):
-        raise DLPRefusal("hidden_characters_refused", "hidden", tenant=tenant, task=task)
+        raise _refuse(p, route, "hidden_characters_refused", "hidden", tenant, task)
     if any(dlp.secret_findings(v) for v in fields.values()):
-        raise DLPRefusal(CONTENT_REFUSED, "secret", tenant=tenant, task=task)
+        raise _refuse(p, route, CONTENT_REFUSED, "secret", tenant, task)
     reference = conn.execute("SELECT hq.dlp_reference()").fetchone()[0]
     if dlp.leak_findings_for(tenant, fields, reference):
-        raise DLPRefusal(CONTENT_REFUSED, "leak", tenant=tenant, task=task)
+        raise _refuse(p, route, CONTENT_REFUSED, "leak", tenant, task)
 
 
 def _mask_owner(row: dict, p: Principal) -> dict:
@@ -151,12 +180,12 @@ def request_grant(conn: psycopg.Connection, p: Principal, *, session_key: str | 
     if not 60 <= ttl_seconds <= GRANT_REQUEST_TTL_MAX:
         raise _err(422, "ttl_out_of_range", tenant=s.tenant, task=task)
     if dlp.hidden_characters(reason):
-        raise DLPRefusal("hidden_characters_refused", "hidden", tenant=s.tenant, task=task)
+        raise _refuse(p, "grant_request", "hidden_characters_refused", "hidden", s.tenant, task)
     text = dlp.clean_line(reason)
     if not 1 <= len(text) <= REASON_MAX:
         raise _err(422, "reason_length", tenant=s.tenant, task=task)
     require_tenant(conn, s.tenant, "draft")
-    dlp_check(conn, p, s.tenant, {"reason": text}, task=task)
+    dlp_check(conn, p, s.tenant, {"reason": text}, route="grant_request", task=task)
     digest = _sha(json.dumps({"tenant": s.tenant, "task": str(task), "ops": ops, "reason": text, "ttl": ttl_seconds}, sort_keys=True,
                              separators=(",", ":"), ensure_ascii=False))     # the TASK is part of the request: one key never spans two tasks
     try:
@@ -302,7 +331,7 @@ def put_artifact(conn: psycopg.Connection, p: Principal, *, session_key: str | N
         except (ValueError, RecursionError):
             raise _err(422, "artifact_invalid_json", tenant=s.tenant, task=task) from None
     require_tenant(conn, s.tenant, "draft" if p.gateway == "TD-A" else "read")
-    dlp_check(conn, p, s.tenant, {"content": content}, task=task)
+    dlp_check(conn, p, s.tenant, {"content": content}, route="artifact_put", task=task)
     sha = _sha(raw)
     try:
         with conn.transaction():
@@ -358,13 +387,13 @@ def put_note(conn: psycopg.Connection, p: Principal, *, session_key: str | None,
     s = _bound_scope(conn, p, session_key)
     task = s.task_uuid
     if dlp.hidden_characters(title):
-        raise DLPRefusal("hidden_characters_refused", "hidden", tenant=s.tenant, task=task)
+        raise _refuse(p, "note_put", "hidden_characters_refused", "hidden", s.tenant, task)
     title_n = dlp.clean_line(title)
     if not 1 <= len(title_n) <= 120:
         raise _err(422, "title_length", tenant=s.tenant, task=task)
     raw = _utf8(content, tenant=s.tenant, task=task, limit=NOTE_MAX_BYTES)
     require_tenant(conn, s.tenant, "draft" if p.gateway == "TD-A" else "read")
-    dlp_check(conn, p, s.tenant, {"title": title_n, "content": content}, task=task)
+    dlp_check(conn, p, s.tenant, {"title": title_n, "content": content}, route="note_put", task=task)
     sha = _sha(raw)
     try:
         with conn.transaction():

@@ -144,8 +144,8 @@ ON CONFLICT (name) DO NOTHING;
 -- ── DLP refusals: the throttle and the owner's view of probing ─────────────────────────────────────────────────────────
 -- The scan (app/hq/dlp.py) answers every content refusal with ONE generic code, so the response does not say whether a name belongs
 -- to another tenant. What remains is the yes / no of "stored or refused", so refusals are COUNTED: hq.dlp_gate() runs BEFORE the scan
--- and refuses (429) an agent with too many secret / leak refusals; hq.dlp_refusal_record() is written by the API in its own
--- transaction (the refused request itself rolls back) and raises an owner alert when leak refusals pile up. The kind (secret / leak /
+-- and refuses (429) an agent with too many secret / leak refusals; hq.dlp_refusal_record() is written by the API on its own
+-- connection BEFORE the refusal is answered (the refused request itself rolls back) and raises an owner alert when leak refusals pile up. The kind (secret / leak /
 -- hidden) is visible to the owner only.
 CREATE TABLE hq.dlp_refusals (
   refusal_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -171,6 +171,9 @@ BEGIN
   IF NOT hq.is_gateway_agent() THEN
     RAISE EXCEPTION 'only gateway agents write scanned content' USING ERRCODE = 'insufficient_privilege';
   END IF;
+  -- held until the end of the caller's transaction: one scan per agent at a time, and the refusal of the previous scan has been
+  -- committed (by the API, on its own connection, before it answers) when the next gate counts. Parallel probes cannot all pass.
+  PERFORM pg_catalog.pg_advisory_xact_lock(726202422, pg_catalog.hashtext(v_agent));
   v_hour := coalesce((SELECT l.value FROM hq.limits l WHERE l.name = 'dlp_refusals_per_agent_per_hour'), 10);
   v_day  := coalesce((SELECT l.value FROM hq.limits l WHERE l.name = 'dlp_refusals_per_agent_per_day'), 25);
   IF (SELECT pg_catalog.count(*) FROM hq.dlp_refusals r WHERE r.agent_id = v_agent AND r.kind IN ('secret', 'leak')
