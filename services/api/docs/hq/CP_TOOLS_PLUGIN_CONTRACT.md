@@ -5,6 +5,68 @@ For the engine plugin (`plugins/basht-hq/lib/cp-tools.mjs`, client `vendor/hq-cp
 Every call is `POST /internal/v1/hq<path>` signed as the gateway principal exactly like the existing tools
 (`request('POST', path, body, { agent })`; the agent is the HOST's `toolContext.agentId`, never model text).
 
+## CHANGES FOR THE PLUGIN, ROUND 5 (owner decisions on top-level tasks and explicit shares; read this first)
+
+Migration 0018; design: `CP_TOOLS_DESIGN.md` section 14. Everything not listed here is unchanged.
+
+### R5-1. `hq__task_delegate` / `hq__task_create` (main): top-level tasks have their own caps
+
+No request field changes on `POST /tasks/delegate` or `POST /tasks`. Every task main creates is a "top-level" (main-rooted) task unless it
+is an owner-gated cross-tenant proposal (parent in another company) or its parent is a live task the OWNER created (revised after the
+round-5 review: before, only parentless tasks and their subtrees were).
+
+* **New field on EVERY task object** (every route that returns a task, including `task` in the `/tasks/delegate` reply): `origin`:
+  `"main_top_level"` (main created it without a parent), `"main_top_level_tree"` (created under such a task), or `null`.
+* **New errors** for a creation by main (HTTP status, `detail.code`, extra `detail` fields; the "applies to" column says which). Surface them to BASHT; never retry
+  a 4xx automatically; the suggested message is what the tool should tell the model:
+
+| status | `detail.code` | extra | when | message for BASHT |
+|---|---|---|---|---|
+| 409 | `parent_not_live` | - | `parent_task_id` (or, for a cross-tenant delegation, the parent in the other company) is still `proposed` (awaiting the owner; any caller), or, for a `work` task main creates, already done / failed / cancelled (the owner's follow-ups and the overseers' requests under a finished task are allowed) | "That parent task is not active (still awaiting the owner, or finished). Create the task under an active task, or without a parent." |
+| 409 | `idempotency_conflict` | - | `POST /tasks/delegate` only: the `idempotency_key` already names a task in this company that someone else (e.g. the owner) created; body exactly `{"detail": {"code": "idempotency_conflict"}}`. Nothing is attached to that task | "That idempotency key is already used by another task. Use a new key for a new delegation." |
+| 403 | `top_level_needs_write_access` | - | main has only read / draft access to the tenant | "You may create a task without a parent only in a company where you hold write access. Delegate under an existing task of that company, or ask the owner." |
+| 423 | `held` | `reasons`: list of `kill_switch_global` / `kill_switch_agent` / `kill_switch_tenant` / `oversight_hold` | EVERY task main creates (also under an owner's task and cross-tenant proposals): a kill switch or an oversight hold on main, on the tenant or on the parent task | "New top-level work for this company is on hold (kill switch / oversight hold). Do not retry; tell the owner." |
+| 409 | `open_top_level_cap` | `open_max` (int) | main already has `open_max` open top-level tasks in this tenant (0 = the owner revoked it) | "You already have the maximum number of open top-level tasks in this company. Finish or close some, or delegate under an existing task." |
+| 429 | `top_level_rate_limited` | `per_hour` (int) | `per_hour` top-level tasks created in this tenant in the last hour (0 = revoked) | "Hourly limit for new top-level tasks in this company reached; wait before creating more." |
+| 422 | `content_refused` | - | EVERY task main creates: title or brief failed the data-protection scan (secret, personal identifier, ANOTHER company's name, canary) | as for notes: "the text was refused by the data-protection scan; remove secrets, personal identifiers and other companies' names"; do not resend the same text |
+| 422 | `hidden_characters_refused` | - | EVERY task main creates: invisible / control characters in title or brief | "remove invisible characters" |
+| 429 | `content_refusal_rate_limited` | - | too many refused texts by main (shared with notes / artifacts / requests) | "too many refused writes, wait" |
+
+  The `extra` fields are present when the API refuses; in the rare case the database's own copy of the check refuses (a race between two
+  parallel calls) the same `code` comes without them, so treat them as optional.
+  `403 top_level_needs_write_access`, `409 open_top_level_cap` and `429 top_level_rate_limited` apply to top-level tasks only; the hourly
+  cap counts every top-level task created in the last hour, also ones cancelled since. The existing `429 delegation_rate_limited` (all tasks
+  main creates, 20 / hour) is unchanged and checked first (after `parent_not_live`). Owner-gated cross-tenant delegations and tasks under a
+  live owner-created parent are NOT top-level: `delegation_rate_limited`, `held` and the content checks apply, not the caps.
+  An exact replay (same idempotency key and request) is never refused by any of these: it returns the existing task (`created: false`).
+* Plugin risk table / local guard: keep `hq__task_delegate` / `hq__task_create` `main`-only; the CP is authoritative. Optional client-side
+  courtesy: do not loop on 409 / 429 / 423.
+* Owner-only routes (BFF, not plugin tools): `POST /tasks/top-level-caps {scope: "<tenant>"|"*", open_max: 0..1000, per_hour: 0..1000}`
+  -> `{scope, open_max, per_hour}`; `POST /tasks/top-level-caps/list {}` -> `{caps: [{scope, open_max, per_hour, updated_by, updated_at}],
+  usage: [{tenant_id, open, last_hour, open_max, per_hour}]}`. main / agents: `403 owner_only`.
+
+### R5-2. `hq__note_put` / `hq__artifact_put`: optional explicit share
+
+* **New optional request parameter `share_task_id`** (UUID string) on `POST /notes/put` and `POST /artifacts/put`. Omit it (or send nothing)
+  for the default: the row stays isolated in the writer's task chain exactly as before (siblings cannot read it). Send it ONLY when the
+  agent explicitly asks to share, with the id of its OWN task or of an ANCESTOR task (normally the parent: `share_task_id = <parent task id>`
+  makes the row readable by every task under that parent, e.g. sibling specialists). Tool schema suggestion: add an optional
+  `share_with_task_id` / `share_task_id` argument described as "optional: id of your own task or one of its parent tasks; the note becomes
+  readable by every task under it; leave empty to keep the note private to your task chain". The plugin passes the model's value through
+  as `share_task_id`; it must NOT derive or default it (never fill it from the parent automatically).
+* It is part of the idempotent request: include it in the idempotency-key derivation (`canon([... , params])` already covers it if it is a
+  tool parameter). Same key with a different (or missing) `share_task_id` -> `409 idempotency_key_reused_with_different_request`.
+* **New error `404 share_task_not_found`** (body exactly `{"detail": {"code": "share_task_not_found"}}`): the id is not the writer's own
+  task or an ancestor in the same company and trust domain (a sibling, a child, another tree, another company, an overseer's task, an id
+  that does not exist: all the same answer). Nothing is stored. Message for the model: "You can share only with your own task or one of its
+  parent tasks." A malformed id is `422` (FastAPI list `detail`).
+* **New reply field** on every note and artifact object: `share_task_id` (UUID string or `null`): in the put replies (`note`, `artifact`),
+  in `POST /notes/list` items, in `POST /artifacts/get` (`artifact`) and in `POST /artifacts/list` items.
+* Reads: no request change. `POST /notes/list` may now also return notes written by a SIBLING (or any task under a shared ancestor) when the
+  writer shared them explicitly; `POST /artifacts/get` / `/artifacts/list` with `task_id = <sibling task>` return the versions the sibling
+  shared (a share is per version: the newest version the caller may see is returned / listed; others stay `404 artifact_not_found` / absent).
+  Everything is still reference data: wrap with `REFERENCE_NOTICE` as before.
+
 ## CHANGES FOR THE PLUGIN, ROUND 4 (independent security review of round 3; read this first)
 
 1. **Session key format of dispatcher wake-ups changed.** Was `hook:hq:<first 20 hex of the task id>` (derivable). Now
@@ -170,14 +232,14 @@ The owner decides through `POST /grants/requests/decide` (BFF only): `{request_i
 `POST /artifacts/put`
 ```json
 { "session_key": "hook:hq:abc123", "filename": "vat-q3-summary.md", "media_type": "text/markdown",
-  "content": "# VAT Q3\n...", "idempotency_key": "ar-<40 hex>" }
+  "content": "# VAT Q3\n...", "idempotency_key": "ar-<40 hex>", "share_task_id": "<uuid, optional (round 5)>" }
 ```
 `filename`: `^[a-z0-9][a-z0-9._-]{0,99}$`, no `..`, and its extension must match `media_type`: `text/plain` `.txt`, `text/markdown` `.md`,
 `text/csv` `.csv`, `application/json` `.json` (must parse). `content`: UTF-8 text, 1 byte..262144 BYTES (not characters), stored
 byte-exact; no HTML / images / binaries.
 
 200 -> `{ "created": true|false, "artifact": { "artifact_id", "tenant_id", "task_id", "filename", "version": 1.., "media_type", "size_bytes",
-"sha256", "agent_id", "gateway", "created_at" } }` (no content in the reply; `sha256` is the digest of the bytes sent: compare it).
+"sha256", "agent_id", "gateway", "share_task_id", "created_at" } }` (no content in the reply; `sha256` is the digest of the bytes sent: compare it).
 Each new key creates `version + 1` of `(task, filename)`; versions are immutable.
 
 Errors: 403 `agents_only`, `main_has_no_task_session`, `session_binding_required`; 404 `session_not_bound`; 422 `media_type_not_allowed`,
@@ -195,10 +257,10 @@ Read back (the task's own assignee, bound session):
 `POST /notes/put`
 ```json
 { "session_key": "hook:hq:abc123", "title": "March bank file", "content": "arrives late; ask the bank on the 5th",
-  "idempotency_key": "nt-<40 hex>" }
+  "idempotency_key": "nt-<40 hex>", "share_task_id": "<uuid, optional (round 5)>" }
 ```
 `title` 1..120 chars after normalisation; `content` UTF-8, 1..16384 BYTES. 200 -> `{ "created": true|false, "note": { "note_id", "tenant_id",
-"task_id", "agent_id", "gateway", "title", "size_bytes", "sha256", "created_at" } }`. Notes are append-only (no edit / delete tool),
+"task_id", "agent_id", "gateway", "title", "size_bytes", "sha256", "share_task_id", "created_at" } }`. Notes are append-only (no edit / delete tool),
 belong to the task that wrote them, are readable by the tasks of the same parent / child chain bound to an agent in the SAME TRUST DOMAIN
 (never by every agent of the tenant, never across trees; overseer notes are never shown to TD-A agents and the other way round) and by the owner, and **never** become knowledge: promotion is only
 `hq__knowledge_propose` (owner approval).

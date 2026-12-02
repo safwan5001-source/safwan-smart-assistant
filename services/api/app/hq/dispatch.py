@@ -64,8 +64,11 @@ def delegate(conn: psycopg.Connection, p: Principal, *, tenant: str, title: str,
     # belongs to ANOTHER tenant makes this a cross-tenant delegation: the task is created PROPOSED for the owner (migrations_hq/0016) and
     # the dispatcher does not wake it until the owner accepts. Same-tenant parents, owner requests and parentless (top-level) delegations
     # keep working. EVERY task main creates or delegates counts against one hourly limit (store.main_creation_gate, called by
-    # create_task AFTER the idempotency lookup, so an exact replay at the limit returns the existing task). The gate stops an
-    # honest-but-careless main; a compromised main can still delegate without a parent (owner decision 11), only the limit brakes it.
+    # create_task AFTER the idempotency lookup, so an exact replay at the limit returns the existing task). Round 5 (owner decision 1):
+    # parentless delegation stays allowed; every task main creates needs no hold / kill switch and a clean DLP scan of title + brief, and a
+    # main-rooted one (anything but a cross-tenant proposal or work under a live owner-created parent) also WRITE access and room under
+    # the per-tenant open and hourly caps (hq.top_level_caps); a parent must be live (409 parent_not_live). The database enforces all of
+    # it except DLP (migrations_hq/0018).
     cross: tuple[str, UUID] | None = None
     create_parent = parent_task_id
     if not p.is_owner and parent_task_id is not None:
@@ -81,8 +84,21 @@ def delegate(conn: psycopg.Connection, p: Principal, *, tenant: str, title: str,
         # without a parent, or ask the owner.
         raise _err(422, "cross_tenant_audit_request_not_allowed", tenant=tenant)
     r = create_task(conn, p, tenant=tenant, title=title, idempotency_key=idempotency_key, assignee=assignee,
-                    parent_task_id=create_parent, kind=kind, cross_tenant_origin=cross)
+                    parent_task_id=create_parent, kind=kind, cross_tenant_origin=cross, texts={"title": title, "brief": brief},
+                    via="delegate")
     task = r["task"]
+    if not r["created"] and task["created_by"] != p.short_ref:
+        # (third review) a replay that lands on a task the caller did not create (e.g. main reusing the owner's key) never attaches a
+        # dispatch / brief to it: the key belongs to someone else's request
+        raise _err(409, "idempotency_conflict", tenant=tenant)
+    if (not r["created"] and not p.is_owner
+            and _one(conn, "SELECT 1 AS x FROM hq.task_dispatches WHERE tenant_id = %s AND task_id = %s",
+                           (tenant, task["task_id"])) is None):
+        # (Codex, PR #78) the key names main's own task (e.g. made with POST /tasks) that has no dispatch yet: this "replay" attaches a NEW
+        # brief, so it gets the same DLP scan as a fresh delegation BEFORE the dispatch row exists (create_task scanned nothing on the
+        # replay). A genuine replay (dispatch already there, same brief) attaches nothing and stays unscanned.
+        from .cp_tools import dlp_check
+        dlp_check(conn, p, tenant, {"title": title, "brief": brief}, route="task_top_level" if task["origin"] else "task_main")
     conn.execute("INSERT INTO hq.task_dispatches (tenant_id, task_id, agent_id, brief, requested_by, kind, reason) VALUES (%s, %s, %s, %s, %s, %s, %s)"
                  " ON CONFLICT (tenant_id, task_id) DO NOTHING", (tenant, task["task_id"], assignee, brief.strip(), p.short_ref, kind,
                                                                   "awaiting_owner_acceptance" if task["owner_gate"] else None))
@@ -152,10 +168,14 @@ def dispatch_pending(conn: psycopg.Connection, p: Principal, *, limit: int = 20)
         require_owner(p)                                               # for a manual sweep from the app)
     # (round 4) a `proposed` task (an owner-gated cross-tenant delegation) is not even looked at: it would be re-marked every sweep and fill
     # the batch with no-ops. Its dispatch stays pending (reason awaiting_owner_acceptance from the delegation) and is picked up by the first
-    # sweep after the owner accepts it.
-    rows = _all(conn, "SELECT d.tenant_id, d.task_id, d.agent_id, d.brief, d.attempts, d.kind, t.title, t.state, t.assignee, a.trust_domain, a.readiness"
+    # sweep after the owner accepts it. (Round 5 review) the same for a task whose ANCESTOR chain holds a proposed task (since 0018 no task can
+    # be created under a proposed parent, so this is belt and braces); main's task under a finished (done / failed / cancelled) ancestor is
+    # never woken: its dispatch is blocked for good (`parent_not_live`). hq.task_chain_blocker, migrations_hq/0018.
+    rows = _all(conn, "SELECT d.tenant_id, d.task_id, d.agent_id, d.brief, d.attempts, d.kind, t.title, t.state, t.assignee, t.created_by,"
+                      " d.requested_by, a.trust_domain, a.readiness, hq.task_chain_blocker(d.tenant_id, d.task_id) AS chain"
                       " FROM hq.task_dispatches d JOIN hq.tasks t USING (tenant_id, task_id) JOIN hq.agents a ON a.agent_id = d.agent_id"
-                      " WHERE d.status = 'pending' AND t.state <> 'proposed' ORDER BY d.updated_at LIMIT %s FOR UPDATE OF d SKIP LOCKED", (limit,))
+                      " WHERE d.status = 'pending' AND t.state <> 'proposed' AND hq.task_chain_blocker(d.tenant_id, d.task_id) IN ('live', 'terminal')"
+                      " ORDER BY d.updated_at LIMIT %s FOR UPDATE OF d SKIP LOCKED", (limit,))
     out = []
     for r in rows:
         key = (r["tenant_id"], r["task_id"])
@@ -186,6 +206,13 @@ def _dispatch_one(conn, p, r, mark, audit, bind_session, preflight_reasons, quot
             return
         if r["state"] not in ("assigned", "in_progress"):
             mark("cancelled", f"task_{r['state']}")
+            return
+        # (round 5 review C6 + third review) the anchor ended: main's work under it, or a wake-up main asked for, is never woken
+        # kind `work` only, the creation rule's mirror: main's audit request (allowed under a finished task) is woken (Codex, PR #78)
+        if r.get("chain") == "terminal" and r.get("kind") == "work" and "agent:main" in (r.get("created_by"), r.get("requested_by")):
+            mark("blocked", "parent_not_live")                          # permanent: a finished task never comes back
+            audit(conn, p, "task.dispatch", "blocked", tenant=r["tenant_id"], task=r["task_id"],
+                  detail={"agent": r["agent_id"], "reason": "parent_not_live"})
             return
         if r["assignee"] != r["agent_id"]:                              # P3-R H3: reassigned after delegation
             mark("cancelled", "reassigned")

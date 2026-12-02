@@ -1176,6 +1176,27 @@ def hq_task_delegate(body: DelegateIn, p: Principal = Depends(require_hq_princip
                                                         parent_task_id=body.parent_task_id, kind=body.kind))
 
 
+class TopLevelCapsIn(_M):
+    scope: str = Field(pattern=r"^(\*|[a-z][a-z0-9-]{1,47})$")      # a tenant id, or "*" for every tenant without a row of its own
+    open_max: int = Field(ge=0, le=1000)                             # 0 = revoked
+    per_hour: int = Field(ge=0, le=1000)                             # 0 = revoked
+
+
+@router.post("/tasks/top-level-caps")
+def hq_top_level_caps_set(body: TopLevelCapsIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    """OWNER only (round 5, owner decision 1): caps on the top-level (main-rooted) tasks BASHT creates per tenant."""
+    return _run(p, lambda c, pp: store.set_top_level_caps(c, pp, scope=body.scope, open_max=body.open_max, per_hour=body.per_hour))
+
+
+class TopLevelCapsListIn(_M):
+    pass
+
+
+@router.post("/tasks/top-level-caps/list")
+def hq_top_level_caps_list(body: TopLevelCapsListIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, store.list_top_level_caps)
+
+
 class DispatchIn(_M):
     limit: int = Field(default=20, ge=1, le=100)
 
@@ -1327,13 +1348,14 @@ class ArtifactPutIn(_Bound):
     media_type: str = Field(min_length=1, max_length=60)
     content: str = Field(min_length=1, max_length=1_000_000)     # the byte cap (256 KiB) is checked in cp_tools: 413 content_too_large
     idempotency_key: str = Field(pattern=IDEMPOTENCY)
+    share_task_id: UUID | None = None      # round 5: explicit share with the subtree of the own task or an ancestor (default: isolated)
 
 
 @router.post("/artifacts/put")
 def hq_artifact_put(body: ArtifactPutIn, p: Principal = Depends(require_hq_principal)) -> dict:
     return _run(p, lambda c, pp: cp_tools_mod.put_artifact(c, pp, session_key=body.session_key, filename=body.filename,
                                                            media_type=body.media_type, content=body.content,
-                                                           idempotency_key=body.idempotency_key))
+                                                           idempotency_key=body.idempotency_key, share_task_id=body.share_task_id))
 
 
 class ArtifactGetIn(_Bound):
@@ -1365,12 +1387,13 @@ class NotePutIn(_Bound):
     title: str = Field(min_length=1, max_length=300)
     content: str = Field(min_length=1, max_length=200_000)       # the byte cap (16 KiB) is checked in cp_tools: 413 content_too_large
     idempotency_key: str = Field(pattern=IDEMPOTENCY)
+    share_task_id: UUID | None = None      # round 5: explicit share with the subtree of the own task or an ancestor (default: isolated)
 
 
 @router.post("/notes/put")
 def hq_note_put(body: NotePutIn, p: Principal = Depends(require_hq_principal)) -> dict:
     return _run(p, lambda c, pp: cp_tools_mod.put_note(c, pp, session_key=body.session_key, title=body.title, content=body.content,
-                                                       idempotency_key=body.idempotency_key))
+                                                       idempotency_key=body.idempotency_key, share_task_id=body.share_task_id))
 
 
 class NoteListIn(_Bound):

@@ -1,15 +1,18 @@
 # CP tools: grant requests, artifacts, notes, oversight read-only access
 
-Status: implemented on branch `claude/cp-tools-artifacts-grants` (HQ migrations 0013..0017; revised after the independent review
+Status: implemented on branch `claude/cp-tools-artifacts-grants` (HQ migrations 0013..0018; revised after the independent review
 `BASHT_HQ_Lab/p5/reviews/cp_tools_review_opus.json`, all 13 findings addressed, section 11, after the owner decisions of 2026-12-02,
 section 12: audit-task binding for oversight reads, task-tree scope, cross-tenant delegation gate, no capability on unenforced caps, and after
-the independent security review of round 3, section 13). Not deployed, nothing active by default.
+the independent security review of round 3, section 13, and after the owner decisions of round 5, section 14: main's top-level tasks with
+independent caps (replaces open decision 11) and explicit note / artifact shares (replaces open decision 3)). Not deployed, nothing active by default.
 
 **Reset note (lab / staging only):** 0013 and 0014 were revised IN PLACE in round 4 (this branch is unmerged and nothing of the HQ track is
 deployed). A database that applied the earlier text of 0013 / 0014 from this branch must be reset (drop the HQ track with
 `python -m app.hq.migrate rollback --confirm-drop-hq` and re-apply); it would otherwise keep the old functions while recording the versions as applied.
+Likewise 0018 was revised IN PLACE after the independent review of round 5 (section 14 A; never applied outside the lab): reset the same way.
 Code: `app/hq/cp_tools.py`, `app/hq/oversight_read.py`, `app/hq/dlp.py`, routes at the end of `app/hq/router.py`.
-Wire formats for the plugin: `CP_TOOLS_PLUGIN_CONTRACT.md`. Tests: `tests/test_hq_cp_tools.py`, `tests/test_hq_oversight_read.py`.
+Wire formats for the plugin: `CP_TOOLS_PLUGIN_CONTRACT.md`. Tests: `tests/test_hq_cp_tools.py`, `tests/test_hq_oversight_read.py`,
+`tests/test_hq_cross_tenant_delegation.py`, `tests/test_hq_round5_owner_decisions.py`.
 
 All routes live under `/internal/v1/hq`, are signed like every HQ route (owner = BFF signature, gateways = their HMAC keys) and are
 mounted only when `HQ_CONTROL_PLANE_ENABLED` is truthy (404 otherwise, tested). The tables start empty; no migration seeds a grant,
@@ -43,13 +46,15 @@ a request or a note. The only seeds are rate-limit / quota rows in `hq.limits` a
 | 0016 | `hq.tasks.owner_gate` / `origin_tenant_id` / `origin_task_id` + guard trigger: cross-tenant delegations are `proposed` and owner-accepted only (section 12 C); limit row `delegations_without_parent_per_main_per_hour` (renamed by 0017) | | |
 | 0017 | `hq.task_dispatches.wake_nonce` (random, per dispatch; not readable by the runtime role, nor is `session_key`: column privileges), `hq.dispatch_key_of` / `hq.dispatch_session_key` (dispatcher / owner only), trigger `session_bindings_dispatcher_guard` (a dispatcher binding needs the dispatch's own key and a task that is not `proposed`), the `woken` guard on the nonce key, `hq.operation_caps_unenforced` + trigger `grants_caps_gate` on `hq.grants`, limit row renamed `main_task_creations_per_hour` (section 13) | | |
 | 0015 | `hq.oversight_can_see()` loses its `all_tenants` branch; table `hq.oversight_scopes` and `POST /oversight/scope` are dropped | | |
+| 0018 | (1) `hq.tasks.origin` (`main_top_level` / `main_top_level_tree`, computed, immutable), `hq.top_level_caps` (per tenant or `*`: `open_max`, `per_hour`; seeded `*` 10 / 5), `hq.top_level_caps_of`, `hq.set_top_level_caps` (owner only), `hq.main_creation_held` (internal), triggers `tasks_main_creation_guard` (BEFORE INSERT / UPDATE) and `tasks_main_creation_digest` (AFTER INSERT) on `hq.tasks`, `hq.task_chain_blocker` (owner / dispatcher); (2) `share_task_id` on `hq.notes` / `hq.artifacts` (FK to the task, append-only), `hq.share_target_valid`, `hq.task_scope_visible(tenant, task, share)`, policies `notes_read` / `artifacts_read` replaced, new signatures `hq.note_put(..., p_share)` / `hq.artifact_put(..., p_share)` (the 0013 signatures lose EXECUTE) (section 14) | `hq.top_level_caps`: `hq.set_top_level_caps` only (runtime role: SELECT) | caps: the owner; main (`*` and tenants it may read) |
 
-Migration notes: own sequence in `migrations_hq` (0013..0017; 0013/0014 were reworked IN PLACE for the review, the round-3 owner decisions and again in round 4 (section 13) because they were never applied anywhere outside the lab: see the reset note at the top), same style as 0001..0012 (plain CREATE, version-tracked, hardened
+Migration notes: own sequence in `migrations_hq` (0013..0018; 0013/0014 were reworked IN PLACE for the review, the round-3 owner decisions and again in round 4 (section 13) because they were never applied anywhere outside the lab: see the reset note at the top), same style as 0001..0012 (plain CREATE, version-tracked, hardened
 definers, `REVOKE ... FROM PUBLIC` then explicit `GRANT EXECUTE`). Rollback: the runner offers only the whole-track drop
 (`python -m app.hq.migrate rollback --confirm-drop-hq`, forward-fix policy). Each file also carries a `ROLLBACK-BEGIN/END` block
 (manual forward-fix aid for the owner role: drops its tables/functions/limits rows and its `schema_migrations` row; 0015's block restores the
-0003 `all_tenants` table, policies and function so 0014/0013 can be rolled back after it); 0017's block restores 0012's `task_dispatches_update_guard` and the column-wide SELECT grant); the test
-`test_manual_rollback_blocks_work_and_leave_the_rest_of_hq_intact` runs the five blocks in reverse order (0017, 0016, 0015, 0014, 0013) and re-applies the migrations.
+0003 `all_tenants` table, policies and function so 0014/0013 can be rolled back after it); 0017's block restores 0012's `task_dispatches_update_guard` and the column-wide SELECT grant; 0018's block restores 0013's `notes_read` / `artifacts_read`
+policies verbatim and re-grants the 0013 put signatures); the test
+`test_manual_rollback_blocks_work_and_leave_the_rest_of_hq_intact` runs the six blocks in reverse order (0018, 0017, 0016, 0015, 0014, 0013) and re-applies the migrations.
 
 ## 3. Routes
 
@@ -58,9 +63,10 @@ definers, `REVOKE ... FROM PUBLIC` then explicit `GRANT EXECUTE`). Rollback: the
 | `POST /grants/requests` | bound TD-A task agent (not main, not overseers) | create a PENDING request (or replay by idempotency key) |
 | `POST /grants/requests/list` | owner: all (filters); the agent: own requests of its bound task | status of requests; expiry swept + audited on every look |
 | `POST /grants/requests/decide` | owner | `approve` (optionally narrower `operations`, shorter `ttl_seconds`, explicit `caps`, `note`; default caps = the vocabulary's) or `deny` |
-| `POST /artifacts/put` | bound agent (TD-A task agent, or an overseer in its own audit task) | new immutable version of `(task, filename)` |
+| `POST /artifacts/put` | bound agent (TD-A task agent, or an overseer in its own audit task) | new immutable version of `(task, filename)`; optional `share_task_id` (section 14 B) |
 | `POST /artifacts/get`, `/artifacts/list` | the agent bound to the writing task or to a task of its parent / child chain (section 12 B); owner (names tenant + task) | read back (content + `reference_data: true`), or metadata |
-| `POST /notes/put` | bound agent (TD-A or overseer) | append a note |
+| `POST /notes/put` | bound agent (TD-A or overseer) | append a note; optional `share_task_id` (section 14 B) |
+| `POST /tasks/top-level-caps`, `/tasks/top-level-caps/list` | owner | set (0 = revoke) / read the caps on main's top-level tasks per tenant, with current usage (section 14 A) |
 | `POST /notes/list` | bound agent (own task + its parent / child chain, same trust domain); owner (names tenant; optional `gateway`, `task_id`) | newest first, paged |
 | `POST /oversight/read-grants` | owner | issue a grant |
 | `POST /oversight/read-grants/list` | owner: all; an overseer: its own grants that cover the tenant of its bound audit task (section 13) | grants + use counts |
@@ -109,6 +115,7 @@ Where the matrix says "decide": hq.grant_requests UPDATE is also owner-only in R
 | artifact | filename `^[a-z0-9][a-z0-9._-]{0,99}$`, no `..`, extension must equal the media type (`text/plain .txt`, `text/markdown .md`, `text/csv .csv`, `application/json .json`; JSON must parse); <= 256 KiB UTF-8 bytes; <= 100 versions per file, <= 100 files per task, `artifact_task_bytes_max` (8 MiB) per task; 60 puts / agent / hour. No path exists: content is a column |
 | note | title <= 120 chars, content <= 16 KiB; 60 / agent / hour; quotas count ONLY the 90-day served window: `notes_per_tenant_gateway_max` 5000 per (tenant, trust domain) and `notes_per_agent_tenant_max` 1000 per (agent, tenant), counted under advisory locks (exact under concurrency); agents read the newest 90 days only (owner sees all); max 50 per page |
 | content refusals | `dlp_refusals_per_agent_per_hour` 10 and `dlp_refusals_per_agent_per_day` 25 secret / leak refusals, checked BEFORE the scan (429 `content_refusal_rate_limited`); `dlp_leak_alert_per_agent_per_day` 3 leak refusals raise a `dlp.leak_alert` audit event flagged `notify_owner` |
+| main's top-level tasks (0018) | per tenant: `open_max` open main-rooted tasks (default 10) and `per_hour` (default 5), `hq.top_level_caps` (owner route `POST /tasks/top-level-caps`, 0 = revoked); global `main_task_creations_per_hour` 20; WRITE access; DLP on title + brief of every task main creates (API only); hourly caps count every task created in the hour, cancelled ones included (section 14 A) |
 | oversight read | per call: grant `max_rows` (<= 200), a larger `limit` is REFUSED; per grant life: `max_total_rows` and `max_calls`; per grant 10 / min and 200 / h; per grantee (all its grants together) 20 / min and 400 / h; data window <= 90 days, grant <= 30 days |
 
 Grant vocabulary (`hq.grantable_operations`, enforced by `hq.operation_grantable` / `hq.operation_enabled` inside `hq.grant_request_create` AND by the router):
@@ -168,7 +175,7 @@ Versioning is serialised per (task, filename) by an advisory lock plus a UNIQUE 
 | agent self-approves a grant | decide is owner-only in API, RLS, trigger; request can only name vocabulary operations (checked in SQL too) | none |
 | agent widens an approved grant | approval = subset of operations, ttl <= requested, task-scoped (`task_ids=[task]`), default caps from the vocabulary; a normal owner grant | owner can still approve a risky op: the UI must show reason + operations + caps; caps are stored, enforcement is the broker's |
 | request spam / owner fatigue | 10/h per agent, 5/h per (agent, tenant), 5 pending, 24 h expiry; `notify_owner` audit flag | |
-| prompt injection via stored text (artifact, note, reason, audit detail) | reads carry `reference_data: true` + notice; notes and artifacts are scoped to the task tree (never the whole tenant) and partitioned by trust domain | agents of one task chain read each other's notes (intended; plugin must wrap as reference data); the owner UI must render reasons/notes as text |
+| prompt injection via stored text (artifact, note, reason, audit detail) | reads carry `reference_data: true` + notice; notes and artifacts are scoped to the task tree (never the whole tenant) and partitioned by trust domain; siblings only through an explicit share by the writer (section 14 B) | agents of one task chain read each other's notes, and a subtree reads what a writer explicitly shared with it (intended; plugin must wrap as reference data); the owner UI must render reasons/notes as text |
 | **existence oracle: "is this name another tenant's?" through the refusal** | one generic `content_refused` for secrets AND leaks (byte-identical), no findings; refusals counted per agent BEFORE the scan (10/h, 25/day, then 429 even for clean writes); owner alert after 3 leak refusals / day; `dlp_reference` is loaded only after the gate | the stored / refused yes-no remains, throttled to <= 25 bits per agent per day and visible to the owner (`/dlp/refusals/list`); a compromised agent can still probe slowly |
 | hidden / split tokens (ZWJ, ZWNJ, tag block, Cn, full-width, homoglyphs) | the whole default-ignorable property and Cn refused; ZWJ/ZWNJ only between joining-script letters; scans also run on a detection view (NFKC, marks and ignorables removed, Arabic / digit / homoglyph folding) | encodings the folding does not know (e.g. base64, rot13, leetspeak, reversed text) are not caught: heuristic by nature; personal-id shapes also block legitimate customer phone numbers |
 | tampering with stored evidence | append-only triggers, no UPDATE/DELETE/TRUNCATE grant, sha256 CHECK, audit event carries the hash | a DB superuser can disable triggers or set `session_replication_role = replica` (the tests do, to move clocks); chain anchoring covers the audit trail |
@@ -181,7 +188,7 @@ Versioning is serialised per (task, filename) by an advisory lock plus a UNIQUE 
 | existence oracle through a tenant the caller typed | list routes ignore the typed tenant for attribution and answer a foreign real tenant and an invented one byte-identically | |
 | audit chain flooding by refusals | pre-existing: every 403 writes an audit row | not addressed here |
 | a stolen overseer key used from outside an audit session | every read and the grants list need `session_key` of a LIVE audit-task binding (re-checked and locked in SQL), tested: no key, unknown key, other agent's key, ordinary task, finished task, unbound -> nothing | an attacker who also controls the overseer's wake-up session (the gateway host) is the overseer |
-| BASHT delegating across tenants on its own | a parent of another tenant makes the task `proposed` + owner-gated (0016, DB trigger); the dispatcher neither wakes nor binds it (0017 trigger), a binding to a proposed task is not live; every task main creates or delegates counts against one hourly limit | the gate stops an HONEST-BUT-CARELESS main, not a compromised one: a parentless delegation to any tenant main can write to is still allowed (audited `top_level`); the hourly limit is the only brake (owner decision 11) |
+| BASHT delegating across tenants on its own | a parent of another tenant makes the task `proposed` + owner-gated (0016, DB trigger); the dispatcher neither wakes nor binds it (0017 trigger), a binding to a proposed task is not live; every task main creates or delegates counts against one hourly limit; since round 5 a parentless (main-rooted) task additionally needs WRITE access, no hold / kill switch, room under per-tenant OPEN and hourly caps (owner-set, 0 = revoked), a clean DLP scan of title + brief (API only), and is flagged `origin` + audited `notify_owner` (0018 triggers, section 14 A); a parent must be live (no child of an unaccepted proposal or a finished task) | a compromised main can still create up to the caps in tenants where it holds write access (and up to the global counter under live owner-created parents); the owner sees each main-rooted one (digest) and can revoke per tenant at once; raw SQL as the runtime role skips DLP only |
 | a capability on caps nothing enforces | `caps_enforced = false` on every vocabulary row: not requestable, not approvable, and since 0017 not grantable through `POST /grants` either (owner or main; DB trigger), and an older grant on such an operation is dead in `check_grant` / preflight | none: operations outside the vocabulary (plain tool allowances) stay grantable by design |
 | `hq.oversight_scopes.all_tenants` (0003) | REMOVED by 0015 (table, route, function branch) | none: owner decision 2026-12-02 |
 
@@ -189,7 +196,7 @@ Versioning is serialised per (task, filename) by an advisory lock plus a UNIQUE 
 
 1. `main` can neither write nor read artifacts / notes (it has no task session) and cannot request grants (it uses `POST /grants`).
 2. Overseers may write artifacts and notes in their own audit tasks; their notes live in a TD-B partition invisible to TD-A agents, and TD-A notes are invisible to them.
-3. Notes / artifacts are shared along the PARENT / CHILD CHAIN (ancestors and descendants), not between siblings: confirm that two children of one parent must not see each other's notes (a parent can read both).
+3. **DECIDED (round 5, section 14 B):** notes / artifacts stay ISOLATED BY DEFAULT along the parent / child chain (siblings excluded; a parent reads both). Sharing is possible only EXPLICITLY: the writer names `share_task_id` (its own task or an ancestor, same tenant, same trust domain) and the row becomes visible to that task's whole subtree; never across trees, tenants or trust domains.
 4. Personal-identifier shapes (Saudi mobile, labelled national id) are refused in artifacts and notes by the shared detector (as `content_refused`); company identifiers (VAT, IBAN) are allowed in the tenant's own text.
 5. ~~The audit task an overseer reads from may belong to any tenant it can read.~~ Changed in round 4 (section 13): the audit task must belong to one of the grant's tenants, so a live audit task of one tenant opens only the grants that cover it; the grant still fixes WHAT may be read. The defaults (`max_total_rows` 1000, `max_calls` 50 when the owner omits them) bound the volume.
 6. `include_detail` is opt-in per call and only if the grant allows it; the default grant should not.
@@ -197,7 +204,7 @@ Versioning is serialised per (task, filename) by an advisory lock plus a UNIQUE 
 8. Refusal throttle values (10/h, 25/day, alert at 3 leaks) and per-grantee read limits are defaults in `hq.limits`.
 9. Retention: notes served for 90 days (quotas count that window only), no purge path; artifacts kept indefinitely.
 10. `all_tenants` removal (done, 0015): the rollback block restores it, seeded OFF.
-11. Cross-tenant delegation (section 12 C): what counts as "cross-tenant" is defined by `parent_task_id`; a parentless delegation by BASHT to any tenant it can write to stays allowed (audited). Since round 4 EVERY task main creates or delegates (any tenant, with or without parent, `POST /tasks` included) counts against one limit, 20 per hour. This gate stops an honest-but-careless main, NOT a compromised one: the limit is the only brake on parentless delegation. Still OPEN: confirm, or decide that main may not delegate without a parent at all (not decided here).
+11. **DECIDED (round 5, section 14 A):** BASHT (`main`) may create top-level tasks WITHOUT a parent task, within its approved permissions, and the hourly limit is NOT the only control. A main-rooted task (no parent, or under a main-rooted parent) needs WRITE access to the tenant, no hold / kill switch on main or the tenant, room under a per-tenant cap on OPEN main-rooted tasks (default 10) and a per-tenant hourly cap (default 5) in addition to the global 20 / hour, passes the DLP scan, is flagged `origin = 'main_top_level'` and audited `notify_owner`. After the round-5 review every task main creates is main-rooted unless it is a cross-tenant proposal or sits under a live owner-created parent, holds / kill switches and DLP bind every task main creates, and a parent must be live. The owner revokes per tenant (or for all, `*`) by setting the caps to 0. The database (0018 triggers) enforces everything except DLP, which only the API applies (section 14 A lists both sides). Cross-tenant delegation (section 12 C) is unchanged: a parent in another tenant still makes the task an owner-gated proposal.
 12. **REVERSED (round 4).** It said: `POST /grants` (owner) and main's own short grants are outside the vocabulary / `caps_enforced` gate. The owner's rule "no capability activated on stored-but-unenforced caps" wins: an operation that overlaps a vocabulary row with `caps_enforced = false` is not grantable at all, by the owner or by main, until its caps are enforced (0017 trigger `grants_caps_gate`, API 422 `operation_caps_not_enforced`), and `check_grant` / preflight treat such an operation as not granted even under an older grant. Operations outside the vocabulary (plain tool allowances) keep working through `POST /grants` as before.
 
 ## 11. Review findings (cp_tools_review_opus.json) and where each is fixed
@@ -266,8 +273,9 @@ BASHT (`main`) has no session binding, so its "context" is the `parent_task_id` 
   replay at the limit returns the existing task). Before, main could create an `assigned` anchor task in the target tenant with `POST /tasks`
   (unlimited) and delegate under it as a same-tenant parent: neither gated nor counted.
   **What this gate is and is not:** it stops an honest-but-careless main from moving work across tenants by accident; it does NOT stop a
-  compromised main, which can always delegate without a parent to any tenant it can write to. The rate limit is the only brake on
-  parentless delegation. Whether main may delegate without a parent at all is open owner decision 11 (not decided here).
+  compromised main, which can always delegate without a parent to any tenant it can write to. Round 5 (owner decision 1, section 14 A):
+  parentless delegation stays allowed, and it now has its own independent controls (write access, holds, per-tenant open and hourly caps,
+  DLP, owner digest, revocation), all but DLP enforced by the database as well (section 14 A says exactly which).
 Tests: `tests/test_hq_cross_tenant_delegation.py`.
 
 ### D. No capability on caps that nothing enforces
@@ -301,3 +309,153 @@ Session key format change (for the plugin / gateway): dispatcher-created session
 (logical form, 61 characters; stored by the gateway as `agent:<agent>:hook:hq:...`). It matches the plugin's accepted shapes
 (`HOOK_KEY_RE`, `HOOK_SESSION_RE`) unchanged; the plugin must never construct or derive a key, only forward `toolContext.sessionKey`.
 
+
+## 14. Owner decisions of round 5 (migration 0018)
+
+### A. BASHT may create top-level tasks; the hourly limit is not the only control (replaces open decision 11)
+
+Owner decision: "Allow BASHT (`main`) to create top-level tasks WITHOUT a parent task, within its approved permissions, and do NOT rely on
+the 20-tasks-per-hour limit as the only security control." Parentless delegation by main stays allowed with no owner gate (the round-3
+owner gate for a parent in ANOTHER tenant is unchanged). The minimal set of independent controls:
+
+**Which tasks.** A task main creates is MAIN-ROOTED unless it is an owner-gated cross-tenant proposal (section 12 C) or its parent is a
+LIVE task the OWNER created outside a main-rooted tree: without a parent `origin = 'main_top_level'`, under any other parent
+`origin = 'main_top_level_tree'` (a main-rooted anchor, an accepted cross-tenant proposal main created, a task a specialist created). This
+closes the anchor path of round 4 (a parentless anchor made with `POST /tasks` and the delegations under it all count) and, after the
+round-5 review, the proposal anchor (H1: a child of an unaccepted cross-tenant proposal had `origin` NULL and skipped every control).
+`origin` is computed by the trigger on every insert (a value sent by any caller, the owner included, is overwritten) and immutable
+afterwards (trigger, every role; no UPDATE grant). Work by other principals under a main-rooted parent inherits `main_top_level_tree`
+(not counted: the counters count `created_by = 'agent:main'` only).
+
+**Upgrade backfill** (Codex review of PR #78): on a database that already holds tasks, 0018 sets `origin` with the same rule BEFORE the
+immutable-origin guard exists (user triggers off for that one UPDATE): main's parentless non-proposal tasks become `main_top_level`, a child
+of a main-rooted task or a child main created under anything but an owner-created task outside a main-rooted tree becomes
+`main_top_level_tree`. Main's earlier tasks therefore count against the open and hourly caps from the first insert after the upgrade.
+
+**Live parents** (API and database; second review round C3 / C4 / C5): a `parent_task_id` (and the origin task of a cross-tenant
+proposal) that is `proposed` is refused for EVERY principal; one that is `done`, `failed` or `cancelled` is refused for MAIN's `work` only
+(409 `parent_not_live`; SQL: HQ409 `parent task not live`). An unaccepted proposal is no anchor for anybody; a finished task is no anchor
+for main's work (review H1 / M4). The owner's follow-ups under a finished task and the overseers' evidence / remediation requests under a
+failed one stay allowed. Main's `audit_request` under a finished owner task is allowed but main-rooted (the anchor is not live), so the
+caps apply. The trigger locks the parent (and the origin task) `FOR SHARE`, so an owner's cancel that is in flight is waited for and then
+seen (the FK alone takes KEY SHARE, which does not conflict with it); the API's earlier check only gives the clean code, the database is
+authoritative. For the origin task of a cross-tenant proposal the caller must be able to read its tenant and the task must exist; a
+missing, unreadable, proposed or finished origin task gets the same refusal (no oracle on another tenant). An exact replay of an existing
+key is answered with the existing task, never refused by this. The dispatcher (`hq.task_chain_blocker`, owner / dispatcher only) leaves
+pending any task with a `proposed` ancestor (belt and braces), and BLOCKS for good (dispatch status `blocked`, reason `parent_not_live`,
+audited `task.dispatch` / `blocked`) the pending dispatch of a `work` task MAIN created, or of any `work` task whose wake-up MAIN
+requested (`requested_by = 'agent:main'`), whose ancestor has finished (the mirror of the creation rule: main's audit request under a
+finished task is allowed and is woken). Third review: main can no longer attach a wake-up to a task it did not create:
+the `task_dispatches` insert policy (0010, narrowed in 0018) lets main insert only for a task with `created_by = 'agent:main'`, and
+`POST /tasks/delegate` answers a replay whose existing task the caller did not create (e.g. main reusing the owner's idempotency key)
+with 409 `idempotency_conflict`, attaching nothing. In short: the owner ending the anchor
+stops main's work under it before it is woken. (The task row itself is left as it is: the dispatcher has no task write; the owner cancels
+it if wanted. The owner's own work under a finished task is woken normally.)
+
+**Controls**, checked by the API (`store.main_creation_gate`, after the idempotency lookup) AND, except DLP, by the database (BEFORE INSERT
+trigger `hq.tasks_main_creation_guard`, which binds every INSERT through any route or raw SQL as the runtime role, under the same advisory
+lock as the API):
+
+| # | applies to | control | refusal |
+|---|---|---|---|
+| e | every task main creates | the global counter of round 4 (`main_task_creations_per_hour`, 20) | 429 `delegation_rate_limited` (SQL: HQ429) |
+| b | every task main creates (also a cross-tenant proposal and work under an owner's parent) | no active kill switch (`*`, `agent:main`, `tenant:<t>`) and no live oversight hold on main, on the tenant or on the PARENT task; the API reads `hq.preflight('main', tenant, parent)`, the database `hq.main_creation_held(tenant, parent)`: the same scope | 423 `held` with `reasons` (SQL: HQ423) |
+| a | main-rooted | main holds WRITE access to the target tenant (`draft` is enough only under a live owner-created parent, and for a cross-tenant proposal) | 403 `top_level_needs_write_access` (SQL: insufficient_privilege) |
+| c | main-rooted | fewer than `open_max` OPEN (not done / failed / cancelled) main-rooted tasks of main in the tenant | 409 `open_top_level_cap` with `open_max` (SQL: HQ409) |
+| d | main-rooted | fewer than `per_hour` main-rooted tasks of main created in the tenant in the last hour, WHATEVER their state now (cancelling a task frees the open cap, never the hourly one) | 429 `top_level_rate_limited` with `per_hour` (SQL: HQ429) |
+| f | every task main creates, API only | title (and the brief of a delegation) pass the CP's DLP scan: hidden characters, secrets, another tenant's names / markers, canaries, personal identifiers; refusals counted and throttled like every other agent write (`route = task_top_level` for a main-rooted task, `task_main` otherwise, in `hq.dlp_refusals`) | 422 `hidden_characters_refused` / `content_refused`, 429 `content_refusal_rate_limited` |
+| g | API | field sizes: title <= 300, brief <= 4000 (unchanged body models), idempotency key pattern | 422 |
+
+Order (API): replay, parent live, (e), (b), then for a main-rooted task (a), (c), (d), and (f) last. The database checks the same order
+without (f). **Integrity of the counted rows** (review H2 / H3), database only, every principal: `created_by` must be the inserting principal
+(`owner` / `agent:<id>`; otherwise insufficient_privilege `created_by must be the inserting principal`), and `created_at` / `updated_at`
+are set to the database clock at the insert (`clock_timestamp()`, also used for every one-hour window: neither a backdated value nor the
+start time of a long transaction can move a row out of the window). **READ COMMITTED only** (second round C1): every owner / agent
+insert into `hq.tasks` under REPEATABLE READ or SERIALIZABLE is refused (`task creation requires READ COMMITTED`, SQLSTATE 25000):
+there the guard's counts, holds and parent states would be read from the snapshot taken before main's advisory lock (six parallel
+inserts all passed a cap of 2; a kill switch turned on after the snapshot was not seen). The API always runs READ COMMITTED. **An exact replay** (same tenant + idempotency key) is never
+counted or refused: the API returns the existing task (`created: false`), the trigger lets `ON CONFLICT` answer. Caps live in
+`hq.top_level_caps` (`scope` = a tenant id or `*`; a tenant's own row wins; seeded `*` = 10 open, 5 per hour; NO row at all = 0, fail
+closed). Only the owner (every row) and main (`*` and tenants it may read) can read it; `hq.top_level_caps_of` is SECURITY INVOKER (the
+caller's read policy applies). The owner sets it through `POST /tasks/top-level-caps {scope, open_max, per_hour}` (definer
+`hq.set_top_level_caps`, owner principal only, audited `task.top_level_caps` with `revoked` when a cap is 0). **Revocation** = caps 0 for a
+tenant, or for `*`. `hq.main_creation_held` and the two trigger functions are not executable by the runtime role (review L6: the helper
+was an oracle on other tenants' kill switches and holds).
+
+**Owner visibility (no new channel).** EVERY task main creates writes exactly ONE audit event (actor `agent:main`, outcome `created`):
+`task.main_top_level` for a main-rooted task, `task.main_created` for the others (a cross-tenant proposal, work under a live owner-created
+task; second round C6). Detail: origin, `rooted`, parent, `owner_gate`, assignee, kind, `via`, `open` / `open_max`, `last_hour` /
+`per_hour` (the tenant's main-rooted counts after the insert), `main_per_hour` (the global limit; main's global count is NOT in the
+event, since each tenant's trail may be read by an overseer of that tenant alone; the owner reads main's per-tenant usage in the owner-only
+`POST /tasks/top-level-caps/list`), `notify_owner: true`. `via` is INFORMATIONAL ONLY: the API sets the transaction setting `hq.create_via` to `tasks` / `delegate`, any other insert says
+`sql`, and a raw-SQL caller can set the setting itself, so it proves nothing (C7). The event is written by the
+database's AFTER INSERT trigger `hq.tasks_main_creation_digest` in the same transaction, so a raw-SQL insert produces it too (review M5) and
+the API does not write its own. It sits next to the API's `task.create` / `task.delegate` (`top_level: true`) events: the same
+`notify_owner` flag the owner's digest already shows for cross-tenant delegations, grant requests and leak alerts.
+`POST /tasks/top-level-caps/list` gives the configured caps and, per tenant, main's current open and last-hour counts against the caps that
+apply. Task objects carry `origin` (null for everything else).
+
+**What the database enforces and what only the API does.** Database (binds raw SQL as the runtime role): live parent, `created_by`,
+`created_at`, `origin`, the global counter, holds / kill switches, write access, the open and hourly caps, and the digest event. API only:
+DLP (hidden characters, secrets, leak / canary / personal-identifier detection: a Python detector with per-tenant reference data, not
+reproducible robustly in PL/pgSQL), field sizes, and the cross-tenant routing of `parent_task_id`. A runtime-role connection that bypasses
+the API can therefore store un-scanned free text in a task title (and, as before round 5, in a `hq.task_dispatches` brief: main's
+runtime-role principal may insert one for a task of a tenant it may draft); it cannot exceed any cap, hide the creation from the owner's digest, or create while held.
+
+**Work under an owner's anchor (decided, C6).** Main's tasks under a LIVE task the owner created are not main-rooted: `draft` access is
+enough and the per-tenant open / hourly caps do NOT apply. They stay governed by the global hourly counter (20), holds / kill switches
+(main, tenant, the anchor itself), DLP, the live-anchor rule (the owner ending the anchor blocks their wake-ups) and the owner's digest
+(`task.main_created` for each). The owner created the anchor, so the work under it is the owner's context; the per-tenant caps govern what
+main starts on its own. Residual: within a live owner anchor main can add up to 20 tasks per hour (no standing cap), each visible in the
+digest.
+
+**What this is and is not.** The hourly counters bound the rate, the open cap bounds the standing amount of work main can put in a tenant
+without the owner, write access confines it to tenants the owner trusted main with, holds and kill switches stop it at once, DLP keeps other
+tenants' data out of the text (API), and every task main creates reaches the owner's digest. A compromised main can still create up to the
+caps in tenants it can write to, and up to the global counter under live owner-created parents; it cannot exceed them by any route (API,
+anchor, proposal anchor, finished owner task, forged creator, backdated row, replay, raw SQL as the runtime role). Not done: an owner
+approval for every top-level task (the decision explicitly allows them without a gate); DLP in the database (see above).
+Tests: `tests/test_hq_round5_owner_decisions.py` (decision 1 part: per-tenant caps, open cap freed by completion, anchor and children,
+replay at the cap via API and raw SQL, caps 0 revoke and owner-only caps, write access, holds and kill switches, DLP, the database copy
+of every check and the immutable `origin`; round-5 review regressions: children of an unaccepted proposal and of finished owner tasks
+refused, the dispatcher never wakes a task under a proposed parent, forged `created_by`, backdated `created_at`, holds and DLP under an
+owner's parent, a hold on the parent task, one digest event per row for API and raw SQL, cancelled tasks still count in the hourly cap,
+no helper oracle for other agents; second round: REPEATABLE READ / SERIALIZABLE refused (6 parallel RR inserts), `created_at` is the
+insert time, a concurrent cancel of the parent is waited for and seen, owners' follow-ups and overseers' requests under finished tasks,
+main's audit request under a finished owner task is capped, no origin-task oracle, `task.main_created` and blocked wake-ups under an ended
+owner anchor, the 0018 rollback block restores the 0017 schema exactly (pg_dump), the upgrade backfill).
+
+### B. Notes and artifacts: isolated by default, shared only explicitly (replaces open decision 3)
+
+Owner decision: "Notes between agents stay ISOLATED BY DEFAULT; sharing is possible only EXPLICITLY, within the scope of a shared task and
+the authorized permissions." The round-3 rule (section 12 B: writer, ancestors, descendants, same trust domain, owner; siblings excluded) is
+the default and is not widened.
+
+* `POST /notes/put` and `POST /artifacts/put` take an optional `share_task_id`. The writer must hold a live binding (as for every write);
+  the target must be the writer's OWN task or one of its ANCESTORS (`hq.task_chain`, same tenant by construction) and, if the target has an
+  assignee, that assignee must be in the writer's trust domain (`hq.share_target_valid`). A sibling, a child, another tree, another tenant's
+  task, a task across trust domains or an id that does not exist all answer the SAME `404 share_task_not_found` (byte-identical, no
+  existence oracle; the refusal is audited against the bound tenant only), checked in the API and again in the definer (HQ404).
+* A shared row is visible to every agent with a live binding to a task in the SUBTREE of the target (the target is in the reader's ancestor
+  chain), in the row's trust domain: e.g. siblings under a common parent share by writing with `share_task_id = <parent>`. Never across
+  trees, tenants or trust domains (the gateway filter of the policy is unchanged; a TD-B overseer under the same parent reads nothing of TD-A).
+* Enforced in RLS (`hq.task_scope_visible(tenant, task, share)`, which also re-asserts that the target is in the row's own chain) and in the
+  API (the PRESENTED session's task is the anchor, as in section 12 B). Out-of-scope reads are unchanged: `artifacts/get` 404
+  `artifact_not_found`, `artifacts/list` `[]`, `notes/list` omits them. A share is PER ROW: for artifacts, per version (an unshared newer
+  version stays private; the sibling's `get` without `version` returns the newest version it may see, `list` lists that one).
+  **Accepted minor leak (round-5 review L7):** versions are numbered per (task, filename) across shared and private rows, so the
+  `version` of a shared row tells a reader of the share how many versions of that filename existed before it (e.g. a sibling that sees
+  only `plan.md` version 4 learns that versions 1..3 exist and are private to it; it never learns their content, size, digest or later
+  versions, and a later private version is not revealed by anything the sibling can read). Numbering shared rows separately would change
+  the identity of `(task, filename, version)` used by `get` / the idempotency rules; not done. Writers who want no such hint share under
+  a fresh filename.
+* The target is stored on the row (`share_task_id`, FK to the task), immutable (append-only trigger for every role, no UPDATE grant),
+  part of the idempotency comparison (same key with another target = 409), recorded in the `note.put` / `artifact.put` audit event
+  (`detail.share_task`) and returned by every note / artifact object (`share_task_id`, null = not shared).
+* The 0013 signatures of `hq.note_put` / `hq.artifact_put` stay in the database but lose EXECUTE for the runtime role (the API calls the
+  0018 signatures with the share target last).
+
+Tests: `tests/test_hq_round5_owner_decisions.py` (decision 2 part: default isolation unchanged, share to the parent reaches the sibling and
+only the shared version, refusals byte-identical for sibling / other tree / other tenant / unknown id / child, trust domains, raw-SQL RLS
+with and without the parent binding, definer refusal, old signature not executable, immutability for the table owner, idempotency) and the
+rollback test (0018 down to 0013 and back).

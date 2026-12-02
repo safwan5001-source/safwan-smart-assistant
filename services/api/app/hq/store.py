@@ -220,7 +220,7 @@ def list_tenants(conn: psycopg.Connection) -> list[dict]:
 
 # ── tasks ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
 _TASK_COLS = ("tenant_id, task_id, project_id, title, kind, assignee, created_by, parent_task_id, idempotency_key, state,"
-              " owner_gate, origin_tenant_id, origin_task_id,"
+              " owner_gate, origin_tenant_id, origin_task_id, origin,"
               " effect_status, delegation_depth, due_at, created_at, updated_at")
 
 
@@ -232,9 +232,12 @@ def _event(conn: psycopg.Connection, p: Principal, tenant: str, task: UUID | str
 
 def create_task(conn: psycopg.Connection, p: Principal, *, tenant: str, title: str, idempotency_key: str,
                 assignee: str | None = None, parent_task_id: UUID | None = None, project_id: UUID | None = None,
-                due_at: datetime | None = None, kind: str = "work", cross_tenant_origin: tuple[str, UUID] | None = None) -> dict:
+                due_at: datetime | None = None, kind: str = "work", cross_tenant_origin: tuple[str, UUID] | None = None,
+                texts: dict[str, str] | None = None, via: str = "tasks") -> dict:
     """`cross_tenant_origin` = (tenant, task) of the context a delegation comes FROM when it belongs to ANOTHER tenant (migrations_hq/0016):
-    the task is then always created `proposed` with owner_gate = 'cross_tenant' and only the owner can accept it."""
+    the task is then always created `proposed` with owner_gate = 'cross_tenant' and only the owner can accept it.
+    `texts` = the free text of the request (title, and the brief of a delegation): scanned by the CP's DLP for every task main creates
+    (round 5, owner decision 1, after the round-5 review)."""
     if p.is_broker or p.is_dispatcher:
         raise HQError(403, "broker_route_forbidden" if p.is_broker else "dispatcher_route_forbidden", tenant=tenant)
     if p.is_overseer:
@@ -256,13 +259,34 @@ def create_task(conn: psycopg.Connection, p: Principal, *, tenant: str, title: s
         raise HQError(422, "unknown_assignee", tenant=tenant)
     coordinator = p.is_owner or (p.gateway == "TD-A" and p.agent_id == "main")
     state = ("assigned" if assignee else "queued") if coordinator and cross_tenant_origin is None else "proposed"
-    if parent_task_id is not None and _one(conn, "SELECT 1 AS x FROM hq.tasks WHERE tenant_id = %s AND task_id = %s"
-                                               " AND hq.agent_can_access(tenant_id, 'read')", (tenant, parent_task_id)) is None:
-        raise HQError(404, "parent_not_found", tenant=tenant)
+    parent = None
+    if parent_task_id is not None:
+        parent = _one(conn, "SELECT state, created_by, origin FROM hq.tasks WHERE tenant_id = %s AND task_id = %s"
+                            " AND hq.agent_can_access(tenant_id, 'read')", (tenant, parent_task_id))
+        if parent is None:
+            raise HQError(404, "parent_not_found", tenant=tenant)
+    # (round 5 review) the parent (or the context of a cross-tenant proposal) must not be `proposed` (an unaccepted proposal is no anchor
+    # for anybody), and for main's `work` not finished either (done / failed / cancelled); the owner's follow-ups and the overseers'
+    # requests under a finished task stay allowed. The database is authoritative (migrations_hq/0018: same rule, parent locked FOR SHARE);
+    # this early check only gives the clean code. An exact replay is answered below, never refused here.
+    is_main = not p.is_owner and p.is_gateway_agent and p.gateway == "TD-A" and p.agent_id == "main"
+    dead = DEAD_PARENT_STATES if is_main and kind == "work" else ("proposed",)
+    context_states = [parent["state"]] if parent else []
+    if cross_tenant_origin is not None:
+        ctx = _one(conn, "SELECT state FROM hq.tasks WHERE tenant_id = %s AND task_id = %s AND hq.agent_can_access(tenant_id, 'read')",
+                   cross_tenant_origin)
+        context_states.append(ctx["state"] if ctx else None)
+    if any(st in dead for st in context_states) and _one(
+            conn, "SELECT 1 AS x FROM hq.tasks WHERE tenant_id = %s AND idempotency_key = %s", (tenant, idempotency_key)) is None:
+        raise HQError(409, "parent_not_live", tenant=tenant)
+    rooted = False
     if not p.is_owner and p.gateway == "TD-A" and p.agent_id == "main":
-        main_creation_gate(conn, tenant=tenant, idempotency_key=idempotency_key)
+        rooted = main_creation_gate(conn, p, tenant=tenant, idempotency_key=idempotency_key, parent=parent,
+                                    gated=cross_tenant_origin is not None, texts=texts or {"title": title},
+                                    parent_task_id=parent_task_id)
     try:
         with conn.transaction():
+            conn.execute("SELECT set_config('hq.create_via', %s, true)", (via,))   # informational, for the database's digest event
             row = _one(conn, f"INSERT INTO hq.tasks (tenant_id, title, assignee, created_by, parent_task_id, idempotency_key, state,"
                              f" project_id, due_at, kind, owner_gate, origin_tenant_id, origin_task_id)"
                              f" VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
@@ -274,6 +298,11 @@ def create_task(conn: psycopg.Connection, p: Principal, *, tenant: str, title: s
         if "delegation depth" in str(exc):
             raise HQError(422, "delegation_depth_exceeded", tenant=tenant) from None
         raise
+    except psycopg.Error as exc:
+        mapped = _main_creation_sql_error(exc, tenant)       # the database's own copy of the gate (migrations_hq/0018 trigger)
+        if mapped is None:
+            raise
+        raise mapped from None
     if row is None:  # same key in this tenant: return the existing task, never a second one
         existing = _one(conn, f"SELECT {_TASK_COLS} FROM hq.tasks WHERE tenant_id = %s AND idempotency_key = %s"
                               " AND hq.agent_can_access(tenant_id, 'read')", (tenant, idempotency_key))
@@ -287,27 +316,105 @@ def create_task(conn: psycopg.Connection, p: Principal, *, tenant: str, title: s
     _event(conn, p, tenant, row["task_id"], "created", {"state": state})
     audit(conn, p, "task.create", "ok", tenant=tenant, task=row["task_id"],
           detail={"state": state, "depth": row["delegation_depth"], "kind": kind,
+                  **({"origin": row["origin"]} if row["origin"] else {}),
                   **({"cross_tenant_origin": {"tenant": cross_tenant_origin[0], "task": str(cross_tenant_origin[1])}} if cross_tenant_origin else {})})
+    # (round 5, owner decision 1) every main-rooted task is flagged for the owner with ONE `task.main_top_level` audit event
+    # (`notify_owner`, counts against the caps): written by the database's AFTER INSERT trigger (migrations_hq/0018
+    # hq.tasks_main_creation_digest), so raw SQL produces it too and the API never logs it twice
     return {"created": True, "task": row}
 
 
+DEAD_PARENT_STATES = ("proposed", "done", "failed", "cancelled")
 MAIN_TASK_LIMIT = "main_task_creations_per_hour"     # migrations_hq/0017 (renamed from 0016's delegations_without_parent_...)
 MAIN_TASK_LIMIT_DEFAULT = 20
 
 
-def main_creation_gate(conn: psycopg.Connection, *, tenant: str, idempotency_key: str) -> None:
+def main_creation_gate(conn: psycopg.Connection, p: Principal, *, tenant: str, idempotency_key: str, parent: dict | None = None,
+                       gated: bool = False, texts: dict[str, str] | None = None, parent_task_id: UUID | None = None) -> bool:
     """(C, round 4) ONE hourly counter for every task `main` creates: POST /tasks and POST /tasks/delegate, any tenant, with or without
-    a parent (an `assigned` anchor task created with POST /tasks and then used as a same-tenant parent is counted like everything else).
-    An exact replay of an existing key is NOT counted and never refused here: the idempotency path answers it with the existing task.
-    Serialised by an advisory lock, so parallel calls cannot all pass. This is the only brake on parentless delegation (owner decision 11):
-    it stops an honest-but-careless main, not a compromised one."""
+    a parent. An exact replay of an existing key is NOT counted and never refused here: the idempotency path answers it with the existing
+    task. Serialised by an advisory lock, so parallel calls cannot all pass.
+
+    (Round 5, owner decision 1, after the round-5 review) main MAY create top-level tasks, but the hourly counter is not the only brake.
+    For EVERY task main creates: the global counter (429 delegation_rate_limited), no kill switch / oversight hold on main, the tenant or the
+    parent task (423 held) and the CP's DLP scan of the free text (422 content_refused / hidden_characters_refused). A task is MAIN-ROOTED
+    unless it is an owner-gated cross-tenant proposal or its parent is a live task the OWNER created outside a main-rooted tree; for a
+    main-rooted creation also WRITE access to the tenant (403 top_level_needs_write_access), fewer than `open_max` open main-rooted tasks of
+    main in the tenant (409 open_top_level_cap) and fewer than `per_hour` created in the last hour, whatever their state now (429
+    top_level_rate_limited); caps from hq.top_level_caps (0 = revoked). The database enforces all of it except DLP (migrations_hq/0018
+    trigger hq.tasks_main_creation_guard, with the same hold scope: hq.main_creation_held). Returns whether the task is main-rooted."""
     conn.execute("SELECT pg_advisory_xact_lock(726202423)")
     if _one(conn, "SELECT 1 AS x FROM hq.tasks WHERE tenant_id = %s AND idempotency_key = %s", (tenant, idempotency_key)) is not None:
-        return
+        return False
     limit = (_one(conn, "SELECT value FROM hq.limits WHERE name = %s", (MAIN_TASK_LIMIT,)) or {"value": MAIN_TASK_LIMIT_DEFAULT})["value"]
-    used = _one(conn, "SELECT count(*) AS n FROM hq.tasks WHERE created_by = 'agent:main' AND created_at > now() - interval '1 hour'")["n"]
+    used = _one(conn, "SELECT count(*) AS n FROM hq.tasks WHERE created_by = 'agent:main' AND created_at > clock_timestamp() - interval '1 hour'")["n"]
     if used >= limit:
         raise HQError(429, "delegation_rate_limited", tenant=tenant)
+    stops = sorted(x for x in preflight_reasons(conn, p.agent_id, tenant, parent_task_id) if x.startswith(("oversight_hold", "kill_switch")))
+    if stops:
+        raise HQError(423, "held", tenant=tenant, reasons=stops)
+    rooted = not gated and (parent is None or not (parent["created_by"] == "owner" and parent["origin"] is None
+                                                   and parent["state"] not in DEAD_PARENT_STATES))
+    if rooted:
+        if not _tenant_access(conn, tenant, "write"):
+            raise HQError(403, "top_level_needs_write_access", tenant=tenant)
+        caps = _one(conn, "SELECT open_max, per_hour FROM hq.top_level_caps_of(%s)", (tenant,))
+        n = _main_rooted_counts(conn, tenant)
+        if n["open"] >= caps["open_max"]:
+            raise HQError(409, "open_top_level_cap", tenant=tenant, open_max=caps["open_max"])
+        if n["hour"] >= caps["per_hour"]:
+            raise HQError(429, "top_level_rate_limited", tenant=tenant, per_hour=caps["per_hour"])
+    from .cp_tools import dlp_check
+    dlp_check(conn, p, tenant, {k: v for k, v in (texts or {}).items() if v}, route="task_top_level" if rooted else "task_main")
+    return rooted
+
+
+def _main_rooted_counts(conn: psycopg.Connection, tenant: str) -> dict:
+    return _one(conn, "SELECT count(*) FILTER (WHERE state NOT IN ('done', 'failed', 'cancelled')) AS open,"
+                      " count(*) FILTER (WHERE created_at > clock_timestamp() - interval '1 hour') AS hour"
+                      " FROM hq.tasks WHERE tenant_id = %s AND created_by = 'agent:main' AND origin IS NOT NULL", (tenant,))
+
+
+def _main_creation_sql_error(exc: psycopg.Error, tenant: str) -> HQError | None:
+    """The trigger's refusals (they fire only when the API's checks were bypassed or raced) -> the API's codes."""
+    state, text = getattr(exc, "sqlstate", None), str(exc)
+    if state == "HQ429":
+        return HQError(429, "top_level_rate_limited" if "top-level" in text else "delegation_rate_limited", tenant=tenant)
+    if state == "HQ409" and "open top-level cap" in text:
+        return HQError(409, "open_top_level_cap", tenant=tenant)
+    if state == "HQ409" and "parent task not live" in text:
+        return HQError(409, "parent_not_live", tenant=tenant)
+    if state == "HQ423":
+        return HQError(423, "held", tenant=tenant)
+    if isinstance(exc, psycopg.errors.InsufficientPrivilege) and "write access" in text:
+        return HQError(403, "top_level_needs_write_access", tenant=tenant)
+    return None
+
+
+TOP_LEVEL_SCOPE_RE = re.compile(r"^(\*|[a-z][a-z0-9-]{1,47})$")
+
+
+def set_top_level_caps(conn: psycopg.Connection, p: Principal, *, scope: str, open_max: int, per_hour: int) -> dict:
+    """OWNER only: the caps on main's top-level (main-rooted) tasks for one tenant or '*' (every tenant without a row). 0 / 0 revokes."""
+    require_owner(p)
+    if not TOP_LEVEL_SCOPE_RE.fullmatch(scope) or not (0 <= open_max <= 1000 and 0 <= per_hour <= 1000):
+        raise HQError(422, "top_level_caps_invalid")
+    conn.execute("SELECT hq.set_top_level_caps(%s, %s, %s)", (scope, open_max, per_hour))
+    audit(conn, p, "task.top_level_caps", "set", tenant=None if scope == "*" else scope,
+          detail={"scope": scope, "open_max": open_max, "per_hour": per_hour, "revoked": open_max == 0 or per_hour == 0})
+    return {"scope": scope, "open_max": open_max, "per_hour": per_hour}
+
+
+def list_top_level_caps(conn: psycopg.Connection, p: Principal) -> dict:
+    """OWNER only: the configured caps and, per tenant, main's open / last-hour main-rooted tasks against the caps that apply."""
+    require_owner(p)
+    caps = _all(conn, "SELECT scope, open_max, per_hour, updated_by, updated_at FROM hq.top_level_caps ORDER BY scope")
+    usage = _all(conn, "SELECT x.tenant_id, x.open, x.hour AS last_hour, c.open_max, c.per_hour FROM ("
+                       " SELECT tenant_id, count(*) FILTER (WHERE state NOT IN ('done', 'failed', 'cancelled')) AS open,"
+                       "        count(*) FILTER (WHERE created_at > clock_timestamp() - interval '1 hour') AS hour"
+                       " FROM hq.tasks WHERE created_by = 'agent:main' AND origin IS NOT NULL GROUP BY tenant_id) x"
+                       " CROSS JOIN LATERAL hq.top_level_caps_of(x.tenant_id) c ORDER BY x.tenant_id")
+    return {"caps": caps, "usage": usage}
 
 
 def get_task(conn: psycopg.Connection, p: Principal, tenant: str, task_id: UUID) -> dict:
