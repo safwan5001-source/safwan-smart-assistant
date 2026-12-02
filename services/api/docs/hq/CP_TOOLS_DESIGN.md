@@ -343,7 +343,11 @@ authoritative. For the origin task of a cross-tenant proposal the caller must be
 missing, unreadable, proposed or finished origin task gets the same refusal (no oracle on another tenant). An exact replay of an existing
 key is answered with the existing task, never refused by this. The dispatcher (`hq.task_chain_blocker`, owner / dispatcher only) leaves
 pending any task with a `proposed` ancestor (belt and braces), and BLOCKS for good (dispatch status `blocked`, reason `parent_not_live`,
-audited `task.dispatch` / `blocked`) the pending dispatch of a task MAIN created whose ancestor has finished: the owner ending the anchor
+audited `task.dispatch` / `blocked`) the pending dispatch of a task MAIN created, or of any task whose wake-up MAIN requested
+(`requested_by = 'agent:main'`), whose ancestor has finished. Third review: main can no longer attach a wake-up to a task it did not create:
+the `task_dispatches` insert policy (0010, narrowed in 0018) lets main insert only for a task with `created_by = 'agent:main'`, and
+`POST /tasks/delegate` answers a replay whose existing task the caller did not create (e.g. main reusing the owner's idempotency key)
+with 409 `idempotency_conflict`, attaching nothing. In short: the owner ending the anchor
 stops main's work under it before it is woken. (The task row itself is left as it is: the dispatcher has no task write; the owner cancels
 it if wanted. The owner's own work under a finished task is woken normally.)
 
@@ -380,8 +384,9 @@ was an oracle on other tenants' kill switches and holds).
 **Owner visibility (no new channel).** EVERY task main creates writes exactly ONE audit event (actor `agent:main`, outcome `created`):
 `task.main_top_level` for a main-rooted task, `task.main_created` for the others (a cross-tenant proposal, work under a live owner-created
 task; second round C6). Detail: origin, `rooted`, parent, `owner_gate`, assignee, kind, `via`, `open` / `open_max`, `last_hour` /
-`per_hour` (the tenant's main-rooted counts after the insert), `main_last_hour` / `main_per_hour` (the global counter), `notify_owner:
-true`. `via` is INFORMATIONAL ONLY: the API sets the transaction setting `hq.create_via` to `tasks` / `delegate`, any other insert says
+`per_hour` (the tenant's main-rooted counts after the insert), `main_per_hour` (the global limit; main's global count is NOT in the
+event, since each tenant's trail may be read by an overseer of that tenant alone; the owner reads main's per-tenant usage in the owner-only
+`POST /tasks/top-level-caps/list`), `notify_owner: true`. `via` is INFORMATIONAL ONLY: the API sets the transaction setting `hq.create_via` to `tasks` / `delegate`, any other insert says
 `sql`, and a raw-SQL caller can set the setting itself, so it proves nothing (C7). The event is written by the
 database's AFTER INSERT trigger `hq.tasks_main_creation_digest` in the same transaction, so a raw-SQL insert produces it too (review M5) and
 the API does not write its own. It sits next to the API's `task.create` / `task.delegate` (`top_level: true`) events: the same

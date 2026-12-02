@@ -571,8 +571,7 @@ def test_mains_work_under_an_owner_anchor_is_digested_and_dies_with_the_anchor(h
     assert {k["origin"] for k in kids} == {None}
     ev = owner_sql.execute("SELECT task_id::text, detail FROM hq.audit_events WHERE action = 'task.main_created' ORDER BY seq").fetchall()
     assert [e[0] for e in ev] == [k["task_id"] for k in kids]
-    assert [(e[1]["rooted"], e[1]["main_last_hour"], e[1]["main_per_hour"], e[1]["notify_owner"]) for e in ev] == \
-        [(False, i, 20, True) for i in (1, 2, 3)]
+    assert [(e[1]["rooted"], e[1]["main_per_hour"], e[1]["notify_owner"], "main_last_hour" in e[1]) for e in ev] == [(False, 20, True, False)] * 3
     ok(hq.owner(f"{P}/tasks/transition", {"tenant_id": "beta", "task_id": anchor["task_id"], "to_state": "cancelled"}))
     owner_kid = ok(hq.owner(f"{P}/tasks/delegate", {"tenant_id": "beta", "title": "owner follow-up", "assignee": "rawaj", "brief": "b",
                                                     "idempotency_key": "own-fu-anchor-1", "parent_task_id": anchor["task_id"]}))["task"]
@@ -581,6 +580,63 @@ def test_mains_work_under_an_owner_anchor_is_digested_and_dies_with_the_anchor(h
     assert {by_task[k["task_id"]] for k in kids} == {("blocked", "parent_not_live")}
     assert by_task[owner_kid["task_id"]] == ("woken", None) and len(sent) == 1
     assert owner_sql.execute("SELECT count(*) FROM hq.audit_events WHERE action = 'task.dispatch' AND outcome = 'blocked'").fetchone()[0] == 3
+
+
+def _hooks(monkeypatch):
+    from app.hq import dispatch
+    sent = []
+    monkeypatch.setattr(dispatch, "SENDER", lambda url, token, body: (sent.append(body) or (200, "")))
+    monkeypatch.setenv("HQ_HOOKS_URL_TDA", "http://127.0.0.1:9/hooks/agent")
+    monkeypatch.setenv("HQ_HOOKS_TOKEN_TDA", "lab-hooks-token-0123456789abcdef")
+    return sent
+
+
+def _owner_child_under_cancelled_anchor(hq, key):
+    a = new_task(hq, tenant="alpha", assignee="mizan", title="anchor")
+    t = ok(hq.owner(f"{P}/tasks", {"tenant_id": "alpha", "title": "owner child", "assignee": "mizan", "idempotency_key": key,
+                                   "parent_task_id": a["task_id"]}))["task"]
+    ok(hq.owner(f"{P}/tasks/transition", {"tenant_id": "alpha", "task_id": a["task_id"], "to_state": "cancelled"}))
+    return a, t
+
+
+def test_main_cannot_attach_a_wake_up_to_a_task_it_did_not_create(hq, owner_sql, hq_db, monkeypatch):
+    """Third review: main inserted a dispatch (its own brief) for an OWNER-created task under a cancelled anchor, by raw SQL or by replaying
+    the owner's idempotency key through /tasks/delegate, and the dispatcher woke it (it only blocked tasks main had created)."""
+    sent = _hooks(monkeypatch)
+    seed(hq)
+    a, t = _owner_child_under_cancelled_anchor(hq, "own-ch-r3-0001")
+    # (c) the insert policy: main requests a wake-up only for a task main created
+    with as_principal(hq_db.runtime_dsn, agent_principal("main")) as c, pytest.raises(psycopg.errors.InsufficientPrivilege):
+        c.execute("INSERT INTO hq.task_dispatches (tenant_id, task_id, agent_id, brief, requested_by, kind) VALUES"
+                  " ('alpha', %s, 'mizan', 'do X now', 'agent:main', 'work')", (t["task_id"],))
+    # (b) a replay of someone else's key attaches nothing
+    r = hq.agent("main", f"{P}/tasks/delegate", {"tenant_id": "alpha", "title": "owner child", "assignee": "mizan", "brief": "main's brief",
+                                                 "idempotency_key": "own-ch-r3-0001", "parent_task_id": a["task_id"]}, auto_session=False)
+    assert r.status_code == 409 and r.json() == {"detail": {"code": "idempotency_conflict"}}
+    assert owner_sql.execute("SELECT count(*) FROM hq.task_dispatches WHERE task_id = %s", (t["task_id"],)).fetchone()[0] == 0
+    # main's own delegation and its exact replay still work; the owner still dispatches its own tasks
+    body = {"tenant_id": "alpha", "title": "mine", "assignee": "mizan", "brief": "b", "idempotency_key": "dlg-r3-own-0001"}
+    first = ok(hq.agent("main", f"{P}/tasks/delegate", body, auto_session=False))
+    assert ok(hq.agent("main", f"{P}/tasks/delegate", body, auto_session=False))["task"]["task_id"] == first["task"]["task_id"]
+    ok(hq.owner(f"{P}/tasks/delegate", {**body, "idempotency_key": "own-dlg-r3-0001"}))
+    # (a) a dispatch main requested (planted as before the policy) under a finished anchor is blocked, even on the owner's task
+    owner_sql.execute("INSERT INTO hq.task_dispatches (tenant_id, task_id, agent_id, brief, requested_by, kind) VALUES"
+                      " ('alpha', %s, 'mizan', 'do X now', 'agent:main', 'work')", (t["task_id"],))
+    res = ok(hq.dispatcher(f"{P}/tasks/dispatch", {"limit": 20}))
+    by_task = {x["task_id"]: (x["status"], x["reason"]) for x in res["results"]}
+    assert by_task[t["task_id"]] == ("blocked", "parent_not_live")
+    assert all(b["sessionKey"] and t["task_id"].replace("-", "")[:20] not in b["sessionKey"] for b in sent)
+
+
+def test_the_digest_carries_no_count_of_other_tenants(hq, hq_db):
+    """Third review: `main_last_hour` (main's creations in ALL tenants) sat in each tenant's trail, readable by an overseer of that tenant."""
+    seed(hq)
+    ok(dlg(hq, "alpha", "mizan"))
+    ok(dlg(hq, "beta", "rawaj"))
+    with as_principal(hq_db.runtime_dsn, agent_principal("miyar")) as c:
+        rows = c.execute("SELECT tenant_id, detail FROM hq.audit_events WHERE action LIKE 'task.main_%%' ORDER BY seq").fetchall()
+    assert [r[0] for r in rows] == ["alpha", "beta"] and all("main_last_hour" not in r[1] for r in rows)
+    assert [r[1]["last_hour"] for r in rows] == [1, 1]                                          # per-tenant numbers stay
 
 
 def test_the_0018_rollback_block_restores_the_0017_schema(tmp_path):

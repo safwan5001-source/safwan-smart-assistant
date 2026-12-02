@@ -87,6 +87,10 @@ def delegate(conn: psycopg.Connection, p: Principal, *, tenant: str, title: str,
                     parent_task_id=create_parent, kind=kind, cross_tenant_origin=cross, texts={"title": title, "brief": brief},
                     via="delegate")
     task = r["task"]
+    if not r["created"] and task["created_by"] != p.short_ref:
+        # (third review) a replay that lands on a task the caller did not create (e.g. main reusing the owner's key) never attaches a
+        # dispatch / brief to it: the key belongs to someone else's request
+        raise _err(409, "idempotency_conflict", tenant=tenant)
     conn.execute("INSERT INTO hq.task_dispatches (tenant_id, task_id, agent_id, brief, requested_by, kind, reason) VALUES (%s, %s, %s, %s, %s, %s, %s)"
                  " ON CONFLICT (tenant_id, task_id) DO NOTHING", (tenant, task["task_id"], assignee, brief.strip(), p.short_ref, kind,
                                                                   "awaiting_owner_acceptance" if task["owner_gate"] else None))
@@ -160,7 +164,7 @@ def dispatch_pending(conn: psycopg.Connection, p: Principal, *, limit: int = 20)
     # be created under a proposed parent, so this is belt and braces); main's task under a finished (done / failed / cancelled) ancestor is
     # never woken: its dispatch is blocked for good (`parent_not_live`). hq.task_chain_blocker, migrations_hq/0018.
     rows = _all(conn, "SELECT d.tenant_id, d.task_id, d.agent_id, d.brief, d.attempts, d.kind, t.title, t.state, t.assignee, t.created_by,"
-                      " a.trust_domain, a.readiness, hq.task_chain_blocker(d.tenant_id, d.task_id) AS chain"
+                      " d.requested_by, a.trust_domain, a.readiness, hq.task_chain_blocker(d.tenant_id, d.task_id) AS chain"
                       " FROM hq.task_dispatches d JOIN hq.tasks t USING (tenant_id, task_id) JOIN hq.agents a ON a.agent_id = d.agent_id"
                       " WHERE d.status = 'pending' AND t.state <> 'proposed' AND hq.task_chain_blocker(d.tenant_id, d.task_id) IN ('live', 'terminal')"
                       " ORDER BY d.updated_at LIMIT %s FOR UPDATE OF d SKIP LOCKED", (limit,))
@@ -195,7 +199,8 @@ def _dispatch_one(conn, p, r, mark, audit, bind_session, preflight_reasons, quot
         if r["state"] not in ("assigned", "in_progress"):
             mark("cancelled", f"task_{r['state']}")
             return
-        if r.get("chain") == "terminal" and r.get("created_by") == "agent:main":   # (round 5 review C6) the anchor main worked under ended
+        # (round 5 review C6 + third review) the anchor ended: main's work under it, or a wake-up main asked for, is never woken
+        if r.get("chain") == "terminal" and "agent:main" in (r.get("created_by"), r.get("requested_by")):
             mark("blocked", "parent_not_live")                          # permanent: a finished task never comes back
             audit(conn, p, "task.dispatch", "blocked", tenant=r["tenant_id"], task=r["task_id"],
                   detail={"agent": r["agent_id"], "reason": "parent_not_live"})

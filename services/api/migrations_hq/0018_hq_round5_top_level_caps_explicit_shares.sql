@@ -36,6 +36,10 @@
 --   GRANT EXECUTE ON FUNCTION hq.artifact_put(text, uuid, text, text, text, text, text), hq.note_put(text, uuid, text, text, text, text) TO safwan_app;
 --   ALTER TABLE hq.notes DROP COLUMN IF EXISTS share_task_id;
 --   ALTER TABLE hq.artifacts DROP COLUMN IF EXISTS share_task_id;
+--   DROP POLICY IF EXISTS task_dispatches_insert ON hq.task_dispatches;
+--   CREATE POLICY task_dispatches_insert ON hq.task_dispatches FOR INSERT TO safwan_app
+--     WITH CHECK (NOT hq.is_broker() AND (hq.is_owner() OR (hq.current_agent() = 'main' AND hq.current_gateway() = 'TD-A'
+--                 AND requested_by = 'agent:main' AND hq.agent_can_access(tenant_id, 'draft'))));
 --   DROP FUNCTION IF EXISTS hq.task_chain_blocker(text, uuid);
 --   DROP TRIGGER IF EXISTS tasks_main_creation_digest ON hq.tasks;
 --   DROP FUNCTION IF EXISTS hq.tasks_main_creation_digest();
@@ -234,8 +238,9 @@ CREATE TRIGGER tasks_main_creation_guard BEFORE INSERT OR UPDATE ON hq.tasks FOR
 
 -- the owner's digest entry for EVERY task main creates, whatever the route (API or raw SQL), one audit event per inserted row
 -- (notify_owner): `task.main_top_level` for a main-rooted task, `task.main_created` for the others (a cross-tenant proposal, work under a
--- live owner-created task), with `rooted`, the tenant's main-rooted counts against its caps and main's global last-hour count against
--- its limit. A replay inserts nothing and writes nothing. `via` is informational only: the API sets hq.create_via ('tasks' / 'delegate')
+-- live owner-created task), with `rooted` and the tenant's main-rooted counts against its caps. Nothing about other tenants: the event
+-- sits in this tenant's audit trail, which an overseer of this tenant alone may read (main's global count is in the owner-only caps list).
+-- A replay inserts nothing and writes nothing. `via` is informational only: the API sets hq.create_via ('tasks' / 'delegate')
 -- for its own inserts, any other insert says 'sql', and a raw-SQL caller can set the setting itself (it proves nothing).
 CREATE FUNCTION hq.tasks_main_creation_digest() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
@@ -244,7 +249,6 @@ DECLARE
   v_caps  record;
   v_open  bigint;
   v_hour  bigint;
-  v_glob  bigint;
   v_limit integer := coalesce((SELECT l.value FROM hq.limits l WHERE l.name = 'main_task_creations_per_hour'), 20);
   v_via   text := pg_catalog.current_setting('hq.create_via', true);
 BEGIN
@@ -256,15 +260,13 @@ BEGIN
          pg_catalog.count(*) FILTER (WHERE t.created_at > pg_catalog.clock_timestamp() - interval '1 hour')
     INTO v_open, v_hour
     FROM hq.tasks t WHERE t.tenant_id = NEW.tenant_id AND t.created_by = 'agent:main' AND t.origin IS NOT NULL;
-  SELECT pg_catalog.count(*) INTO v_glob FROM hq.tasks t
-   WHERE t.created_by = 'agent:main' AND t.created_at > pg_catalog.clock_timestamp() - interval '1 hour';
   PERFORM hq.audit_append('agent:main', 'TD-A', 'main', NEW.tenant_id, NEW.task_id,
                           CASE WHEN NEW.origin IS NOT NULL THEN 'task.main_top_level' ELSE 'task.main_created' END, NULL, NULL, 'created', NULL,
                           pg_catalog.jsonb_build_object('origin', NEW.origin, 'rooted', NEW.origin IS NOT NULL, 'parent', NEW.parent_task_id,
                                                         'owner_gate', NEW.owner_gate, 'assignee', NEW.assignee, 'kind', NEW.kind,
                                                         'via', CASE WHEN v_via IN ('tasks', 'delegate') THEN v_via ELSE 'sql' END,
                                                         'open', v_open, 'open_max', v_caps.open_max, 'last_hour', v_hour,
-                                                        'per_hour', v_caps.per_hour, 'main_last_hour', v_glob, 'main_per_hour', v_limit,
+                                                        'per_hour', v_caps.per_hour, 'main_per_hour', v_limit,
                                                         'notify_owner', true));
   RETURN NULL;
 END
@@ -287,6 +289,15 @@ AS $$
     SELECT CASE WHEN bool_or(up.state = 'proposed') THEN 'proposed'
                 WHEN bool_or(up.state IN ('done', 'failed', 'cancelled')) THEN 'terminal' ELSE 'live' END FROM up) END
 $$;
+
+-- 0010's dispatch insert policy, narrowed (third review): main requests a wake-up only for a task MAIN created (a delegation's own
+-- task); a dispatch row on the owner's (or anyone else's) task is the owner's to make. The owner's path is unchanged.
+DROP POLICY task_dispatches_insert ON hq.task_dispatches;
+CREATE POLICY task_dispatches_insert ON hq.task_dispatches FOR INSERT TO safwan_app
+  WITH CHECK (NOT hq.is_broker() AND (hq.is_owner() OR (hq.current_agent() = 'main' AND hq.current_gateway() = 'TD-A'
+              AND requested_by = 'agent:main' AND hq.agent_can_access(tenant_id, 'draft')
+              AND EXISTS (SELECT 1 FROM hq.tasks t WHERE t.tenant_id = task_dispatches.tenant_id AND t.task_id = task_dispatches.task_id
+                             AND t.created_by = 'agent:main'))));
 
 -- ══ (2) explicit shares of notes and artifacts ═══════════════════════════════════════════════════════════════════════════
 ALTER TABLE hq.notes ADD COLUMN share_task_id uuid;
