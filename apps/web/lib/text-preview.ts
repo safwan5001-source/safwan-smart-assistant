@@ -3,21 +3,36 @@ export const PREVIEW_BYTES = 256 * 1024;
 export const PREVIEW_ROWS = 200;
 const MAX_COLS = 50;
 
-/** Reads at most `max` bytes of a stream (then cancels it) and decodes them as UTF-8 (a character cut at the edge is dropped). */
+/** Decodes the bytes of a text file by what they are: UTF-16 with a BOM, valid UTF-8 (the usual case), else Windows-1256 (the Arabic 8-bit text
+ *  the upload accepts and the engine transcodes). A character cut at the end (`cut`) is dropped, never shown as a replacement. */
+export function decodeTextBytes(bytes: Uint8Array, cut: boolean): string {
+  let enc = "utf-8";
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) enc = "utf-16le";
+  else if (bytes[0] === 0xfe && bytes[1] === 0xff) enc = "utf-16be";
+  else {
+    try { new TextDecoder("utf-8", { fatal: true }).decode(bytes, { stream: cut }); } catch { enc = "windows-1256"; }
+  }
+  let text: string;
+  try { text = new TextDecoder(enc, { fatal: false }).decode(bytes, { stream: cut }); } catch { text = new TextDecoder("utf-8").decode(bytes, { stream: cut }); }
+  return text.replace(/^﻿/, "");
+}
+
+/** Reads at most `max` bytes of a stream (then cancels it) and decodes them (see decodeTextBytes). */
 export async function readCapped(body: ReadableStream<Uint8Array>, max: number): Promise<{ text: string; cut: boolean }> {
   const reader = body.getReader();
-  const dec = new TextDecoder("utf-8");
-  let text = "", total = 0, cut = false;
+  const chunks: Uint8Array[] = [];
+  let total = 0, cut = false;
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
     const room = max - total;
-    if (value.byteLength > room) { text += dec.decode(value.subarray(0, room), { stream: true }); cut = true; await reader.cancel().catch(() => {}); break; }
-    total += value.byteLength;
-    text += dec.decode(value, { stream: true });
+    if (value.byteLength > room) { chunks.push(value.subarray(0, room)); total += room; cut = true; await reader.cancel().catch(() => {}); break; }
+    chunks.push(value); total += value.byteLength;
   }
-  if (!cut) text += dec.decode();
-  return { text: text.replace(/^﻿/, ""), cut };
+  const all = new Uint8Array(total);
+  let at = 0;
+  for (const c of chunks) { all.set(c, at); at += c.byteLength; }
+  return { text: decodeTextBytes(all, cut), cut };
 }
 
 /** RFC 4180-ish: quoted fields with "" escapes and line breaks inside quotes; `,` or `;` (whichever the first line uses more). */

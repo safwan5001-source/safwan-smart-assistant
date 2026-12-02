@@ -11,7 +11,7 @@ import {
 } from "@/lib/basht-files";
 import { createUploadQueue, PROGRESS_MS, STALL_MS, type UploadDeps, type XhrLike } from "@/lib/file-upload";
 import { kindParam, kindsParam, nameMatches, usageLevel, viewLibrary } from "@/lib/files-library";
-import { parseCsv, readCapped } from "@/lib/text-preview";
+import { decodeTextBytes, parseCsv, readCapped } from "@/lib/text-preview";
 import { b7Caps, engineStatusWire, parseEngineStatus } from "@/lib/engine-status";
 import { composerPrimary, PRIMARY_LABEL, UPLOADING_LABEL } from "@/lib/composer-state";
 import { typesOf } from "@/lib/global-search";
@@ -410,6 +410,25 @@ describe("the «مع باشت» library view, the text preview", () => {
     const many = Array.from({ length: 50 }, (_, i) => `r${i},x`).join("\n");
     expect(parseCsv(many, 10)).toMatchObject({ more: true });
     expect(parseCsv(many, 10).rows).toHaveLength(10);
+  });
+  it("Codex P2: previews decode UTF-16 (BOM) and Windows-1256 text correctly, never as garbage", () => {
+    const u16 = (str: string) => { const b = new Uint8Array(2 + str.length * 2); b[0] = 0xff; b[1] = 0xfe; for (let i = 0; i < str.length; i++) { b[2 + i * 2] = str.charCodeAt(i) & 255; b[3 + i * 2] = str.charCodeAt(i) >> 8; } return b; };
+    expect(decodeTextBytes(u16("اسم,مبلغ\n1,2"), false)).toBe("اسم,مبلغ\n1,2");
+    expect(decodeTextBytes(new Uint8Array([0xc7, 0xdf, 0xe1, 0xe3, 0x2c, 0x31]), false)).toBe("اكلم,1"); // Windows-1256
+    expect(decodeTextBytes(enc("مرحبا"), false)).toBe("مرحبا");                                           // UTF-8 stays UTF-8
+  });
+  it("Codex P2: dispose() while an addition waits for the file header: nothing is appended or uploaded afterwards", async () => {
+    let release!: () => void; const gate = new Promise<void>((r) => { release = r; });
+    const h = harness({ head: async (b, k) => { await gate; return new Uint8Array(await b.slice(0, k).arrayBuffer()); } });
+    const added = h.q.add([pdf("1.pdf")], { office: true });
+    await h.flush();
+    h.q.dispose();
+    release();
+    const r = await added;
+    await h.flush();
+    expect(r.accepted).toBe(0);
+    expect(h.q.getSnapshot()).toEqual([]);
+    expect(FakeXhr.all).toHaveLength(0);
   });
   it("readCapped: stops at the cap (cancels the rest), decodes UTF-8, drops a BOM", async () => {
     const s = new ReadableStream<Uint8Array>({ start(c) { c.enqueue(enc("﻿مرحبا ")); c.enqueue(enc("x".repeat(100))); c.close(); } });

@@ -179,7 +179,7 @@ export function dispositionOf(upstream: string | null): string {
   let name = "file";
   const star = /filename\*=UTF-8''([^;\s]+)/i.exec(upstream ?? "")?.[1];
   if (star) { try { name = decodeURIComponent(star); } catch { /* keep "file" */ } }
-  name = name.replace(/[\p{Cc}\p{Cf}/\\]/gu, "").trim().slice(0, 120) || "file";
+  name = name.replace(/[\p{Cc}\p{Cf}/\\]/gu, "").trim(); name = Array.from(name).slice(0, 120).join("") || "file"; // by code points: a surrogate pair is never split (encodeURIComponent would throw)
   const ascii = name.normalize("NFKD").replace(/[^\x20-\x7e]/g, "_").replace(/["\\%;]/g, "_") || "file";
   return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name).replace(/['()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase())}`;
 }

@@ -248,6 +248,10 @@ describe("files/list · files/delete · files/<id>", () => {
     expect((await get(`files/${FID}`)).status).toBe(415); // never served as a page
     expect((await get("files/not-an-id")).status).toBe(404);
   });
+  it("Codex P2: dispositionOf never splits a surrogate pair (encodeURIComponent would throw)", () => {
+    const name = "a" + "😀".repeat(60) + ".pdf";
+    expect(() => dispositionOf(`attachment; filename*=UTF-8''${encodeURIComponent(name)}`)).not.toThrow();
+  });
   it("dispositionOf: the name is re-encoded strictly; quotes, separators, controls never pass", () => {
     expect(dispositionOf(`attachment; filename*=UTF-8''${encodeURIComponent("تقرير.pdf")}`)).toBe(`attachment; filename="_____.pdf"; filename*=UTF-8''${encodeURIComponent("تقرير.pdf")}`);
     expect(dispositionOf(null)).toBe(`attachment; filename="file"; filename*=UTF-8''file`);
