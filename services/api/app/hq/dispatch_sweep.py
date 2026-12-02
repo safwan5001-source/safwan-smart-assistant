@@ -3,7 +3,7 @@
   python -m app.hq.dispatch_sweep            one sweep (a Railway cron service runs it every minute once approved)
   python -m app.hq.dispatch_sweep --limit 50
 
-Environment: HQ_CP_URL (the control plane's base URL, e.g. http://safwan-api.railway.internal:8080/internal/v1/hq) and
+Environment: HQ_CP_URL (the control plane's base URL, e.g. http://safwan-api.railway.internal:<PORT>/internal/v1/hq; on Railway: http://${{safwan-api.RAILWAY_PRIVATE_DOMAIN}}:${{safwan-api.PORT}}/internal/v1/hq) and
 HQ_DISPATCHER_SECRET (>= 32 bytes, distinct from every other key). The process holds no other secret: it cannot sign as the owner,
 a gateway or the broker, and the control plane accepts its key on exactly one route (POST /tasks/dispatch). Exit codes: 0 swept,
 2 not configured, 3 refused / unreachable (the next run retries; dispatch is idempotent per task).
@@ -20,7 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from .auth import DISPATCHER, DISPATCHER_AGENT, DISPATCHER_SECRET, MIN_SECRET_BYTES, dispatcher_sign
+from .auth import DISPATCHER, DISPATCHER_AGENT, DISPATCHER_SECRET, MIN_SECRET_BYTES, dispatcher_sign, looks_unrendered
 
 
 def sweep(base_url: str, secret: bytes, limit: int = 20, timeout: float = 15.0) -> dict:
@@ -40,7 +40,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--limit", type=int, default=20)
     a = ap.parse_args(argv)
     base, secret = os.environ.get("HQ_CP_URL", ""), os.environ.get(DISPATCHER_SECRET, "")
-    if not base or len(secret.encode()) < MIN_SECRET_BYTES:
+    if not base or len(secret.encode()) < MIN_SECRET_BYTES or looks_unrendered(secret) or looks_unrendered(base):
         print(json.dumps({"ok": False, "error": "not_configured"}))
         return 2
     try:

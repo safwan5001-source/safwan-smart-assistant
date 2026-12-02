@@ -26,6 +26,7 @@ from .basht_control import router as basht_control_router
 from .basht_threads import router as basht_threads_router
 from .auth.owner import router as owner_auth_router
 from . import hq as _hq
+from .hq import ingress as _hq_ingress
 from .permissions import PermissionMode, Risk, policy_matrix
 from .security import require_auth
 from .status import health_payload, integration_summary
@@ -99,6 +100,11 @@ app.add_middleware(BodyLimitMiddleware, limits=[("/internal/browser/", 4096), ("
                                                 ("/internal/v1/basht/threads/sends/", 1_048_576),
                                                 ("/internal/v1/basht/threads/sends/resend", _thread_photo_cap),
                                                 ("/internal/", 1_048_576)])
+# W3: HQ_PUBLIC_INGRESS=hq-only (app/hq/ingress.py) lets a request from OUTSIDE the private network reach only /internal/v1/hq/* and
+# /health, so a public domain can carry the signed HQ calls of the gateway and broker (another Railway project) without exposing the
+# rest of the API. Added last = outermost: it decides before the body limit, any route or any database work. Unset: not installed.
+if _hq_ingress.mode():
+    app.add_middleware(_hq_ingress.HQPublicIngressMiddleware)
 
 
 class TaskRequest(BaseModel):

@@ -218,11 +218,22 @@ def _agent_key_names() -> list[str]:
     return sorted(n for n in os.environ if n.startswith(TDA_AGENT_KEY_PREFIX) and n != domain_prev and not n.endswith("_PREVIOUS"))
 
 
+def looks_unrendered(value: bytes | str) -> bool:
+    """W3: a Railway variable whose value is still a template (`${{ secret(64) }}`, `${{svc.VAR}}`, `${VAR}`) is PUBLIC text, yet
+    long enough to pass the length check. Railway renders `${{...}}` functions only for templates, not for service variables, so
+    such a value must count as "not configured", never as a key."""
+    v = value.decode("utf-8", "replace") if isinstance(value, bytes) else value
+    return "${{" in v or "}}" in v or v.startswith("${")
+
+
 def _principal_keys(name: str) -> list[bytes] | None:
     """Current + optional previous key (rotation) of `name`; None if missing/short, ValueError if equal to another principal's
     or another agent's key (per-agent TD-A sub-keys included)."""
     keys = [v.encode() for v in (os.environ.get(name), os.environ.get(name + "_PREVIOUS")) if v]
     if not keys or any(len(k) < MIN_SECRET_BYTES for k in keys):
+        return None
+    if any(looks_unrendered(k) for k in keys):
+        log.error("hq auth: %s looks like an unrendered variable template, refused", name)   # the NAME only, never the value
         return None
     if len(set(keys)) != len(keys):
         raise ValueError(name)
