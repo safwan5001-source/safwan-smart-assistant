@@ -422,6 +422,41 @@ def test_forged_well_formed_headers_cannot_enumerate_routes(gated, method, path,
     assert (r.status_code, r.json()) == (401, DENIED)
 
 
+@pytest.mark.parametrize("method,path", [
+    ("GET", "/agents/"), ("GET", "/agents//"), ("POST", "/agents/readiness/"), ("GET", "/nonexistent/"), ("GET", "/nonexistent"),
+])
+def test_trailing_slash_redirects_cannot_enumerate_routes(gated, method, path):
+    """Codex P2 on 1d9e541: Starlette's redirect_slashes answered 307 for a REAL route with a slash and 401 for an unknown one."""
+    for headers in (PUB, PRIVATE):
+        r = gated.c.request(method, P + path, headers={**headers, **_gw_headers()}, follow_redirects=False)
+        assert (r.status_code, r.json()) == (401, DENIED), (method, path, r.status_code)
+        assert "location" not in r.headers
+
+
+def test_signed_slash_variant_is_the_uniform_401_and_the_real_route_still_works(gated):
+    from tests.hq_support import ok
+
+    assert ok(gated.owner(f"{P}/agents", method="GET"))["agents"]
+    r = gated.c.request("GET", f"{P}/agents/", follow_redirects=False,
+                        headers=__import__("app.hq.owner_call", fromlist=["signed_headers"]).signed_headers(
+                            SVC_SECRET.encode(), str(OWNER_ACCOUNT), "GET", f"{P}/agents/", b""))
+    assert (r.status_code, r.json()) == (401, DENIED) and "location" not in r.headers   # no route ran: nothing was verified
+
+
+def test_redirect_slashes_is_unchanged_outside_hq():
+    from tests.hq_support import make_app
+
+    a = make_app()
+
+    @a.get("/internal/v1/basht/x")
+    def x():
+        return {}
+
+    a.add_middleware(ingress.HQPreAuthMiddleware)
+    r = TestClient(a).get("/internal/v1/basht/x/", headers=PRIVATE, follow_redirects=False)
+    assert r.status_code == 307 and r.headers["location"].endswith("/internal/v1/basht/x")
+
+
 def test_signed_callers_still_see_real_answers_through_both_layers(gated):
     from tests.hq_support import ok
 

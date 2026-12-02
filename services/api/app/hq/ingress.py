@@ -151,7 +151,11 @@ class HQPublicIngressMiddleware:
 #    can no longer make the server parse up to 1 MiB of JSON, nor learn anything from 400 / 422 parse answers.
 # 2. For a request that passed (1) but whose signature has not been VERIFIED by require_hq_principal (which marks the scope), any
 #    400 / 404 / 405 / 422 the framework produces is answered as that same 401, so unknown routes and wrong methods cannot be
-#    enumerated with well-formed but forged headers. Answers after a verified signature are untouched.
+#    enumerated with well-formed but forged headers. The same holds for EVERY 3xx: Starlette's trailing-slash redirect
+#    (`/agents/` -> 307 to `/agents`, produced by the app router before any route or dependency runs) would otherwise reveal which
+#    routes exist. Redirects stay on for the rest of the API (redirect_slashes is app-wide); on the HQ surface a slash variant is
+#    simply a 401, for signed callers too (no route ran, so no signature was verified). Answers after a verified signature are
+#    untouched.
 # This is not the authentication: app/hq/auth.py still verifies every request in full. It only refuses earlier and more uniformly.
 AUTHENTICATED_SCOPE_KEY = "safwan.hq_authenticated"
 _DENIED = json.dumps({"detail": {"code": "service_auth_failed"}}, separators=(",", ":")).encode()
@@ -232,8 +236,9 @@ class HQPreAuthMiddleware:
 
         async def guarded_send(message) -> None:
             if message["type"] == "http.response.start":
-                if message["status"] in _REWRITE and not scope.get(AUTHENTICATED_SCOPE_KEY):
-                    log.warning("hq pre-auth denied: %d before a verified signature", message["status"])
+                status = message["status"]
+                if (status in _REWRITE or 300 <= status < 400) and not scope.get(AUTHENTICATED_SCOPE_KEY):
+                    log.warning("hq pre-auth denied: %d before a verified signature", status)
                     state["rewriting"] = True
                     await _send_denied(send)
                     return
