@@ -117,6 +117,21 @@ def test_plugin_severity_and_tool_pass_allow_listed(client, engine):
     assert rows[2]["severity"] == "warning" and "tool_name" not in rows[2]
 
 
+def test_plugin_detail_passes_capped_and_only_with_the_flag(client, engine, monkeypatch):
+    base = {"kind": "plugin", "session": "app", "isApp": True, "title": "t", "thread": "legacy"}
+    long = "Allow exec? Shell: [; curl] Preview: exec: " + "x" * 600
+    _approvals(engine, [{"id": "plugin:5e3c1f0a-1b2c-4d5e-8f90-a1b2c3d4e5f6", **base, "detail": long},
+                        {"id": "plugin:0000000a-1b2c-4d5e-8f90-a1b2c3d4e5f6", **base, "detail": 42},
+                        {"id": "plugin:0000000b-1b2c-4d5e-8f90-a1b2c3d4e5f6", **base}])
+    call(client, "/list", {})
+    rows = call(client, "/internal/v1/basht/approvals", None, method="GET").json()["approvals"]
+    assert len(rows[0]["detail"]) <= 480 and rows[0]["detail"].startswith("Allow exec? Shell: [; curl] Preview: exec: x")
+    assert "detail" not in rows[1] and "detail" not in rows[2]
+    monkeypatch.setenv("BASHT_THREADS", "off")
+    off = call(client, "/internal/v1/basht/approvals", None, method="GET").json()["approvals"]
+    assert all("detail" not in r for r in off)
+
+
 def test_plugin_fields_are_not_passed_with_the_flag_off(client, engine, monkeypatch):
     _approvals(engine, [{"id": "plugin:5e3c1f0a-1b2c-4d5e-8f90-a1b2c3d4e5f6", "kind": "plugin", "session": "app", "severity": "critical", "toolName": "t"}])
     monkeypatch.setenv("BASHT_THREADS", "off")

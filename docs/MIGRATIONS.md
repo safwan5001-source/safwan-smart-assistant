@@ -3,7 +3,7 @@
 Every SQL migration of the API (`services/api/migrations/NNNN_name.sql`) has exactly one row here. The number is the order
 the runner (`app/db/migrate.py`) applies them in: contiguous from `0001`, no duplicates, no edits to an applied file.
 
-**Rule:** a new track claims the next free number (`0009` and up) by editing this ledger **in the same pull request** that adds the
+**Rule:** a new track claims the next free number (`0010` and up) by editing this ledger **in the same pull request** that adds the
 file. Two tracks must never both add the same number: the second one to merge renumbers, and says so in its own PR.
 A number can be **reserved** here ahead of its file (status `reserved`) so a parallel track does not take it; the row is flipped to
 `applied` by the pull request that adds the file.
@@ -28,6 +28,7 @@ Keep each row on one line: the test reads the table. Only the table under "Main 
 | 0006 | 0006_session_devices.sql | Login gate | Owner-visible device name on a session | applied |
 | 0007 | 0007_basht_threads.sql | BASHT B4 | Independent conversations (`basht_threads`) and the durable record of every thread send (`basht_sends`) | applied |
 | 0008 | 0008_basht_thread_reads.sql | BASHT B6 | BASHT read state: `basht_thread_reads` (per-conversation last-read time, never moves backwards) | applied |
+| 0009 | 0009_basht_files.sql | BASHT B7 | BASHT documents: `basht_files` (original names, kinds, sizes, hashes and states of the owner's files; bytes stay on the engine) | applied |
 
 ## Separate tracks (not checked)
 

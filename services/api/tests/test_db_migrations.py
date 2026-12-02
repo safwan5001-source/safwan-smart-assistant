@@ -21,6 +21,10 @@ def test_0008_is_the_b6_read_state_migration_and_the_chain_is_unbroken():
     assert {m.version: m.filename for m in found}["0008"] == "0008_basht_thread_reads.sql"
 
 
+def test_0009_is_the_b7_files_migration():
+    assert {m.version: m.filename for m in discover()}["0009"] == "0009_basht_files.sql"
+
+
 def test_discover_rejects_gaps_bad_names_and_duplicates(tmp_path: Path):
     (tmp_path / "0001_a.sql").write_text("SELECT 1;")
     (tmp_path / "0003_c.sql").write_text("SELECT 1;")

@@ -148,6 +148,10 @@ def _plugin_fields(out: dict, src: dict) -> dict:
             out["severity"] = sev
         if isinstance(tool, str) and _TOOL_RE.fullmatch(tool):
             out["tool_name"] = tool
+        # B7: the plugin's own description (the guard's card text incl. the redacted command preview) in its own field; `summary` is the title
+        detail = src.get("detail")
+        if isinstance(detail, str) and detail.strip():
+            out["detail"] = _short(detail, 480)
     return out
 
 
