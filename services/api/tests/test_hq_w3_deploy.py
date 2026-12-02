@@ -101,6 +101,7 @@ def test_private_network_requests_reach_every_route():
     {"host": "safwan-api.railway.internal", "X-Real-IP": "203.0.113.9"},
     {"host": ".railway.internal"},
     {"host": "evil.railway.internal.example.com"},
+    {"host": "safwan-api.railway.internal", "x-request-start": "1700000000000"},   # D2: Railway's edge always adds it
 ])
 def test_public_requests_reach_only_hq_and_health(headers):
     c = _guarded()
@@ -487,3 +488,220 @@ def test_the_gate_and_the_verifier_share_the_scope_key():
     from app.hq import auth
 
     assert ingress.AUTHENTICATED_SCOPE_KEY == auth.AUTHENTICATED_SCOPE_KEY
+
+
+# ── final verification D2: the guard's 404 and the gate's 401 are byte-identical to the framework's own answers ─────────────
+def test_guard_404_is_byte_identical_to_the_framework_404_including_header_order():
+    c = _guarded()
+    guard = c.post("/internal/v1/basht/chat", headers={"host": "safwan-api-production.up.railway.app"})
+    framework = c.get("/definitely-not-a-route", headers=PRIVATE)
+    assert guard.status_code == framework.status_code == 404
+    assert (guard.headers.raw, guard.content) == (framework.headers.raw, framework.content)
+
+
+def test_private_callers_without_edge_headers_stay_private():
+    c = _guarded()
+    for h in (PRIVATE, {"host": "safwan-api.railway.internal"}, {"host": "safwan-web.railway.internal", "x-request-id": "abc"}):
+        assert c.get("/docs-like", headers=h).status_code == 200
+    assert c.get("/docs-like", headers={**PRIVATE, "X-Request-Start": "t=1700000000"}).status_code == 404
+
+
+def test_gate_401_is_byte_identical_to_the_verifiers_401(gated):
+    early = gated.c.get(f"{P}/agents", headers=PUB)                                # no signature headers: the gate answers
+    r = gated.owner(f"{P}/agents", method="GET")
+    assert r.status_code == 200
+    req = r.request                                                                # the same signed request, replayed:
+    late = gated.c.send(gated.c.build_request("GET", req.url, headers=dict(req.headers)))   # the verifier's nonce 401
+    assert early.status_code == late.status_code == 401
+    assert (early.headers.raw, early.content) == (late.headers.raw, late.content)
+
+
+# ── final verification D1: a forged (well-formed) signature never makes the API parse the body ────────────────────────────
+MANY = b"[" + b",".join([b'{"a":[1,2,3],"b":"xx"}'] * 45000) + b"]"            # ~1 MiB of small JSON objects
+
+
+@pytest.fixture
+def json_spy(monkeypatch):
+    """Counts every JSON body parse the framework performs (FastAPI's body handling calls Request.json)."""
+    from starlette.requests import Request
+
+    calls = []
+    real = Request.json
+
+    async def spy(self):
+        calls.append(self.url.path)
+        return await real(self)
+
+    monkeypatch.setattr(Request, "json", spy)
+    return calls
+
+
+@pytest.fixture
+def claim_spy(monkeypatch):
+    from app import service_auth
+
+    calls = []
+    real = service_auth.PostgresNonceStore.claim
+
+    def spy(self, nonce, ttl):
+        calls.append(nonce)
+        return real(self, nonce, ttl)
+
+    monkeypatch.setattr(service_auth.PostgresNonceStore, "claim", spy)
+    return calls
+
+
+def _owner_forged(body: bytes = b"", path: str = "/agents/readiness") -> dict:
+    import secrets as _s
+    import time as _t
+
+    return {**PUB, "x-svc-ts": str(int(_t.time())), "x-svc-nonce": _s.token_urlsafe(24), "x-svc-sig": "0" * 64,
+            "x-svc-acct": str(OWNER_ACCOUNT), "content-type": "application/json"}
+
+
+@pytest.mark.parametrize("forge", ["owner", "gateway", "broker", "dispatcher"])
+def test_forged_signature_with_1mib_json_is_never_parsed(gated, json_spy, claim_spy, forge):
+    assert len(MANY) <= 1_048_576
+    headers = {"owner": _owner_forged(), "gateway": {**PUB, **_gw_headers()},
+               "broker": {**PUB, **_gw_headers(**{"x-hq-gw": "BROKER"})},
+               "dispatcher": {**PUB, **_gw_headers(**{"x-hq-gw": "DISPATCHER", "x-hq-agent": "dispatcher"})}}[forge]
+    for h in (headers, {**headers, "host": PRIVATE["host"], "x-real-ip": None}):
+        h = {k: v for k, v in h.items() if v is not None}
+        r = gated.c.post(f"{P}/agents/readiness", content=MANY, headers={**h, "content-type": "application/json"})
+        assert (r.status_code, r.json()) == (401, DENIED)
+    assert json_spy == [] and claim_spy == []                                   # never parsed, never reached the nonce store
+
+
+def _owner_signed(path: str, raw: bytes, method: str = "POST") -> dict:
+    import secrets as _s
+    import time as _t
+
+    from app.service_auth import sign
+
+    ts, nonce = int(_t.time()), _s.token_urlsafe(24)
+    return {"x-svc-ts": str(ts), "x-svc-nonce": nonce, "x-svc-sig": sign(SVC_SECRET.encode(), method, path, ts, nonce, raw,
+                                                                         str(OWNER_ACCOUNT)),
+            "x-svc-acct": str(OWNER_ACCOUNT), "content-type": "application/json"}
+
+
+def test_valid_signature_with_the_same_body_still_reaches_the_route(gated, json_spy, claim_spy):
+    """Same 1 MiB body, validly signed: the body is replayed to the application, parsed once and validated (a real 422), and
+    the nonce is claimed exactly once, by require_hq_principal."""
+    r = gated.c.post(f"{P}/agents/readiness", content=MANY, headers={**PUB, **_owner_signed(f"{P}/agents/readiness", MANY)})
+    assert r.status_code == 422 and r.json() != DENIED
+    assert json_spy == [f"{P}/agents/readiness"] and len(claim_spy) == 1
+
+
+def test_valid_signature_with_a_chunked_body_works_and_a_replay_is_refused(gated, json_spy, claim_spy):
+    raw = json.dumps({"agent_id": "main"}).encode()
+    h = {**PUB, **_owner_signed(f"{P}/budget/check", raw)}
+
+    def chunks():
+        yield raw[:5]
+        yield raw[5:]
+
+    r = gated.c.post(f"{P}/budget/check", content=chunks(), headers=h)
+    assert r.request.headers.get("transfer-encoding") == "chunked" and "content-length" not in r.request.headers
+    assert r.status_code == 200, r.text
+    assert len(claim_spy) == 1 and json_spy == [f"{P}/budget/check"]
+    r2 = gated.c.post(f"{P}/budget/check", content=raw, headers=h)                 # the same signed request again
+    assert (r2.status_code, r2.json()) == (401, DENIED)                             # passed the gate, refused by the nonce
+    assert len(claim_spy) == 2 and claim_spy[0] == claim_spy[1]                     # the gate itself never claims
+    # a gateway replay too
+    from app.hq.auth import gw_sign
+    from tests.hq_support import TDA_SECRET
+    import secrets as _s
+    import time as _t
+
+    ts, nonce = int(_t.time()), _s.token_urlsafe(24)
+    g = {**PUB, "x-hq-gw": "TD-A", "x-hq-agent": "main", "x-hq-ts": str(ts), "x-hq-nonce": nonce,
+         "x-hq-sig": gw_sign(TDA_SECRET.encode(), "TD-A", "POST", f"{P}/budget/check", ts, nonce, raw, "main"),
+         "content-type": "application/json"}
+    assert gated.c.post(f"{P}/budget/check", content=chunks(), headers=g).status_code == 200
+    assert gated.c.post(f"{P}/budget/check", content=raw, headers=g).json() == DENIED
+
+
+async def _asgi(app, path: str, headers: dict, chunks: list[bytes]):
+    """Drive the ASGI app with the body split into several http.request messages (a streamed / chunked upload)."""
+    msgs = [{"type": "http.request", "body": c, "more_body": i < len(chunks) - 1} for i, c in enumerate(chunks)]
+    out = []
+
+    async def receive():
+        return msgs.pop(0) if msgs else {"type": "http.disconnect"}
+
+    async def send(m):
+        out.append(m)
+
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "http",
+             "path": path, "raw_path": path.encode(), "query_string": b"", "root_path": "",
+             "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()], "client": ("203.0.113.9", 1),
+             "server": ("safwan-api-production.up.railway.app", 443)}
+    await app(scope, receive, send)
+    start = next(m for m in out if m["type"] == "http.response.start")
+    return start["status"], b"".join(m.get("body", b"") for m in out if m["type"] == "http.response.body")
+
+
+def test_streamed_bodies_are_verified_and_capped_in_the_gate(gated, json_spy):
+    import asyncio
+
+    app = gated.c.app
+    raw = json.dumps({"agent_id": "main"}).encode()
+    h = {**PUB, **_owner_signed(f"{P}/budget/check", raw)}
+    assert asyncio.run(_asgi(app, f"{P}/budget/check", h, [raw[:3], raw[3:10], raw[10:]]))[0] == 200
+    # forged, streamed over the cap: the 413 of BodyLimitMiddleware (as before), nothing parsed
+    big = [b"[" + b"0," * 300_000, b"0," * 300_000 + b"0]"]
+    status, body = asyncio.run(_asgi(app, f"{P}/agents/readiness", {**PUB, **_gw_headers()}, big))
+    assert (status, json.loads(body)) == (413, {"detail": {"code": "payload_too_large"}})
+    # declared Content-Length over the cap: still BodyLimitMiddleware's 413 without reading; without signature headers: 401
+    over = {"content-length": str(1_048_577)}
+    assert asyncio.run(_asgi(app, f"{P}/agents/readiness", {**PUB, **_gw_headers(), **over}, [b""]))[0] == 413
+    assert asyncio.run(_asgi(app, f"{P}/agents/readiness", {**PUB, **over}, [b""]))[0] == 401
+    assert json_spy == [f"{P}/budget/check"]                                       # only the validly signed call was parsed
+
+
+def test_misconfigured_keys_answer_the_verifiers_503_without_parsing(gated, json_spy, monkeypatch):
+    monkeypatch.delenv("HQ_BROKER_SECRET")
+    r = gated.c.post(f"{P}/agents/readiness", content=MANY, headers={**PUB, **_gw_headers(**{"x-hq-gw": "BROKER"}),
+                                                                         "content-type": "application/json"})
+    assert (r.status_code, r.json()) == (503, {"detail": {"code": "hq_broker_unconfigured"}}) and json_spy == []
+
+
+def test_forged_1mib_posts_do_not_block_the_event_loop(gated, json_spy):
+    """8 concurrent forged 1 MiB JSON posts: none is parsed (structural) and /health keeps answering (generous bound)."""
+    import asyncio
+    import time as _t
+
+    import httpx
+
+    app = gated.c.app
+
+    @app.get("/health")
+    def health():
+        return {"status": "ok"}
+
+    async def main():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://safwan-api-production.up.railway.app") as c:
+            async def attacker():
+                codes = []
+                for _ in range(3):
+                    codes.append((await c.post(f"{P}/agents/readiness", content=MANY,
+                                               headers={**PUB, **_gw_headers(), "content-type": "application/json"})).status_code)
+                return codes
+
+            async def prober():
+                lat = []
+                for _ in range(20):
+                    t0 = _t.perf_counter()
+                    assert (await c.get("/health", headers=PUB)).status_code == 200
+                    lat.append(_t.perf_counter() - t0)
+                    await asyncio.sleep(0.005)
+                return lat
+
+            res = await asyncio.gather(*(attacker() for _ in range(8)), prober())
+            return res[:8], res[8]
+
+    codes, lat = asyncio.run(main())
+    assert all(c == 401 for cs in codes for c in cs)
+    assert json_spy == []
+    assert sorted(lat)[len(lat) // 2] < 0.5, lat

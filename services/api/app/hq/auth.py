@@ -57,7 +57,7 @@ from ..browser_token import collides_with_service_secret
 from ..config import Settings, get_settings
 from ..service_auth import (BODY_READ_DEADLINE_SECONDS, MAX_BODY_BYTES, MIN_SECRET_BYTES, NONCE_TTL_SECONDS, SKEW_SECONDS,
                             NonceStore, _read_body_limited, body_sha256, get_nonce_store, looks_unrendered,  # noqa: F401 (re-exported)
-                            require_service_call)
+                            require_service_call, service_keys, signature_matches)
 
 log = logging.getLogger("safwan.hq.auth")
 
@@ -303,8 +303,8 @@ def _endpoint_name(request: Request) -> str:
     return getattr(ep, "__name__", "") if ep is not None else ""
 
 
-async def _verify_gateway(request: Request, store: NonceStore | None) -> Principal:
-    h = request.headers
+def _gateway_headers(h) -> tuple[str, str, int, str, str]:
+    """(gw, agent, ts, nonce, sig) of a gateway / broker / dispatcher call, or the uniform 401."""
     if any(len(h.getlist(name)) > 1 for name in GW_HEADERS):
         raise _deny("duplicate header")
     gw, agent, ts_raw, nonce, sig = (h.get(n) for n in GW_HEADERS)
@@ -313,15 +313,17 @@ async def _verify_gateway(request: Request, store: NonceStore | None) -> Princip
     if (gw not in GATEWAY_SECRETS and gw not in (BROKER, DISPATCHER)) or not _AGENT_RE.fullmatch(agent) or not _TS_RE.fullmatch(ts_raw) \
             or not _NONCE_RE.fullmatch(nonce) or not _SIG_RE.fullmatch(sig):
         raise _deny("malformed headers")
-    is_broker = gw == BROKER
-    is_dispatcher = gw == DISPATCHER
-    if is_dispatcher and agent != DISPATCHER_AGENT:
+    if gw == DISPATCHER and agent != DISPATCHER_AGENT:
         raise _deny("malformed headers")
+    return gw, agent, int(ts_raw), nonce, sig
+
+
+def _gateway_verifiers(gw: str, agent: str) -> list[tuple[list[bytes], str, str | None]]:
+    """(key list, canonical builder, key scope) triples that may verify this call; 401 / 503 exactly as the verifier answers."""
     mode = tda_key_mode() if gw == "TD-A" else "domain"
-    # (key list, canonical builder, key scope) pairs that may verify this call
-    if is_broker:
+    if gw == BROKER:
         verifiers = [(broker_keys(), "broker", None)]
-    elif is_dispatcher:
+    elif gw == DISPATCHER:
         verifiers = [(dispatcher_keys(), "dispatcher", None)]
     elif mode == "required":
         if not assertion_allowed("TD-A", agent):
@@ -338,9 +340,59 @@ async def _verify_gateway(request: Request, store: NonceStore | None) -> Princip
                 verifiers.append((own, "agent", "agent"))
     if collides_with_service_secret():
         raise _unavailable("SERVICE_AUTH_SECRET equals BROWSER_SERVICE_TOKEN")
+    return verifiers
+
+
+def _gateway_match(verifiers, gw: str, method: str, target: str, ts: int, nonce: str, body_hash: str, agent: str,
+                   sig: str) -> tuple[bool, str | None]:
+    """(matched, key scope). Every candidate key is compared (no short-circuit)."""
+    messages = {"broker": lambda: broker_canonical(method, target, ts, nonce, body_hash, agent),
+                "dispatcher": lambda: dispatcher_canonical(method, target, ts, nonce, body_hash, agent),
+                "domain": lambda: gw_canonical(gw, method, target, ts, nonce, body_hash, agent),
+                "agent": lambda: gw_agent_canonical(method, target, ts, nonce, body_hash, agent)}
+    matched, key_scope = False, None
+    for keys, kind, scope in verifiers:
+        message = messages[kind]()
+        for key in keys:
+            if hmac.compare_digest(hmac.new(key, message, hashlib.sha256).hexdigest(), sig):
+                matched, key_scope = True, scope
+    return matched, key_scope
+
+
+def _target(request: Request) -> str:
+    return request.url.path + (("?" + request.url.query) if request.url.query else "")
+
+
+def precheck_signature(request: Request, body: bytes, settings: Settings) -> None:
+    """D1 (final verification): the HQ pre-auth gate (app/hq/ingress.py) calls this with the buffered body BEFORE the application
+    sees it, so a forged signature never reaches FastAPI's body parsing. Same key selection and canonical strings as the verifiers
+    below (no second copy of the crypto); raises the same 401 / 503 they raise. It deliberately does NOT claim the nonce and does
+    NOT apply route policy (403s): require_hq_principal still runs the full check, and replay protection stays there."""
+    h = request.headers
+    has_gw, has_svc = any(n in h for n in GW_HEADERS), any(n in h for n in SVC_HEADERS)
+    if has_gw and has_svc:
+        raise _deny("mixed principal headers")
+    bh = body_sha256(body)
+    if has_gw:
+        gw, agent, ts, nonce, sig = _gateway_headers(h)
+        matched, _ = _gateway_match(_gateway_verifiers(gw, agent), gw, request.method, _target(request), ts, nonce, bh, agent, sig)
+    else:
+        keys = service_keys(settings)
+        ts_raw, nonce, sig, acct = (h.get(n) for n in SVC_HEADERS)
+        if not ts_raw or not nonce or not sig or not acct or not _TS_RE.fullmatch(ts_raw):
+            raise _deny("missing headers")
+        matched = signature_matches(keys, request.method, _target(request), int(ts_raw), nonce, bh, acct.lower(), sig)
+    if not matched:
+        raise _deny("bad signature (pre-auth)")
+
+
+async def _verify_gateway(request: Request, store: NonceStore | None) -> Principal:
+    gw, agent, ts, nonce, sig = _gateway_headers(request.headers)
+    is_broker = gw == BROKER
+    is_dispatcher = gw == DISPATCHER
+    verifiers = _gateway_verifiers(gw, agent)
     if store is None:
         raise HTTPException(status_code=503, detail={"code": "service_auth_unavailable"})
-    ts = int(ts_raw)
     if abs(time.time() - ts) > SKEW_SECONDS:
         raise _deny("timestamp outside window")
     try:
@@ -348,18 +400,7 @@ async def _verify_gateway(request: Request, store: NonceStore | None) -> Princip
             body = await _read_body_limited(request, MAX_BODY_BYTES)
     except TimeoutError:
         raise HTTPException(status_code=408, detail={"code": "request_timeout"}) from None
-    target = request.url.path + (("?" + request.url.query) if request.url.query else "")
-    bh = body_sha256(body)
-    messages = {"broker": lambda: broker_canonical(request.method, target, ts, nonce, bh, agent),
-                "dispatcher": lambda: dispatcher_canonical(request.method, target, ts, nonce, bh, agent),
-                "domain": lambda: gw_canonical(gw, request.method, target, ts, nonce, bh, agent),
-                "agent": lambda: gw_agent_canonical(request.method, target, ts, nonce, bh, agent)}
-    matched, key_scope = False, None
-    for keys, kind, scope in verifiers:
-        message = messages[kind]()
-        for key in keys:
-            if hmac.compare_digest(hmac.new(key, message, hashlib.sha256).hexdigest(), sig):
-                matched, key_scope = True, scope
+    matched, key_scope = _gateway_match(verifiers, gw, request.method, _target(request), ts, nonce, body_sha256(body), agent, sig)
     if not matched:
         raise _deny("bad signature")
     if abs(time.time() - ts) > SKEW_SECONDS:
