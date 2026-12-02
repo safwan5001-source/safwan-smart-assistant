@@ -170,6 +170,34 @@ export function createUploadQueue(deps: UploadDeps) {
     });
   }
 
+  /** The checks and the queueing of one addition (run one at a time: see `add`). */
+  async function addNow(files: File[], opts: { limits?: FileLimits; office: boolean }): Promise<AddResult> {
+    const limits = opts.limits ?? FILE_DEFAULTS;
+  const out: AddResult = { accepted: 0, refused: [], images: [] };
+  let count = entries.length, bytes = entries.reduce((n, e) => n + e.size, 0);
+  for (const f of files) {
+    const v = kindByName(f.name, f.type);
+    if ("image" in v) { out.images.push(f); continue; }
+    const refuse = (code: PrecheckCode | UploadCode) => out.refused.push({ name: f.name, text: isUploadCode(code) ? uploadErrorText(code) : precheckText(code as PrecheckCode, limits) });
+    if ("refuse" in v) { refuse(v.refuse); continue; }
+    if (!opts.office && (v.kind === "docx" || v.kind === "xlsx" || v.kind === "pptx" || v.kind === "xls")) { refuse("office_unavailable"); continue; }
+    if (f.size <= 0) { refuse("empty"); continue; }
+    if (f.size > limits.maxFileBytes) { refuse("too_large"); continue; }
+    if (count + 1 > limits.maxFiles) { refuse("too_many"); continue; }
+    if (bytes + f.size > limits.maxTotalBytes) { refuse("total_too_large"); continue; }
+    let head: Uint8Array;
+    try { head = await deps.head(f, 65536); } catch { refuse("corrupt"); continue; }
+    const bad = sniff(v.kind, head, f.size <= 65536);
+    if (bad) { refuse(bad); continue; }
+    count++; bytes += f.size;
+    entries = [...entries, { key: deps.uuid(), name: f.name, size: f.size, kind: v.kind, idem: deps.uuid(), phase: "queued", loaded: 0, error: null, file: null, extract: null, blob: f }];
+    out.accepted++;
+  }
+  if (out.accepted) { emit(); pump(); }
+  return out;
+  }
+  let addChain: Promise<unknown> = Promise.resolve();
+
   return {
     getSnapshot: () => items,
     summary: () => summary,
@@ -179,30 +207,12 @@ export function createUploadQueue(deps: UploadDeps) {
      * with their Arabic reason (nothing is queued for them). `office: false` = the extractor is not available: Office files are refused
      * here with `office_unavailable` (the caller keeps them on the device instead).
      */
-    async add(files: File[], opts: { limits?: FileLimits; office: boolean }): Promise<AddResult> {
-      const limits = opts.limits ?? FILE_DEFAULTS;
-      const out: AddResult = { accepted: 0, refused: [], images: [] };
-      let count = entries.length, bytes = entries.reduce((n, e) => n + e.size, 0);
-      for (const f of files) {
-        const v = kindByName(f.name, f.type);
-        if ("image" in v) { out.images.push(f); continue; }
-        const refuse = (code: PrecheckCode | UploadCode) => out.refused.push({ name: f.name, text: isUploadCode(code) ? uploadErrorText(code) : precheckText(code as PrecheckCode, limits) });
-        if ("refuse" in v) { refuse(v.refuse); continue; }
-        if (!opts.office && (v.kind === "docx" || v.kind === "xlsx" || v.kind === "pptx" || v.kind === "xls")) { refuse("office_unavailable"); continue; }
-        if (f.size <= 0) { refuse("empty"); continue; }
-        if (f.size > limits.maxFileBytes) { refuse("too_large"); continue; }
-        if (count + 1 > limits.maxFiles) { refuse("too_many"); continue; }
-        if (bytes + f.size > limits.maxTotalBytes) { refuse("total_too_large"); continue; }
-        let head: Uint8Array;
-        try { head = await deps.head(f, 65536); } catch { refuse("corrupt"); continue; }
-        const bad = sniff(v.kind, head, f.size <= 65536);
-        if (bad) { refuse(bad); continue; }
-        count++; bytes += f.size;
-        entries = [...entries, { key: deps.uuid(), name: f.name, size: f.size, kind: v.kind, idem: deps.uuid(), phase: "queued", loaded: 0, error: null, file: null, extract: null, blob: f }];
-        out.accepted++;
-      }
-      if (out.accepted) { emit(); pump(); }
-      return out;
+    /** Two additions that overlap (a second drop while the first one's headers are being read) would both count from the same snapshot and
+     *  together pass the limits: they are SERIALIZED — each starts after the previous one has appended its entries (Codex P2). */
+    add(files: File[], opts: { limits?: FileLimits; office: boolean }): Promise<AddResult> {
+      const run = addChain.then(() => addNow(files, opts));
+      addChain = run.then(() => undefined, () => undefined);
+      return run;
     },
     /** «إلغاء» (during the upload) / «إزالة» (any time): the request is aborted; a staged copy on the server is discarded (best effort). */
     remove(key: string) {

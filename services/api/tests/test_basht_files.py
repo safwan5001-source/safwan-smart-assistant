@@ -209,6 +209,19 @@ def test_the_daily_quota_is_checked_before_reading(client, files_env, pg_owner):
     assert upload(client, PDF, "two.pdf").status_code == 201
 
 
+def test_the_daily_quota_is_rechecked_when_the_upload_is_recorded(client, files_env, pg_owner, monkeypatch):
+    """Codex P2: two concurrent uploads both pass the pre-check; the one recorded second must not exceed the day's budget, and its
+    engine copy is deleted (never left behind)."""
+    engine, store = files_env
+    up(client)
+    pg_owner.execute("UPDATE basht_files SET size = %s", (bf.DAILY_BYTES - len(PDF) + 1,))
+    monkeypatch.setattr(bf, "_pre_upload", lambda settings, account, row_id, size: None)   # the stale pre-check of a concurrent request
+    r = upload(client, PDF, "two.pdf")
+    assert r.status_code == 429 and r.json()["detail"]["code"] == "quota"
+    assert pg_owner.execute("SELECT count(*) FROM basht_files").fetchone()[0] == 1, "nothing recorded"
+    assert len(store.posts) == 2 and len(store.blobs) == 1, "the engine's copy of the refused upload is deleted (only the first file is left)"
+
+
 def test_at_most_two_uploads_at_once_a_third_is_a_fast_busy(client, files_env):
     engine, store = files_env
     assert bf._slots.acquire(blocking=False) and bf._slots.acquire(blocking=False)  # two uploads in flight

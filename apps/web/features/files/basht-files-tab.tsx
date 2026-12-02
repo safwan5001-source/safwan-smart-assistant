@@ -41,11 +41,15 @@ export default function BashtFilesTab({ usage, initialQuery }: { usage: FilesUsa
   const [nonce, setNonce] = useState(0);
   const [quota, setQuota] = useState<UploadQuota | null>(null);
   const ctl = useRef<AbortController | null>(null);
+  // every first-page request starts a new generation: a page still on its way for the OLD filters is aborted and never applied (Codex P2)
+  const gen = useRef(0);
+  const moreCtl = useRef<AbortController | null>(null);
 
   // typing waits for a short pause before asking the server (the rows already here are filtered at once)
   useEffect(() => { const t = setTimeout(() => setAsked(q.trim()), 300); return () => clearTimeout(t); }, [q]);
   useEffect(() => {
     ctl.current?.abort();
+    moreCtl.current?.abort(); gen.current++; setMore(false);
     const c = new AbortController(); ctl.current = c;
     setLoad({ status: "loading" });
     listLibrary({ q: asked || undefined, direction: dir === "all" ? undefined : dir, kind: kindParam(group), kinds: kindsParam(group) }, c.signal).then(
@@ -56,10 +60,12 @@ export default function BashtFilesTab({ usage, initialQuery }: { usage: FilesUsa
   const loadMore = useCallback(async () => {
     if (!next || more) return;
     setMore(true);
+    const g = gen.current; const c = new AbortController(); moreCtl.current = c;
     try {
-      const p = await listLibrary({ q: asked || undefined, direction: dir === "all" ? undefined : dir, kind: kindParam(group), kinds: kindsParam(group), before: next });
+      const p = await listLibrary({ q: asked || undefined, direction: dir === "all" ? undefined : dir, kind: kindParam(group), kinds: kindsParam(group), before: next }, c.signal);
+      if (g !== gen.current || c.signal.aborted) return; // the filters changed meanwhile: this page belongs to another query
       setItems((old) => [...old, ...p.items.filter((x) => !old.some((o) => o.id === x.id))]); setNext(p.next);
-    } catch { toast("تعذّر تحميل المزيد.", "error"); } finally { setMore(false); }
+    } catch { if (g === gen.current && !c.signal.aborted) toast("تعذّر تحميل المزيد.", "error"); } finally { if (g === gen.current) setMore(false); }
   }, [next, more, asked, dir, group, toast]);
 
   // the rows the server answered for THIS query are shown as they came (it expands the query: variants a local filter would drop);

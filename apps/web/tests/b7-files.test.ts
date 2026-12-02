@@ -255,6 +255,19 @@ describe("the upload queue (XMLHttpRequest, one at a time, stable Idempotency-Ke
     expect(nameMatches("فاتورة.pdf", "بالفاتورة")).toBe(true);
     expect(nameMatches("عقد.pdf", "الفاتورة")).toBe(false);
   });
+  it("Codex P2: two overlapping additions are serialized — together they cannot pass the 3-file limit", async () => {
+    let release!: () => void; const gate = new Promise<void>((r) => { release = r; });
+    let first = true;
+    const h = harness({ head: async (b, k) => { if (first) { first = false; await gate; } return new Uint8Array(await b.slice(0, k).arrayBuffer()); } });
+    const a = h.q.add([pdf("1.pdf"), pdf("2.pdf"), pdf("3.pdf")], { office: true });   // stuck reading the first header
+    const b = h.q.add([pdf("4.pdf"), pdf("5.pdf")], { office: true });                  // dropped meanwhile
+    await h.flush(); release();
+    const [ra, rb] = await Promise.all([a, b]);
+    expect(ra.accepted).toBe(3);
+    expect(rb.accepted).toBe(0);
+    expect(rb.refused).toHaveLength(2);
+    expect(h.q.getSnapshot()).toHaveLength(3);
+  });
   it("cancel after the last byte left (extracting): the request is NOT aborted; the server's copy is discarded once it answers", async () => {
     const h = harness();
     await h.q.add([pdf()], { office: true }); await h.flush();

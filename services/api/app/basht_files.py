@@ -60,6 +60,7 @@ log = logging.getLogger("safwan.basht.files")
 MAX_FILE_BYTES = 15_000_000           # maxFileBytes: 15,000,000 passes, 15,000,001 is refused
 MAX_FILES = 3                         # maxFiles per message
 MAX_TOTAL_BYTES = 18_874_368          # maxTotalBytes per message (18 MiB: what fits in one gateway frame)
+LOCK_FILES_QUOTA = 7710075            # advisory-lock namespace (pg_advisory_xact_lock(ns, hashtext(account))): 7710071-74 are the threads'
 DAILY_BYTES = 200_000_000             # per account, rolling 24 h, every upload counted (a deleted one too)
 UPLOAD_SLOTS = 2                      # concurrent uploads per API process (each holds ONE dedicated thread, never a request-pool one)
 UPLOAD_DEADLINE = 120.0               # seconds for the whole body to arrive
@@ -572,6 +573,14 @@ def _record_upload(settings: Settings, account: UUID, row_id: UUID, name: str, f
     """The row of an upload the engine accepted -> (row, created). A concurrent retry of the same key (or an engine id this account
     already has) returns that row."""
     with bt._db(settings) as conn, bt._scoped(conn, account):  # noqa: SLF001
+        # The daily budget is checked again HERE, under a per-account lock, in the transaction that records the bytes: two uploads that both
+        # passed the pre-check (the slots allow two at once) cannot together exceed it (Codex P2). A retry of a row that exists adds no bytes.
+        bt._lock(conn, LOCK_FILES_QUOTA, account)  # noqa: SLF001
+        if conn.execute("SELECT 1 FROM basht_files f WHERE f.id = %s", (row_id,)).fetchone() is None:
+            used = conn.execute("SELECT COALESCE(sum(size), 0) FROM basht_files WHERE direction = 'in' AND created_at > now() - interval '24 hours'"
+                                ).fetchone()[0]
+            if int(used) + int(f["size"]) > DAILY_BYTES:
+                raise _no(429, "quota", limit=DAILY_BYTES)
         r = conn.execute(
             "INSERT INTO basht_files AS f (id, account_id, engine_id, direction, name, kind, mime, size, sha256, state, extract, expires_at) "
             "VALUES (%s, %s, %s, 'in', %s, %s, %s, %s, %s, 'staged', %s, "
