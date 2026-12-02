@@ -1,0 +1,130 @@
+{
+ "from": "/home/user/BASHT_HQ_Lab/p5/knowledge/out/cp_import",
+ "from_manifest_sha256": "9ecb6364a513264031c2b1696499dbcdeaf4677b21e460c54d75547b10cb9632",
+ "seed_key": "P5 key with # replaced by : (the CP request model allows ^[a-z0-9][a-z0-9_.:-]{1,99}$ only: router.py SeedRecordIn)",
+ "normalisation": "title/body: NFKC + bidi controls U+200E/F, U+202A-E, U+2066-9 removed + runs of spaces/tabs collapsed; nothing else changed",
+ "records_text_normalised": 107,
+ "dropped_by_cp_leak_check": [
+  {
+   "seed_key": "guideline-tax-invoicing-and-records:9eba73a647dd",
+   "pack": "mizan",
+   "kinds": [
+    "national_id_sa"
+   ]
+  },
+  {
+   "seed_key": "zatca-guideline-smes:b80529e2d68f",
+   "pack": "mizan",
+   "kinds": [
+    "iban_sa"
+   ]
+  }
+ ],
+ "tenant_checked": [
+  {
+   "tenant_id": "basht-internal",
+   "display_name": "باشت — تشغيل داخلي"
+  }
+ ],
+ "records": 1301,
+ "files": [
+  {
+   "file": "first_mizan.json",
+   "records": 200,
+   "sha256": "86b26e72e12c1c7e2ef03d5f07f97429ffc5e8585d6e7fc1a2d056e5be9023fc",
+   "sources": {
+    "guideline-tax-invoicing-and-records": 115,
+    "zatca-guideline-smes": 33,
+    "einvoicing-regulations": 7,
+    "zatca-einvoicing-page": 6,
+    "daftra-api-docs": 3,
+    "zatca-einvoicing-phase2-how-to-get-ready": 2,
+    "gosi-home": 1,
+    "guideline-imports-exports-vat": 33
+   }
+  },
+  {
+   "file": "rest_mizan_01.json",
+   "records": 200,
+   "sha256": "8fe9d4b410d64aea6c9921f587011a9a623de7ad4d1d0e65a60279916ea5e317",
+   "sources": {
+    "guideline-imports-exports-vat": 70,
+    "guideline-retail-sector-vat": 96,
+    "vat-implementing-regulations-amendments-2025-guideline": 34
+   }
+  },
+  {
+   "file": "rest_mizan_02.json",
+   "records": 200,
+   "sha256": "b2b18289c18d5fdff5b5ccb5fa9d6cebec6cfdc3e823afa7f00231ff55468526",
+   "sources": {
+    "vat-implementing-regulations-amendments-2025-guideline": 30,
+    "vat-implementing-regulations-en-8th": 140,
+    "zatca-einvoicing-detailed-guideline-v2": 30
+   }
+  },
+  {
+   "file": "rest_mizan_03.json",
+   "records": 200,
+   "sha256": "f5ce3c41d4e24de702dba490d9f0d4a0d2a82111968e419e83f287f24aadc2af",
+   "sources": {
+    "zatca-einvoicing-detailed-guideline-v2": 38,
+    "zatca-guideline-regional-hq": 81,
+    "zatca-withholding-tax-general-guideline-v2": 67,
+    "zatca-zakat-collection": 14
+   }
+  },
+  {
+   "file": "rest_mizan_04.json",
+   "records": 77,
+   "sha256": "cf99e94a65cb6bc2ed3443792809c9601bb11baa0bc2066f760ed2448a26cd84",
+   "sources": {
+    "zatca-zakat-collection": 77
+   }
+  },
+  {
+   "file": "first_rawaj.json",
+   "records": 200,
+   "sha256": "aee947a6a7cab064df1605bea7bd00d058e1a1eee42e8d84637e959c15b45dbb",
+   "sources": {
+    "sdaia-pdpl": 29,
+    "sdaia-pdpl-implementing-regs-ar": 34,
+    "snap-ad-policies": 27,
+    "moc-sales-licence": 4,
+    "moc-sales-licence-user-guide-ar": 4,
+    "moc-sales-licence-en": 4,
+    "hrsd-saudi-national-day-2026-event": 4,
+    "sdaia-pdpl-breach-procedural-guide-ar": 8,
+    "hrsd-regulations-on-leaves-national-day": 44,
+    "sdaia-pdpl-breach-procedural-guide-en": 7,
+    "sdaia-pdpl-implementing-regs-en": 35
+   }
+  },
+  {
+   "file": "rest_rawaj_01.json",
+   "records": 13,
+   "sha256": "ec8679e527070d2c8115ad2deb4ec0703a2d4db16c122add1717d993363333be",
+   "sources": {
+    "sdaia-pdpl-implementing-regs-en": 13
+   }
+  },
+  {
+   "file": "first_ibdaa.json",
+   "records": 200,
+   "sha256": "1f766e9f416e6acb377662885f5ac4ab4a589215cb8c0775d598903fab228d78",
+   "sources": {
+    "w3c-arabic-layout": 84,
+    "saip-home": 3,
+    "wcag22": 113
+   }
+  },
+  {
+   "file": "rest_ibdaa_01.json",
+   "records": 11,
+   "sha256": "e64bb9a45ec5b347f33c91b4c5139a8dc23e2aab4fffb439cc70e11cc2732378",
+   "sources": {
+    "wcag22": 11
+   }
+  }
+ ]
+}

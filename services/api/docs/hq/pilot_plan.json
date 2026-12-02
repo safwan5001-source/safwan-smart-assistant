@@ -1,0 +1,26 @@
+{
+  "tenant": {"tenant_id": "basht-internal", "display_name": "باشت — تشغيل داخلي", "sector": "internal"},
+  "agents": [
+    {"agent_id": "mizan", "access": "draft", "readiness": "restricted", "budgets": {"day": "40", "month": "300"}},
+    {"agent_id": "rawaj", "access": "draft", "readiness": "restricted", "budgets": {"day": "25", "month": "200"}},
+    {"agent_id": "ibdaa", "access": "draft", "readiness": "restricted", "budgets": {"day": "15", "month": "120"}}
+  ],
+  "locked_pools": ["P3"],
+  "forbid_global_cap": true,
+  "knowledge_files": [
+    "hq-knowledge/pilot/first_mizan.json",
+    "hq-knowledge/pilot/first_rawaj.json",
+    "hq-knowledge/pilot/first_ibdaa.json"
+  ],
+  "knowledge_smoke": [
+    {"query": "Daftra", "min_hits": 3},
+    {"query": "فاتورة ضريبية مبسطة", "min_hits": 2},
+    {"query": "SAR 375,000", "min_hits": 4},
+    {"query": "تراخيص التخفيضات", "min_hits": 3},
+    {"query": "التسويق المباشر", "min_hits": 3},
+    {"query": "Prohibited Content", "min_hits": 2},
+    {"query": "Kashida", "min_hits": 6},
+    {"query": "Non-text Contrast", "min_hits": 3},
+    {"query": "SAIP", "min_hits": 3}
+  ]
+}
