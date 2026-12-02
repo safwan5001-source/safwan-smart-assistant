@@ -44,6 +44,9 @@ Create: `POST /grants/requests`
 "approved_operations": null, "approved_ttl_seconds": null } }`. The tool tells the agent: *requested, waiting for the owner; nothing
 is granted yet* (a pending request expires after 24 h).
 
+A repeat of an IDENTICAL request (same derived key) returns the stored request with its CURRENT status, also after a denial or an expiry:
+to ask again, the agent must change the request (reason / operations / ttl), which gives a new key.
+
 Errors: 403 `agents_only`, `main_has_no_task_session`, `oversight_has_no_execution_powers`, `session_binding_required`; 404
 `session_not_bound`; 422 `operation_invalid`, `operation_not_grantable`, `ttl_out_of_range`, `reason_length`,
 `hidden_characters_refused`, `dlp_secret_detected`, `dlp_leak_detected`; 409 `idempotency_key_reused_with_different_request`;
