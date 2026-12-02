@@ -13,12 +13,10 @@
     "hq-knowledge/pilot/first_ibdaa.json"
   ],
   "knowledge_smoke": [
-    {"query": "Daftra", "min_hits": 3},
     {"query": "فاتورة ضريبية مبسطة", "min_hits": 2},
     {"query": "SAR 375,000", "min_hits": 4},
     {"query": "تراخيص التخفيضات", "min_hits": 3},
     {"query": "التسويق المباشر", "min_hits": 3},
-    {"query": "Prohibited Content", "min_hits": 2},
     {"query": "Kashida", "min_hits": 6},
     {"query": "Non-text Contrast", "min_hits": 3},
     {"query": "SAIP", "min_hits": 3}

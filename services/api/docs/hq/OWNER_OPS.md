@@ -21,7 +21,7 @@
 **القوالب غير المعروضة مرفوضة:** أي نص فيه `${{` أو `}}` أو يبدأ بـ`${` (في الجسم، الخطة، السر، العنوان، `MIGRATION_DATABASE_URL`) ⇒ خروج 2 قبل التوقيع (`auth.looks_unrendered`).
 
 ## 2. خطة التجربة `docs/hq/pilot_plan.json`
-المستأجر `basht-internal` («باشت — تشغيل داخلي»، `internal`)؛ ميزان/رواج/إبداع: وصول `draft`، جاهزية `restricted`، سقوف اسمية يومية/شهرية 40/300، 25/200، 15/120؛ بلا سقف عام؛ `P3` يجب أن يبقى `allowed=false`؛ ملفات المعرفة الأولى الثلاثة؛ تسعة استعلامات فحص بأدنى عدد نتائج من `pilot_knowledge_subset.md §4` (عمود «بعد الأول»).
+المستأجر `basht-internal` («باشت — تشغيل داخلي»، `internal`)؛ ميزان/رواج/إبداع: وصول `draft`، جاهزية `restricted`، سقوف اسمية يومية/شهرية 40/300، 25/200، 15/120؛ بلا سقف عام؛ `P3` يجب أن يبقى `allowed=false`؛ ملفات المعرفة الأولى الثلاثة؛ سبعة استعلامات فحص بأدنى عدد نتائج من `pilot_knowledge_subset.md §4` (عمود «بعد الأول»).
 **الخطة تُرفض محليًا** إن طلبت `access:"write"` أو `readiness:"active"` أو سقفًا ≤0 أو حقلًا غريبًا أو قالبًا غير معروض. لتشغيل ميزان وحده أولًا: احذف رواج وإبداع من `agents` (نسخة من الملف).
 
 ترتيب التنفيذ (كل خطوة تقرأ أولًا فلا تكرر ما تم):
@@ -51,10 +51,14 @@
 - داخل `OWNER_OPS_ARGS` ضع الـJSON بين علامتي `'…'` (shlex)؛ نص فيه `'` ⇒ ضعه في ملف واستدعِه بالمسار.
 
 ## 5. المعرفة: كيف تصل البيانات إلى الخدمة
-**القرار:** الملفات المصحّحة (`first_*.json` ثم `rest_*.json` + `manifest.json`) منسوخة كما هي من `p5/pilot/knowledge_pilot/` إلى `services/api/hq-knowledge/pilot/` في هذا الفرع، فتدخل صورة الخدمة المؤقتة تلقائيًا (جذرها `/services/api`) دون أي سر أو نقل يدوي.
-- الحجم: 9 ملفات، 1301 سجلًا، ≈2.1 MB (أكبر ملف 362 KB < سقف 1 MiB للطلب). الاختبار يفرض: كل ملف ≤ 1 MB و≤200 سجل، المجموع ≤ 3 MB، بصمة المانيفست، نموذج `KnowledgeImportIn`، `sensitivity=public` و`scope_kind=global` فقط، وفحص التسريب `leak_findings` مع `basht-internal` = صفر.
-- المحتوى: نصوص رسمية عامة (ZATCA، SDAIA/PDPL، وزارة التجارة، الموارد البشرية، W3C/WCAG، SAIP، GOSI) وصفحات عامة (سياسات إعلانات سناب 27 سجلًا، توثيق دفترة API 3 سجلات). لا بيانات شخصية: البريد الوارد عناوين جهات عامة/أمثلة توضيحية في الأدلة (`cs@mc.gov.sa`، `info@zatca.gov.sa`، شركات افتراضية في أمثلة ZATCA، `fred@example.net`)؛ لا جوالات سعودية. **لا دليل تشغيل داخلي** بين الملفات.
-- ⚠️ **المستودع `safwan5001-source/safwan-smart-assistant` عام (public) لا خاص** (`gh api` ⇒ `"private": false`). لم يُدفع شيء. دفع الفرع/دمجه ينشر هذه النصوص علنًا: هي منشورة أصلًا في مصادرها وبلا أسرار، لكن نصوص سناب ودفترة ملك أصحابها. القرار لك قبل الدفع؛ البديل: حذف سجلات `snap-ad-policies`/`daftra-api-docs` أو جعل المستودع خاصًا.
+**القرار:** ملفات الإصدار v3 المصحّحة (`first_*.json` ثم `rest_*.json` + `manifest.json`) من `p5/knowledge/out/cp_import_v3/pilot_first/` منسوخة إلى `services/api/hq-knowledge/pilot/` في هذا الفرع (**لا** ملفات `p5/pilot/knowledge_pilot` القديمة: تتعارض مع v3 ⇒ `409 knowledge_version_conflict` عند الاستيراد الكامل لاحقًا)، فتدخل صورة الخدمة المؤقتة تلقائيًا (جذرها `/services/api`) دون أي سر أو نقل يدوي.
+- الحجم: 9 ملفات، 1275 سجلًا (1305 في v3 ناقص 30 محجوبة أدناه)، ≈2.1 MB (أكبر ملف 333 KB < سقف 1 MiB للطلب). لكل ملف: `first_mizan` 197، `rest_mizan_01..03` 200 لكل منها، `rest_mizan_04` 81، `first_rawaj` 173، `rest_rawaj_01` 13، `first_ibdaa` 200، `rest_ibdaa_01` 11. الاختبار يفرض: كل ملف ≤ 1 MB و≤200 سجل، المجموع ≤ 3 MB، بصمة المانيفست، نموذج `KnowledgeImportIn`، `sensitivity=public` و`scope_kind=global` فقط، وفحص التسريب `leak_findings` مع `basht-internal` = صفر.
+- المحتوى: نصوص رسمية عامة فقط (ZATCA، SDAIA/PDPL، وزارة التجارة، الموارد البشرية، W3C/WCAG، SAIP، GOSI). لا بيانات شخصية: البريد الوارد عناوين جهات عامة/أمثلة توضيحية في الأدلة (`cs@mc.gov.sa`، `info@zatca.gov.sa`، شركات افتراضية في أمثلة ZATCA، `fred@example.net`، `public-agwg-comments@w3.org`)؛ لا جوالات سعودية. **لا دليل تشغيل داخلي**: مفتاح `internal-release-rollback-runbook.md` (دليل تراجع معمار الداخلي) ليس في أي ملف (بحث `runbook|rollback|mimar` = صفر).
+- ⚠️ **المستودع `safwan5001-source/safwan-smart-assistant` عام (public)** (`gh api` ⇒ `"private": false`). لم يُدفع شيء.
+- **محجوب عن المستودع العام** (نص طرف ثالث مملوك لصاحبه؛ يُستورد لاحقًا عبر المسار الخاص)، 30 سجلًا، مسجّلة أيضًا في `manifest.json` (`withheld_from_public_repo`). بقية السجلات مطابقة بايتًا بايتًا لـv3، والملفات السبعة الأخرى مطابقة كما هي؛ أُعيد حساب `sha256` والعدد للملفين المتأثرين:
+  - `daftra-api-docs` (3، من `first_mizan.json`): `daftra-api-docs:14e041f1124e`، `daftra-api-docs:02d0f2b29298`، `daftra-api-docs:062e11f0e6f9`
+  - `snap-ad-policies` (27، من `first_rawaj.json`): `snap-ad-policies:a01929d3730d`، `snap-ad-policies:ff54919de887`، `snap-ad-policies:f1ad1651b903`، `snap-ad-policies:9d8804b342bf`، `snap-ad-policies:1b235fc58798`، `snap-ad-policies:93e7d3ca4d47`، `snap-ad-policies:93fc53bc67d3`، `snap-ad-policies:77049261d324`، `snap-ad-policies:e4ce4a0ba4fa`، `snap-ad-policies:0ccf6407a9b1`، `snap-ad-policies:b050d0a0d9e0`، `snap-ad-policies:e66479fbad4e`، `snap-ad-policies:3aba6e09f917`، `snap-ad-policies:b51d56f8f491`، `snap-ad-policies:36897a7b92f1`، `snap-ad-policies:f73674679fb5`، `snap-ad-policies:6b043a4ea9fe`، `snap-ad-policies:49ebcac61c24`، `snap-ad-policies:a06a4b6e9fe4`، `snap-ad-policies:491c5c9ab369`، `snap-ad-policies:8b029e760e21`، `snap-ad-policies:3da9a9ffa32c`، `snap-ad-policies:ecd018d5f012`، `snap-ad-policies:849aebd2dd05`، `snap-ad-policies:837b4b2af94a`، `snap-ad-policies:51b11d113d55`، `snap-ad-policies:d603aaaae9bb`
+  - أثره: استعلاما الفحص `Daftra` و`Prohibited Content` أُزيلا من الخطة؛ قسم «الامتثال» في مهمة رواج R-1 يعتمد على جلب صفحة السياسة بـ`broker__web_fetch_allowlisted` إلى أن تُستورد سجلات سناب.
 - الاستيراد idempotent (المفتاح+الإصدار+المحتوى ⇒ `unchanged`) وكل ملف «كل شيء أو لا شيء»، ويتوقف عند أول ملف مرفوض. **المستأجر قبل المعرفة.**
 - ملاحظة نشر: إضافة `services/api/hq-knowledge/**` تقع تحت مراقبة `safwan-api` (`/services/api/**`) فدمجها يعيد نشر الـAPI (بلا أثر وظيفي).
 
@@ -76,7 +80,7 @@
 8. `OWNER_OPS_ARGS` = `pilot-bootstrap docs/hq/pilot_plan.json` ⇒ نشر ⇒ السجل: أسطر `step` ثم `check … PASS` ثم `{"ok": true, …}`. أي `FAIL` ⇒ توقف وأرسل السطر.
 9. `OWNER_OPS_ARGS` = `kill-switch-drill ibdaa` ⇒ `{"ok": true}` (قبل أول مهمة، `pilot_tenants_budgets_quotas.md §3`).
 10. المهام والمتابعة: `OWNER_OPS_ARGS` = `post /tasks/delegate '<جسم المهمة>'`، ثم `post /tasks/reports '…'`، `post /audit/gateway-events '{"limit":200}'`، `post /usage/summary '{"agent_id":"mizan"}'`.
-11. لاحقًا (بقية المعرفة): `OWNER_OPS_ARGS` = `import-knowledge hq-knowledge/pilot` ⇒ `inserted 701, unchanged 600`.
+11. لاحقًا (بقية المعرفة): `OWNER_OPS_ARGS` = `import-knowledge hq-knowledge/pilot` ⇒ `inserted 705, unchanged 570`.
 12. **بعد الانتهاء:** `delete-service {serviceId: <hq-owner-ops>, environmentId: APP-env}`.
 - `HQ_CP_URL` بـ`http` مقبول فقط لنطاق `*.railway.internal` (غير ذلك ⇒ خروج 2)؛ لا تحويلات (redirect) ولا proxy.
 - كل تشغيل = نشر واحد ينتهي (NEVER)؛ حالة النشر «Crashed» تعني خروجًا غير صفري ⇒ اقرأ آخر سطر في السجل.

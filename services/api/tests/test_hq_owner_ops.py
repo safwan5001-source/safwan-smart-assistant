@@ -166,11 +166,11 @@ def test_pilot_bootstrap_imports_the_first_knowledge_files_and_smokes_them(hq, m
     monkeypatch.chdir(API)                     # the job's working directory: the API root (knowledge paths are relative to it)
     rc, out = _run(hq, ["pilot-bootstrap", _plan(tmp_path, knowledge=True)])
     assert rc == 0, [x for x in out if x.get("result") == "FAIL" or x.get("ok") is False]
-    assert out[[i for i, x in enumerate(out) if "total" in x][0]]["total"]["inserted"] == 600
+    assert out[[i for i, x in enumerate(out) if "total" in x][0]]["total"]["inserted"] == 570
     assert all(x["result"] == "PASS" for x in out if x.get("check", "").startswith("knowledge search"))
-    assert owner_sql.execute("SELECT count(*) FROM hq.knowledge_records WHERE status = 'approved'").fetchone()[0] == 600
+    assert owner_sql.execute("SELECT count(*) FROM hq.knowledge_records WHERE status = 'approved'").fetchone()[0] == 570
     rc, out = _run(hq, ["import-knowledge", str(KNOWLEDGE)])                        # later: the whole set, in manifest order
-    assert rc == 0 and out[-1]["total"] == {"batches": 9, "records": 1301, "inserted": 701, "unchanged": 600, "retired": 0}
+    assert rc == 0 and out[-1]["total"] == {"batches": 9, "records": 1275, "inserted": 705, "unchanged": 570, "retired": 0}
 
 
 def test_pilot_bootstrap_stops_at_the_first_unexpected_answer(hq, monkeypatch, owner_sql, tmp_path):
@@ -311,7 +311,11 @@ def test_committed_pilot_knowledge_files_are_valid_small_and_match_the_manifest(
         assert {r["sensitivity"] for r in recs} == {"public"} and {r["scope_kind"] for r in recs} == {"global"}
         assert leak_findings(recs, [{"tenant_id": "basht-internal", "display_name": "باشت — تشغيل داخلي"}], []) == []
         keys |= {r["seed_key"] for r in recs}
-    assert total <= 3_000_000 and len(keys) == man["records"] == 1301
+    assert total <= 3_000_000 and len(keys) == man["records"] == 1275
+    # third parties' own texts are withheld from the public repo (imported later through the private path)
+    withheld = man["withheld_from_public_repo"]
+    assert sorted(withheld["sources"]) == ["daftra-api-docs", "snap-ad-policies"] and len(withheld["seed_keys"]) == 30
+    assert not {k.split(":")[0] for k in keys} & set(withheld["sources"]) and not keys & set(withheld["seed_keys"])
 
 
 def test_import_checks_every_file_before_sending_the_first(monkeypatch, tmp_path):
