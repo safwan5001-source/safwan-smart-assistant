@@ -128,6 +128,7 @@ def test_delegation_dispatch_wake_report_review_loop(hq, monkeypatch):
     assert woke["status"] == "woken"
     url, token, body = sent[-1]
     assert body["agentId"] == "mizan" and body["deliver"] is False and body["sessionKey"].startswith("hook:hq:")
+    assert body["sessionMode"] == "persistent"          # else OpenClaw runs the wake in an isolated cron session the run guard refuses
     assert "Match payments to invoices" in body["message"] and task["task_id"] in body["message"]
     assert ok(hq.owner(f"{P}/tasks/dispatch", {}))["processed"] == 0                         # never woken twice
     # the specialist works from THAT session: status, then its report
