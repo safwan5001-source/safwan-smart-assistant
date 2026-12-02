@@ -156,11 +156,13 @@ def dispatch_pending(conn: psycopg.Connection, p: Principal, *, limit: int = 20)
         require_owner(p)                                               # for a manual sweep from the app)
     # (round 4) a `proposed` task (an owner-gated cross-tenant delegation) is not even looked at: it would be re-marked every sweep and fill
     # the batch with no-ops. Its dispatch stays pending (reason awaiting_owner_acceptance from the delegation) and is picked up by the first
-    # sweep after the owner accepts it. (Round 5 review) the same for a task whose PARENT chain holds a proposed task
-    # (hq.task_chain_proposed, migrations_hq/0018; since 0018 no task can be created under a proposed parent, so this is belt and braces).
-    rows = _all(conn, "SELECT d.tenant_id, d.task_id, d.agent_id, d.brief, d.attempts, d.kind, t.title, t.state, t.assignee, a.trust_domain, a.readiness"
+    # sweep after the owner accepts it. (Round 5 review) the same for a task whose ANCESTOR chain holds a proposed task (since 0018 no task can
+    # be created under a proposed parent, so this is belt and braces); main's task under a finished (done / failed / cancelled) ancestor is
+    # never woken: its dispatch is blocked for good (`parent_not_live`). hq.task_chain_blocker, migrations_hq/0018.
+    rows = _all(conn, "SELECT d.tenant_id, d.task_id, d.agent_id, d.brief, d.attempts, d.kind, t.title, t.state, t.assignee, t.created_by,"
+                      " a.trust_domain, a.readiness, hq.task_chain_blocker(d.tenant_id, d.task_id) AS chain"
                       " FROM hq.task_dispatches d JOIN hq.tasks t USING (tenant_id, task_id) JOIN hq.agents a ON a.agent_id = d.agent_id"
-                      " WHERE d.status = 'pending' AND t.state <> 'proposed' AND hq.task_chain_proposed(d.tenant_id, d.task_id) IS FALSE"
+                      " WHERE d.status = 'pending' AND t.state <> 'proposed' AND hq.task_chain_blocker(d.tenant_id, d.task_id) IN ('live', 'terminal')"
                       " ORDER BY d.updated_at LIMIT %s FOR UPDATE OF d SKIP LOCKED", (limit,))
     out = []
     for r in rows:
@@ -192,6 +194,11 @@ def _dispatch_one(conn, p, r, mark, audit, bind_session, preflight_reasons, quot
             return
         if r["state"] not in ("assigned", "in_progress"):
             mark("cancelled", f"task_{r['state']}")
+            return
+        if r.get("chain") == "terminal" and r.get("created_by") == "agent:main":   # (round 5 review C6) the anchor main worked under ended
+            mark("blocked", "parent_not_live")                          # permanent: a finished task never comes back
+            audit(conn, p, "task.dispatch", "blocked", tenant=r["tenant_id"], task=r["task_id"],
+                  detail={"agent": r["agent_id"], "reason": "parent_not_live"})
             return
         if r["assignee"] != r["agent_id"]:                              # P3-R H3: reassigned after delegation
             mark("cancelled", "reassigned")

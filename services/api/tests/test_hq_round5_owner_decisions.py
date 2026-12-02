@@ -258,7 +258,7 @@ def test_the_dispatcher_never_wakes_a_task_under_a_proposed_parent(hq, owner_sql
     assert res["processed"] == 0 and sent == []
     assert owner_sql.execute("SELECT status FROM hq.task_dispatches WHERE task_id = %s", (kid,)).fetchone()[0] == "pending"
     with as_principal(hq_db.runtime_dsn, agent_principal("main")) as c:                 # answers the owner / dispatcher only
-        assert c.execute("SELECT hq.task_chain_proposed('beta', %s)", (kid,)).fetchone()[0] is None
+        assert c.execute("SELECT hq.task_chain_blocker('beta', %s)", (kid,)).fetchone()[0] is None
 
 
 def test_created_by_must_be_the_inserting_principal(hq, owner_sql, hq_db):
@@ -346,6 +346,8 @@ def test_every_main_rooted_insert_writes_one_digest_event(hq, owner_sql, hq_db):
     ok(dlg(hq, "beta", "rawaj", parent_task_id=new_task(hq, tenant="alpha", assignee="mimar")["task_id"]))
     ok(dlg(hq, "beta", "rawaj", parent_task_id=new_task(hq, tenant="beta", assignee="rawaj")["task_id"]))
     assert owner_sql.execute("SELECT count(*) FROM hq.audit_events WHERE action = 'task.main_top_level'").fetchone()[0] == 4
+    other = owner_sql.execute("SELECT detail FROM hq.audit_events WHERE action = 'task.main_created' ORDER BY seq").fetchall()
+    assert [(d[0]["rooted"], d[0]["owner_gate"], d[0]["notify_owner"]) for d in other] == [(False, "cross_tenant", True), (False, None, True)]
 
 
 def test_cancelling_frees_the_open_cap_but_never_the_hourly_cap(hq, owner_sql):
@@ -421,6 +423,207 @@ def test_an_upgrade_backfills_origin_for_existing_tasks(tmp_path):
         next(gen, None)
 
 
+# ── second review round (C1..C7) ──────────────────────────────────────────────────────────────────────────────────────────────
+PRIN_SQL = ("SELECT set_config('hq.principal', 'agent', true), set_config('hq.agent_id', %s, true), set_config('hq.gateway', %s, true)")
+
+
+def test_task_creation_refuses_repeatable_read(hq, hq_db, owner_sql):
+    """C1: under REPEATABLE READ the guard read the snapshot taken before main's advisory lock (6 parallel inserts passed a cap of 2; a kill
+    switch turned on after the snapshot was not seen). Every principal-bound insert now needs READ COMMITTED."""
+    import threading
+
+    seed(hq)
+    owner_sql.execute("UPDATE hq.limits SET value = 2 WHERE name = 'main_task_creations_per_hour'")
+    anchor = new_task(hq, tenant="beta", assignee="rawaj", title="owner anchor")
+    barrier, res = threading.Barrier(6), []
+
+    def worker(i):
+        with psycopg.connect(hq_db.runtime_dsn, autocommit=True) as c:
+            try:
+                c.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+                c.execute(PRIN_SQL, ("main", "TD-A"))
+                c.execute("SELECT count(*) FROM hq.tasks").fetchone()
+                barrier.wait()
+                c.execute(RAW_MAIN, ("beta", "rawaj", "agent:main", f"rr-glob-{i:04d}", anchor["task_id"]))
+                c.execute("COMMIT")
+                res.append("ok")
+            except psycopg.Error as e:
+                res.append(e.sqlstate)
+
+    ts = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert res == ["25000"] * 6                                                           # invalid_transaction_state
+    for agent, gw, by in (("main", "TD-A", "agent:main"), ("rawaj", "TD-A", "agent:rawaj")):
+        with psycopg.connect(hq_db.runtime_dsn, autocommit=True) as c:
+            c.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+            c.execute(PRIN_SQL, (agent, gw))
+            with pytest.raises(psycopg.Error, match="task creation requires READ COMMITTED"):
+                c.execute(RAW_MAIN, ("beta", "rawaj", by, f"rr-{agent}-0001", None))
+    assert owner_sql.execute("SELECT count(*) FROM hq.tasks WHERE idempotency_key LIKE 'rr-%%'").fetchone()[0] == 0
+
+
+def test_created_at_is_the_insert_time_not_the_transaction_start(hq, hq_db):
+    """C2: now() is the transaction start; the stamp (and the windows) use clock_timestamp()."""
+    import time
+
+    seed(hq)
+    with as_principal(hq_db.runtime_dsn, agent_principal("main")) as c:
+        time.sleep(1.5)
+        c.execute(RAW_MAIN, ("beta", "rawaj", "agent:main", "slow-tx-0001", None))
+        lag = c.execute("SELECT extract(epoch FROM clock_timestamp() - created_at), extract(epoch FROM created_at - now())"
+                        " FROM hq.tasks WHERE idempotency_key = 'slow-tx-0001'").fetchone()
+    assert lag[0] < 1 and lag[1] > 1
+
+
+def test_a_concurrent_cancel_of_the_parent_is_seen(hq, hq_db, owner_sql):
+    """C3: the FK takes KEY SHARE only, which does not conflict with the owner's cancel; the guard locks the parent FOR SHARE, waits for the
+    cancel and then sees it."""
+    import threading
+
+    seed(hq)
+    anchor = new_task(hq, tenant="beta", assignee="rawaj", title="owner anchor")
+    oc = psycopg.connect(hq_db.runtime_dsn, autocommit=True)
+    try:
+        oc.execute("BEGIN")
+        oc.execute("SELECT set_config('hq.principal', 'owner', true), set_config('hq.owner_ref', 'x', true)")
+        oc.execute("UPDATE hq.tasks SET state = 'cancelled' WHERE tenant_id = 'beta' AND task_id = %s", (anchor["task_id"],))
+        out = {}
+
+        def child():
+            try:
+                raw_as(hq_db, "main", "beta", "race-kid-0001", parent=anchor["task_id"])
+                out["r"] = "inserted"
+            except psycopg.Error as e:
+                out["r"] = str(e).splitlines()[0]
+
+        t = threading.Thread(target=child)
+        t.start()
+        t.join(2)
+        assert t.is_alive()                                                                # waits for the owner's transaction
+        oc.execute("COMMIT")
+        t.join(10)
+    finally:
+        oc.close()
+    assert out["r"] == "parent task not live"
+
+
+def test_finished_parents_block_only_mains_work(hq, owner_sql, hq_db):
+    """C4: the live-parent rule blocked overseers' requests under a failed task and the owner's follow-ups under a done one. A `proposed`
+    parent is refused for everyone; a finished one only for main's `work`."""
+    seed(hq)
+    failed = new_task(hq, tenant="alpha", assignee="mizan")
+    for s in ("in_progress", "failed"):
+        ok(hq.owner(f"{P}/tasks/transition", {"tenant_id": "alpha", "task_id": failed["task_id"], "to_state": s}))
+    for kind in ("remediation_request", "evidence_request"):
+        r = hq.agent("miyar", f"{P}/tasks", {"tenant_id": "alpha", "title": "fix it", "idempotency_key": f"ov-{kind[:3]}-000001",
+                                             "kind": kind, "parent_task_id": failed["task_id"]}, auto_session=False)
+        assert ok(r)["task"]["state"] == "proposed"
+    done = new_task(hq, tenant="alpha", assignee="mizan")
+    for s in ("in_progress", "done"):
+        ok(hq.owner(f"{P}/tasks/transition", {"tenant_id": "alpha", "task_id": done["task_id"], "to_state": s}))
+    fu = ok(hq.owner(f"{P}/tasks", {"tenant_id": "alpha", "title": "follow-up", "idempotency_key": "own-fu-00001", "parent_task_id": done["task_id"]}))
+    assert fu["task"]["state"] == "queued"
+    owner_dlg = {"tenant_id": "alpha", "title": "follow-up 2", "assignee": "mizan", "brief": "b", "idempotency_key": "own-fu-00002",
+                 "parent_task_id": done["task_id"]}
+    ok(hq.owner(f"{P}/tasks/delegate", owner_dlg))
+    assert rc(dlg(hq, "alpha", parent_task_id=done["task_id"])) == (409, "parent_not_live")       # main's work: refused
+    with pytest.raises(psycopg.Error, match="parent task not live"):
+        raw_as(hq_db, "main", "alpha", "raw-done-0001", parent=done["task_id"], assignee="mizan")
+    # main's AUDIT request under a finished owner task is allowed, but it is main-rooted (no live owner anchor): the caps apply
+    caps(hq, "alpha", 0, 0)
+    r = dlg(hq, "alpha", "miyar", kind="audit_request", parent_task_id=done["task_id"])
+    assert rc(r) == (409, "open_top_level_cap")
+    caps(hq, "alpha", 5, 5)
+    assert ok(dlg(hq, "alpha", "miyar", kind="audit_request", parent_task_id=done["task_id"]))["task"]["origin"] == "main_top_level_tree"
+
+
+def test_the_origin_task_of_a_proposal_is_no_oracle(hq, hq_db, owner_sql):
+    """C5: a raw proposal whose origin task is in a tenant main cannot read answered differently for a dead, a live and a missing task."""
+    seed(hq, access={("main", "beta"): "write", ("rawaj", "beta"): "write"})               # main: NO access to alpha
+    dead = new_task(hq, tenant="alpha", assignee="mizan", title="secret alpha")
+    ok(hq.owner(f"{P}/tasks/transition", {"tenant_id": "alpha", "task_id": dead["task_id"], "to_state": "cancelled"}))
+    live = new_task(hq, tenant="alpha", assignee="mizan", title="secret alpha 2")
+    q = ("INSERT INTO hq.tasks (tenant_id, title, assignee, created_by, idempotency_key, state, owner_gate, origin_tenant_id, origin_task_id)"
+         " VALUES ('beta', 'p', 'rawaj', 'agent:main', %s, 'proposed', 'cross_tenant', 'alpha', %s)")
+    answers = set()
+    for name, tid in [("dead", dead["task_id"]), ("live", live["task_id"]), ("random", uuid.uuid4())]:
+        with as_principal(hq_db.runtime_dsn, agent_principal("main")) as c, pytest.raises(psycopg.Error) as ei:
+            c.execute(q, (f"orac-{name}-0001", tid))
+        answers.add((ei.value.sqlstate, str(ei.value).splitlines()[0]))
+    assert answers == {("HQ409", "parent task not live")}
+
+
+def test_mains_work_under_an_owner_anchor_is_digested_and_dies_with_the_anchor(hq, owner_sql, monkeypatch):
+    """C6: under a live owner task main's work needs draft only and has no per-tenant caps (by design: hold / kill switch, DLP, the global
+    counter and the digest govern it); every such task writes `task.main_created`, and once the owner ends the anchor the dispatcher blocks
+    the pending dispatches of main's children instead of waking them. The owner's own follow-up under a finished task is woken."""
+    from app.hq import dispatch
+    seed(hq)
+    sent = []
+    monkeypatch.setattr(dispatch, "SENDER", lambda url, token, body: (sent.append(body) or (200, "")))
+    monkeypatch.setenv("HQ_HOOKS_URL_TDA", "http://127.0.0.1:9/hooks/agent")
+    monkeypatch.setenv("HQ_HOOKS_TOKEN_TDA", "lab-hooks-token-0123456789abcdef")
+    ok(hq.owner(f"{P}/tenants/access", {"agent_id": "main", "tenant_id": "beta", "access": "draft"}))
+    caps(hq, "beta", 0, 0)
+    anchor = new_task(hq, tenant="beta", assignee="rawaj", title="owner anchor")
+    kids = [ok(dlg(hq, "beta", "rawaj", parent_task_id=anchor["task_id"]))["task"] for _ in range(3)]
+    assert {k["origin"] for k in kids} == {None}
+    ev = owner_sql.execute("SELECT task_id::text, detail FROM hq.audit_events WHERE action = 'task.main_created' ORDER BY seq").fetchall()
+    assert [e[0] for e in ev] == [k["task_id"] for k in kids]
+    assert [(e[1]["rooted"], e[1]["main_last_hour"], e[1]["main_per_hour"], e[1]["notify_owner"]) for e in ev] == \
+        [(False, i, 20, True) for i in (1, 2, 3)]
+    ok(hq.owner(f"{P}/tasks/transition", {"tenant_id": "beta", "task_id": anchor["task_id"], "to_state": "cancelled"}))
+    owner_kid = ok(hq.owner(f"{P}/tasks/delegate", {"tenant_id": "beta", "title": "owner follow-up", "assignee": "rawaj", "brief": "b",
+                                                    "idempotency_key": "own-fu-anchor-1", "parent_task_id": anchor["task_id"]}))["task"]
+    res = ok(hq.dispatcher(f"{P}/tasks/dispatch", {"limit": 20}))
+    by_task = {r["task_id"]: (r["status"], r["reason"]) for r in res["results"]}
+    assert {by_task[k["task_id"]] for k in kids} == {("blocked", "parent_not_live")}
+    assert by_task[owner_kid["task_id"]] == ("woken", None) and len(sent) == 1
+    assert owner_sql.execute("SELECT count(*) FROM hq.audit_events WHERE action = 'task.dispatch' AND outcome = 'blocked'").fetchone()[0] == 3
+
+
+def test_the_0018_rollback_block_restores_the_0017_schema(tmp_path):
+    """The rollback block of 0018 leaves the hq schema exactly as 0017 left it (pg_dump --schema-only), and 0018 re-applies."""
+    import re
+    import shutil
+    import subprocess
+
+    from app.db.migrate import migrate
+    from app.hq.migrate import HQ_MIGRATIONS_DIR, migrate_hq
+    from tests import pg_support
+
+    if shutil.which("pg_dump") is None:
+        pytest.skip("pg_dump not installed")
+    old = tmp_path / "upto_0017"
+    old.mkdir()
+    for f in HQ_MIGRATIONS_DIR.glob("*.sql"):
+        if f.name[:4] <= "0017":
+            shutil.copy(f, old / f.name)
+    body = (HQ_MIGRATIONS_DIR / "0018_hq_round5_top_level_caps_explicit_shares.sql").read_text()
+    block = re.search(r"-- ROLLBACK-BEGIN.*?\n(.*?)-- ROLLBACK-END", body, re.S).group(1)
+    down = "\n".join(line[5:] if line.startswith("--   ") else "" for line in block.splitlines())
+
+    def dump(dsn):
+        out = subprocess.run(["pg_dump", "--schema-only", "--schema=hq", "--no-owner", dsn], capture_output=True, text=True, check=True).stdout
+        return [ln for ln in out.splitlines() if not ln.startswith(("\\restrict", "\\unrestrict"))]
+
+    gen = pg_support.fresh_database(pg_support.admin_url())
+    dsn = next(gen)
+    try:
+        with psycopg.connect(dsn, autocommit=True) as c:
+            migrate(c)
+            migrate_hq(c, old)
+            before = dump(dsn)
+            assert migrate_hq(c) == ["0018"]
+            with c.transaction():
+                c.execute(down)
+            assert dump(dsn) == before
+            assert migrate_hq(c) == ["0018"]
+    finally:
+        next(gen, None)
+
+
 def test_helper_functions_are_no_oracle_for_other_agents(hq, hq_db, owner_sql):
     """Review L6: hq.main_creation_held was executable by every agent and told them other tenants' kill switches / holds; the caps table
     was readable by every agent."""
@@ -432,7 +635,7 @@ def test_helper_functions_are_no_oracle_for_other_agents(hq, hq_db, owner_sql):
             c.execute(sql)
     with as_principal(hq_db.runtime_dsn, agent_principal("mizan")) as c:
         assert c.execute("SELECT * FROM hq.top_level_caps").fetchall() == []
-        assert c.execute("SELECT hq.task_chain_proposed('alpha', gen_random_uuid())").fetchone()[0] is None
+        assert c.execute("SELECT hq.task_chain_blocker('alpha', gen_random_uuid())").fetchone()[0] is None
     with as_principal(hq_db.runtime_dsn, agent_principal("main")) as c:
         assert sorted(r[0] for r in c.execute("SELECT scope FROM hq.top_level_caps")) == ["*", "beta"]
     rows = owner_sql.execute("SELECT p.oid::regprocedure::text FROM pg_proc p WHERE p.pronamespace = 'hq'::regnamespace AND p.proname IN"

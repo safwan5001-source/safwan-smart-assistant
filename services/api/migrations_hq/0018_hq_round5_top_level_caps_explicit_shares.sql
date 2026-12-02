@@ -8,8 +8,9 @@
 --       main, the tenant or the parent; for a main-rooted one also WRITE access to the target tenant, fewer than `open_max` open
 --       (non-terminal) main-rooted tasks of main in the tenant and fewer than `per_hour` created in the last hour (hq.top_level_caps: per
 --       tenant, else the '*' row; default 10 open / 5 per hour; 0 = revoked; no row at all = 0, fail closed). For every principal: a parent
---       must be live (not proposed, not terminal), `created_by` must be the inserting principal and `created_at` is the database clock.
---       An AFTER INSERT trigger writes the owner's digest event (`task.main_top_level`) for every main-rooted row. An exact replay of an
+--       must not be proposed (for main's work not finished either), `created_by` must be the inserting principal, `created_at` is the
+--       database clock and the transaction must be READ COMMITTED. An AFTER INSERT trigger writes the owner's digest event for every task
+--       main creates (`task.main_top_level` when main-rooted, `task.main_created` otherwise). An exact replay of an
 --       existing idempotency key is never refused here. DLP of the free text is the API's (not in the database).
 --       Caps are owner-editable through hq.set_top_level_caps (owner principal only); the runtime role has SELECT only on the table.
 --   (2) replaces open decision 3: notes and artifacts stay ISOLATED by default (task chain, same trust domain). A writer may SHARE a row
@@ -35,7 +36,7 @@
 --   GRANT EXECUTE ON FUNCTION hq.artifact_put(text, uuid, text, text, text, text, text), hq.note_put(text, uuid, text, text, text, text) TO safwan_app;
 --   ALTER TABLE hq.notes DROP COLUMN IF EXISTS share_task_id;
 --   ALTER TABLE hq.artifacts DROP COLUMN IF EXISTS share_task_id;
---   DROP FUNCTION IF EXISTS hq.task_chain_proposed(text, uuid);
+--   DROP FUNCTION IF EXISTS hq.task_chain_blocker(text, uuid);
 --   DROP TRIGGER IF EXISTS tasks_main_creation_digest ON hq.tasks;
 --   DROP FUNCTION IF EXISTS hq.tasks_main_creation_digest();
 --   DROP TRIGGER IF EXISTS tasks_main_creation_guard ON hq.tasks;
@@ -125,12 +126,17 @@ AS $$
 $$;
 
 -- every INSERT into hq.tasks by an owner / agent principal:
+--   * READ COMMITTED only (round-5 review C1): the counts and checks below are read after main's advisory lock; under REPEATABLE READ /
+--     SERIALIZABLE they would read the snapshot taken before the lock (stale counters, kill switches, parent states);
 --   * `created_by` must be the inserting principal ('owner' / 'agent:<id>'): no forged creator escapes the counters below;
---   * `created_at` / `updated_at` are the database's clock (a backdated row would escape the hourly counters);
---   * a parent (and the origin task of a cross-tenant proposal) must be LIVE: not `proposed`, not done / failed / cancelled (an
---     unaccepted proposal or a finished task is no anchor for new work);
+--   * `created_at` / `updated_at` are the database's clock at the insert (clock_timestamp(): a backdated row, or the start time of a long
+--     transaction, would escape the hourly counters);
+--   * the parent (and the origin task of a cross-tenant proposal) is locked FOR SHARE (a concurrent cancel waits, or is seen) and must
+--     not be `proposed` (everyone); a TERMINAL (done / failed / cancelled) parent is refused for main's `work` only (owners' follow-ups
+--     and overseers' evidence / remediation requests under a finished task stay allowed). The origin task of a cross-tenant proposal must
+--     also be readable by the caller and exist: every failure there is the same refusal (no oracle on another tenant);
 --   * `origin` is computed (never taken from input): for main, EVERY task is main-rooted (`main_top_level` without a parent,
---     `main_top_level_tree` under one) unless it is an owner-gated cross-tenant proposal or its parent is a live task the OWNER created
+--     `main_top_level_tree` under one) unless it is an owner-gated cross-tenant proposal or its parent is a LIVE task the OWNER created
 --     outside a main-rooted tree; for everybody else it is inherited from a main-rooted parent;
 --   * for main: the global hourly counter and the hold / kill switch check for every task; write access, the open cap and the per-tenant
 --     hourly cap for a main-rooted one.
@@ -144,6 +150,7 @@ DECLARE
   v_pstate    text;
   v_pcreator  text;
   v_porig     text;
+  v_ostate    text;
   v_limit     integer;
   v_open      integer;
   v_hour      integer;
@@ -155,12 +162,15 @@ BEGIN
     RETURN NEW;
   END IF;
   IF v_principal IS NOT NULL THEN
+    IF pg_catalog.current_setting('transaction_isolation') <> 'read committed' THEN
+      RAISE EXCEPTION 'task creation requires READ COMMITTED' USING ERRCODE = 'invalid_transaction_state';
+    END IF;
     IF NEW.created_by IS DISTINCT FROM (CASE WHEN v_principal = 'owner' THEN 'owner'
                                              WHEN v_principal = 'agent' THEN 'agent:' || hq.current_agent() END) THEN
       RAISE EXCEPTION 'created_by must be the inserting principal' USING ERRCODE = 'insufficient_privilege';
     END IF;
-    NEW.created_at := pg_catalog.now();
-    NEW.updated_at := pg_catalog.now();
+    NEW.created_at := pg_catalog.clock_timestamp();
+    NEW.updated_at := NEW.created_at;
   END IF;
   IF v_main THEN
     -- the same lock as store.main_creation_gate: main's creations are counted one at a time
@@ -171,18 +181,23 @@ BEGIN
   END IF;
   IF NEW.parent_task_id IS NOT NULL THEN
     SELECT t.state, t.created_by, t.origin INTO v_pstate, v_pcreator, v_porig
-      FROM hq.tasks t WHERE t.tenant_id = NEW.tenant_id AND t.task_id = NEW.parent_task_id;
-    IF v_pstate IN ('proposed', 'done', 'failed', 'cancelled') THEN
+      FROM hq.tasks t WHERE t.tenant_id = NEW.tenant_id AND t.task_id = NEW.parent_task_id FOR SHARE;
+    IF v_pstate = 'proposed' OR (v_main AND NEW.kind = 'work' AND v_pstate IN ('done', 'failed', 'cancelled')) THEN
       RAISE EXCEPTION 'parent task not live' USING ERRCODE = 'HQ409';
     END IF;
   END IF;
-  IF NEW.origin_task_id IS NOT NULL AND EXISTS (SELECT 1 FROM hq.tasks t WHERE t.tenant_id = NEW.origin_tenant_id
-         AND t.task_id = NEW.origin_task_id AND t.state IN ('proposed', 'done', 'failed', 'cancelled')) THEN
-    RAISE EXCEPTION 'parent task not live' USING ERRCODE = 'HQ409';
+  IF NEW.origin_task_id IS NOT NULL AND NEW.origin_tenant_id IS DISTINCT FROM NEW.tenant_id THEN   -- (the same tenant: the CHECK refuses)
+    IF v_principal IS NOT NULL AND NOT hq.agent_can_access(NEW.origin_tenant_id, 'read') THEN
+      RAISE EXCEPTION 'parent task not live' USING ERRCODE = 'HQ409';
+    END IF;
+    SELECT t.state INTO v_ostate FROM hq.tasks t WHERE t.tenant_id = NEW.origin_tenant_id AND t.task_id = NEW.origin_task_id FOR SHARE;
+    IF NOT FOUND OR v_ostate = 'proposed' OR (v_main AND NEW.kind = 'work' AND v_ostate IN ('done', 'failed', 'cancelled')) THEN
+      RAISE EXCEPTION 'parent task not live' USING ERRCODE = 'HQ409';
+    END IF;
   END IF;
   IF v_main THEN
     NEW.origin := CASE WHEN NEW.parent_task_id IS NULL THEN (CASE WHEN NEW.owner_gate IS NULL THEN 'main_top_level' END)
-                       WHEN v_pcreator = 'owner' AND v_porig IS NULL THEN NULL
+                       WHEN v_pcreator = 'owner' AND v_porig IS NULL AND v_pstate NOT IN ('done', 'failed', 'cancelled') THEN NULL
                        ELSE 'main_top_level_tree' END;
   ELSE
     NEW.origin := CASE WHEN v_porig IS NOT NULL THEN 'main_top_level_tree' END;
@@ -190,7 +205,7 @@ BEGIN
   END IF;
   v_limit := coalesce((SELECT l.value FROM hq.limits l WHERE l.name = 'main_task_creations_per_hour'), 20);
   IF (SELECT pg_catalog.count(*) FROM hq.tasks t WHERE t.created_by = 'agent:main'
-         AND t.created_at > pg_catalog.now() - interval '1 hour') >= v_limit THEN
+         AND t.created_at > pg_catalog.clock_timestamp() - interval '1 hour') >= v_limit THEN
     RAISE EXCEPTION 'main task creation rate limit' USING ERRCODE = 'HQ429';
   END IF;
   IF hq.main_creation_held(NEW.tenant_id, NEW.parent_task_id) THEN
@@ -209,7 +224,7 @@ BEGIN
   END IF;
   -- every main-rooted task created in the last hour counts, whatever its state now (cancelling frees the open cap, never this one)
   IF (SELECT pg_catalog.count(*) FROM hq.tasks t WHERE t.tenant_id = NEW.tenant_id AND t.created_by = 'agent:main'
-         AND t.origin IS NOT NULL AND t.created_at > pg_catalog.now() - interval '1 hour') >= v_hour THEN
+         AND t.origin IS NOT NULL AND t.created_at > pg_catalog.clock_timestamp() - interval '1 hour') >= v_hour THEN
     RAISE EXCEPTION 'top-level rate limit' USING ERRCODE = 'HQ429';
   END IF;
   RETURN NEW;
@@ -217,48 +232,60 @@ END
 $$;
 CREATE TRIGGER tasks_main_creation_guard BEFORE INSERT OR UPDATE ON hq.tasks FOR EACH ROW EXECUTE FUNCTION hq.tasks_main_creation_guard();
 
--- the owner's digest entry for EVERY main-rooted task main creates, whatever the route (API or raw SQL): one `task.main_top_level` audit
--- event (notify_owner) per inserted row, with the counts against the caps. A replay inserts nothing and writes nothing.
--- `via` is informational: the API sets hq.create_via ('tasks' / 'delegate') for its own inserts; anything else is 'sql'.
+-- the owner's digest entry for EVERY task main creates, whatever the route (API or raw SQL), one audit event per inserted row
+-- (notify_owner): `task.main_top_level` for a main-rooted task, `task.main_created` for the others (a cross-tenant proposal, work under a
+-- live owner-created task), with `rooted`, the tenant's main-rooted counts against its caps and main's global last-hour count against
+-- its limit. A replay inserts nothing and writes nothing. `via` is informational only: the API sets hq.create_via ('tasks' / 'delegate')
+-- for its own inserts, any other insert says 'sql', and a raw-SQL caller can set the setting itself (it proves nothing).
 CREATE FUNCTION hq.tasks_main_creation_digest() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
-  v_caps record;
-  v_open bigint;
-  v_hour bigint;
-  v_via  text := pg_catalog.current_setting('hq.create_via', true);
+  v_caps  record;
+  v_open  bigint;
+  v_hour  bigint;
+  v_glob  bigint;
+  v_limit integer := coalesce((SELECT l.value FROM hq.limits l WHERE l.name = 'main_task_creations_per_hour'), 20);
+  v_via   text := pg_catalog.current_setting('hq.create_via', true);
 BEGIN
-  IF NEW.origin IS NULL OR NEW.created_by <> 'agent:main' THEN
+  IF NEW.created_by <> 'agent:main' THEN
     RETURN NULL;
   END IF;
   SELECT c.open_max, c.per_hour INTO v_caps FROM hq.top_level_caps_of(NEW.tenant_id) c;
   SELECT pg_catalog.count(*) FILTER (WHERE t.state NOT IN ('done', 'failed', 'cancelled')),
-         pg_catalog.count(*) FILTER (WHERE t.created_at > pg_catalog.now() - interval '1 hour')
+         pg_catalog.count(*) FILTER (WHERE t.created_at > pg_catalog.clock_timestamp() - interval '1 hour')
     INTO v_open, v_hour
     FROM hq.tasks t WHERE t.tenant_id = NEW.tenant_id AND t.created_by = 'agent:main' AND t.origin IS NOT NULL;
-  PERFORM hq.audit_append('agent:main', 'TD-A', 'main', NEW.tenant_id, NEW.task_id, 'task.main_top_level', NULL, NULL, 'created', NULL,
-                          pg_catalog.jsonb_build_object('origin', NEW.origin, 'parent', NEW.parent_task_id, 'assignee', NEW.assignee,
-                                                        'kind', NEW.kind, 'via', CASE WHEN v_via IN ('tasks', 'delegate') THEN v_via ELSE 'sql' END,
+  SELECT pg_catalog.count(*) INTO v_glob FROM hq.tasks t
+   WHERE t.created_by = 'agent:main' AND t.created_at > pg_catalog.clock_timestamp() - interval '1 hour';
+  PERFORM hq.audit_append('agent:main', 'TD-A', 'main', NEW.tenant_id, NEW.task_id,
+                          CASE WHEN NEW.origin IS NOT NULL THEN 'task.main_top_level' ELSE 'task.main_created' END, NULL, NULL, 'created', NULL,
+                          pg_catalog.jsonb_build_object('origin', NEW.origin, 'rooted', NEW.origin IS NOT NULL, 'parent', NEW.parent_task_id,
+                                                        'owner_gate', NEW.owner_gate, 'assignee', NEW.assignee, 'kind', NEW.kind,
+                                                        'via', CASE WHEN v_via IN ('tasks', 'delegate') THEN v_via ELSE 'sql' END,
                                                         'open', v_open, 'open_max', v_caps.open_max, 'last_hour', v_hour,
-                                                        'per_hour', v_caps.per_hour, 'notify_owner', true));
+                                                        'per_hour', v_caps.per_hour, 'main_last_hour', v_glob, 'main_per_hour', v_limit,
+                                                        'notify_owner', true));
   RETURN NULL;
 END
 $$;
 CREATE TRIGGER tasks_main_creation_digest AFTER INSERT ON hq.tasks FOR EACH ROW EXECUTE FUNCTION hq.tasks_main_creation_digest();
 
--- the dispatcher wakes no task that waits for the owner: the task itself or a task in its parent chain is still `proposed` (belt and
--- braces: since this migration no task can be created under a proposed parent). Answers the owner and the dispatcher only (NULL otherwise).
-CREATE FUNCTION hq.task_chain_proposed(p_tenant text, p_task uuid) RETURNS boolean
+-- what blocks a wake-up in the task's ANCESTOR chain: 'proposed' (an ancestor still waits for the owner: since this migration no task can
+-- be created under a proposed parent, so this is belt and braces), 'terminal' (an ancestor is done / failed / cancelled: the dispatcher
+-- blocks the dispatch of MAIN's work there for good instead of waking it), else 'live'. Answers the owner and the dispatcher only (NULL otherwise).
+CREATE FUNCTION hq.task_chain_blocker(p_tenant text, p_task uuid) RETURNS text
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 AS $$
-  SELECT CASE WHEN hq.is_owner() OR hq.is_dispatcher() THEN EXISTS (
+  SELECT CASE WHEN hq.is_owner() OR hq.is_dispatcher() THEN (
     WITH RECURSIVE up(task_id, parent_task_id, state, depth) AS (
-      SELECT t.task_id, t.parent_task_id, t.state, 1 FROM hq.tasks t WHERE t.tenant_id = p_tenant AND t.task_id = p_task
+      SELECT t.task_id, t.parent_task_id, t.state, 1 FROM hq.tasks t
+       WHERE t.tenant_id = p_tenant AND t.task_id = (SELECT x.parent_task_id FROM hq.tasks x WHERE x.tenant_id = p_tenant AND x.task_id = p_task)
       UNION ALL
       SELECT t.task_id, t.parent_task_id, t.state, u.depth + 1 FROM hq.tasks t JOIN up u ON t.task_id = u.parent_task_id
        WHERE t.tenant_id = p_tenant AND u.depth < 8)
-    SELECT 1 FROM up WHERE up.state = 'proposed') END
+    SELECT CASE WHEN bool_or(up.state = 'proposed') THEN 'proposed'
+                WHEN bool_or(up.state IN ('done', 'failed', 'cancelled')) THEN 'terminal' ELSE 'live' END FROM up) END
 $$;
 
 -- ══ (2) explicit shares of notes and artifacts ═══════════════════════════════════════════════════════════════════════════
@@ -440,9 +467,9 @@ $$;
 REVOKE EXECUTE ON FUNCTION hq.artifact_put(text, uuid, text, text, text, text, text), hq.note_put(text, uuid, text, text, text, text)
   FROM safwan_app;
 REVOKE ALL ON FUNCTION hq.top_level_caps_of(text), hq.set_top_level_caps(text, integer, integer), hq.main_creation_held(text, uuid),
-  hq.tasks_main_creation_guard(), hq.tasks_main_creation_digest(), hq.task_chain_proposed(text, uuid), hq.share_target_valid(text, uuid, uuid), hq.task_scope_visible(text, uuid, uuid),
+  hq.tasks_main_creation_guard(), hq.tasks_main_creation_digest(), hq.task_chain_blocker(text, uuid), hq.share_target_valid(text, uuid, uuid), hq.task_scope_visible(text, uuid, uuid),
   hq.artifact_put(text, uuid, text, text, text, text, text, uuid), hq.note_put(text, uuid, text, text, text, text, uuid) FROM PUBLIC;
 -- hq.main_creation_held and the two trigger functions are internal (reached only through the triggers): no EXECUTE for the runtime role
-GRANT EXECUTE ON FUNCTION hq.top_level_caps_of(text), hq.set_top_level_caps(text, integer, integer), hq.task_chain_proposed(text, uuid),
+GRANT EXECUTE ON FUNCTION hq.top_level_caps_of(text), hq.set_top_level_caps(text, integer, integer), hq.task_chain_blocker(text, uuid),
   hq.share_target_valid(text, uuid, uuid), hq.task_scope_visible(text, uuid, uuid),
   hq.artifact_put(text, uuid, text, text, text, text, text, uuid), hq.note_put(text, uuid, text, text, text, text, uuid) TO safwan_app;
