@@ -142,6 +142,8 @@ HQ `0003` (R1.2) adds the BROKER principal (`hq.is_broker()`), the `in_flight` e
 unresolved effect per (tenant, task, class), broker-only outcomes in `effects_guard`, advisory gateway usage, `oversight_scopes`
 (all-tenants oversight, seeded off) with tenant-scoped oversight read policies, `tasks.kind` (overseers: evidence/remediation
 requests only), per-agent audit-export quotas, `broker_event_append`, and `chain_heads()` / `chain_hash_at()` for anchoring.
+HQ `0013`..`0015` (CP tools, `services/api/docs/hq/CP_TOOLS_DESIGN.md`): grant requests, artifacts, notes, owner-issued oversight read grants;
+`0015` REMOVES the `oversight_scopes` all-tenants switch again (owner decision 2026-12-02: no general cross-tenant permission).
 HQ `0004` (R1.3) adds `tasks_oversight_guard`: an overseer's evidence/remediation request leaves `proposed` only by an
 **owner** decision, only the owner (re)assigns it, and afterwards only its assignee moves it (main has no coordinator powers over
 it); TD-A agents, main included, insert `work` tasks only.

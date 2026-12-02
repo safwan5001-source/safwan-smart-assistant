@@ -184,7 +184,6 @@ HQ_ROUTES = {
     ("POST", "/internal/v1/hq/gateway/tool-events"),
     ("POST", "/internal/v1/hq/audit/gateway-events"),
     ("POST", "/internal/v1/hq/broker/events"),
-    ("POST", "/internal/v1/hq/oversight/scope"),
     ("POST", "/internal/v1/hq/audit/heads"),
     # P2 Track C (local prototype, HQ track 0005..0007): business fingerprints, usage meter / budget guard, egress grants,
     # knowledge seed import. Same require_hq_principal; broker-callable ones are in app.hq.auth.BROKER_ROUTES.
