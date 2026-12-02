@@ -63,4 +63,6 @@ def test_policy_endpoint(client):
 
 
 def test_openapi_is_valid():
-    assert TestClient(app).get("/openapi.json").status_code == 200
+    # The schema still builds; whether /openapi.json is SERVED depends on the environment app.main was imported in (never in
+    # production, W3: tests/test_hq_w3_deploy.py::test_main_never_serves_docs_in_production).
+    assert app.openapi()["openapi"].startswith("3.") and app.openapi()["paths"]

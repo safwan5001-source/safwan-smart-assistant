@@ -56,9 +56,13 @@ from . import enabled
 from ..browser_token import collides_with_service_secret
 from ..config import Settings, get_settings
 from ..service_auth import (BODY_READ_DEADLINE_SECONDS, MAX_BODY_BYTES, MIN_SECRET_BYTES, NONCE_TTL_SECONDS, SKEW_SECONDS,
-                            NonceStore, _read_body_limited, body_sha256, get_nonce_store, require_service_call)
+                            NonceStore, _read_body_limited, body_sha256, get_nonce_store, looks_unrendered,  # noqa: F401 (re-exported)
+                            require_service_call)
 
 log = logging.getLogger("safwan.hq.auth")
+
+# app/hq/ingress.py reads this scope key (kept here as a literal so this module does not import the ingress module)
+AUTHENTICATED_SCOPE_KEY = "safwan.hq_authenticated"
 
 GW_CONTEXT = "basht-hq-gw-v1"
 GW_AGENT_CONTEXT = "basht-hq-gw-agent-v1"
@@ -216,14 +220,6 @@ def _agent_key_names() -> list[str]:
     """Every configured per-agent TD-A key name (current ones; `<name>_PREVIOUS` is read with each)."""
     domain_prev = GATEWAY_SECRETS["TD-A"] + "_PREVIOUS"
     return sorted(n for n in os.environ if n.startswith(TDA_AGENT_KEY_PREFIX) and n != domain_prev and not n.endswith("_PREVIOUS"))
-
-
-def looks_unrendered(value: bytes | str) -> bool:
-    """W3: a Railway variable whose value is still a template (`${{ secret(64) }}`, `${{svc.VAR}}`, `${VAR}`) is PUBLIC text, yet
-    long enough to pass the length check. Railway renders `${{...}}` functions only for templates, not for service variables, so
-    such a value must count as "not configured", never as a key."""
-    v = value.decode("utf-8", "replace") if isinstance(value, bytes) else value
-    return "${{" in v or "}}" in v or v.startswith("${")
 
 
 def _principal_keys(name: str) -> list[bytes] | None:
@@ -409,8 +405,12 @@ async def require_hq_principal(
     if has_gw and has_svc:
         raise _deny("mixed principal headers")
     if has_gw:
-        return await _verify_gateway(request, store)
-    call = await require_service_call(request, settings, store)
-    if call.account_id is None:
-        raise _deny("owner calls must carry the signed owner account")
-    return Principal(kind="owner", account_id=call.account_id)
+        principal = await _verify_gateway(request, store)
+    else:
+        call = await require_service_call(request, settings, store)
+        if call.account_id is None:
+            raise _deny("owner calls must carry the signed owner account")
+        principal = Principal(kind="owner", account_id=call.account_id)
+    # The signature is verified: from here on, 400/404/405/422 answers are passed through by the pre-auth gate (app/hq/ingress.py).
+    request.scope[AUTHENTICATED_SCOPE_KEY] = True
+    return principal
