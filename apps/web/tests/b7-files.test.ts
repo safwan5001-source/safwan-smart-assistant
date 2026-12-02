@@ -288,6 +288,21 @@ describe("the upload queue (XMLHttpRequest, one at a time, stable Idempotency-Ke
     expect(h.cancelled).toEqual([first.idem, c.idem]);
     expect(FakeXhr.all[1].aborted).toBe(false);
   });
+  it("independent review: an entry whose request already left, failed and was RETRIED (waiting in the queue again) still cancels by key when removed", async () => {
+    const h = harness();
+    await h.q.add([pdf("a.pdf"), pdf("b.pdf")], { office: true }); await h.flush();
+    const [first, second] = h.q.getSnapshot();
+    FakeXhr.all[0].onerror?.();                              // a's request left, then the network failed (the server may have stored it)
+    await h.flush();
+    expect(h.q.getSnapshot().find((i) => i.key === first.key)!.phase).toBe("failed");
+    expect(FakeXhr.all.length).toBeGreaterThanOrEqual(2);     // b is now the one on the wire
+    h.q.retry(first.key);                                     // retried: back to «queued», same key, waiting behind b
+    const again = h.q.getSnapshot().find((i) => i.key === first.key)!;
+    expect(again.phase).toBe("queued"); expect(again.idem).toBe(first.idem);
+    h.q.remove(first.key);
+    expect(h.cancelled).toContain(first.idem);                // told by key although it is only «queued» now
+    void second;
+  });
   it("cancel after the last byte left (extracting): the request is NOT aborted; the server's copy is discarded once it answers", async () => {
     const h = harness();
     await h.q.add([pdf()], { office: true }); await h.flush();

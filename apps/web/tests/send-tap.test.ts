@@ -20,7 +20,10 @@ describe("the send tap: one short task, then the work", () => {
     expect(guard).toBeGreaterThan(-1);
     expect(mark).toBeGreaterThan(guard);
     expect(yieldAt).toBeGreaterThan(mark); // guarded first, then the tap's task ends
-    expect(send).toMatch(/finally \{ setBusyFor\(sendKey, false\); sendingIn\.current\.delete\(sendKey\); \}/);
+    // B7: the documents of the send are locked at the tap (right after the mark) and unlocked in the same `finally` on every exit
+    const lockAt = send.indexOf("docs.queue?.lock(docIds);");
+    expect(lockAt).toBeGreaterThan(mark); expect(lockAt).toBeLessThan(yieldAt);
+    expect(send).toMatch(/finally \{ docs\.queue\?\.unlock\(docIds\); setBusyFor\(sendKey, false\); sendingIn\.current\.delete\(sendKey\); \}/);
   });
   it("the tap's task ends before the send's work: the yield comes before the busy state, the quick command and the request", () => {
     const yieldAt = send.indexOf("await new Promise<void>((r) => setTimeout(r, 0));");

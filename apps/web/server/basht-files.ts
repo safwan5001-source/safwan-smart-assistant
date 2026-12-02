@@ -153,16 +153,9 @@ async function upload(req: Request, ctx: FilesCtx): Promise<Response> {
       path: API, body, size, contentSha256: sha, headers: { "idempotency-key": idem, "x-file-name": nameHeader },
       account: ctx.account, timeoutMs: UPLOAD_TIMEOUT_MS, maxBytes: 16 * 1024, signal: ctx.signal, env: ctx.deps.env, fetchImpl: ctx.deps.fetchImpl, now: ctx.deps.now,
     });
-    if (ctx.signal?.aborted) {
-      // The browser went away (a cancel, a lost connection) — but when every byte had already reached the API, the file IS stored and nobody will ever read
-      // this answer: it would sit in the library until it expires. A cancelled upload keeps nothing, so it is deleted here (best effort; never a retry of a
-      // file that already existed: that one belongs to an earlier answer).
-      if (r.kind === "ok" && (r.status === 200 || r.status === 201)) {
-        const j = obj(r.json), file = parseServerFile(j.file ?? j);
-        if (file && j.existing !== true) await discardOrphan(ctx, file.id);
-      }
-      return err("incomplete", 400);
-    }
+    // The browser went away: nobody reads this answer. What the API may already have stored is NOT deleted here: an abort is also a pause / a stall /
+    // a backgrounded tab, which RESUME with the same Idempotency-Key and must find their file. A real cancel tells the server by key (files/cancel).
+    if (ctx.signal?.aborted) return err("incomplete", 400);
     if (broken) { await drain(); return err(broken, broken === "length_mismatch" && total > size ? 413 : 400); }
     if (r.kind === "ok" && (r.status === 200 || r.status === 201)) {
       await drain(); // (a retry of a stored file is answered before its body is read)
@@ -229,12 +222,6 @@ async function download(id: string, ctx: FilesCtx): Promise<Response> {
 }
 
 // ── list / delete ────────────────────────────────────────────────────────────────────────────────────────────────────────────
-/** Delete a file the API stored for an upload whose browser is gone. NOT the browser's (aborted) signal: that would cancel this very call. */
-async function discardOrphan(ctx: FilesCtx, id: string): Promise<void> {
-  try {
-    await ctx.deps.callBackend({ path: `${API}/delete`, method: "POST", body: { id }, account: ctx.account, env: ctx.deps.env, timeoutMs: 20_000, maxBytes: 16 * 1024 });
-  } catch { /* the file then expires on its own (24 h) */ }
-}
 async function relay(ctx: FilesCtx, p: string, body: unknown, pick: (j: Record<string, unknown>) => unknown, timeoutMs = 20_000): Promise<Response> {
   const r = await ctx.deps.callBackend({ path: `${API}/${p}`, method: "POST", body, account: ctx.account, env: ctx.deps.env, timeoutMs, maxBytes: 256 * 1024, ...(ctx.signal ? { signal: ctx.signal } : {}) });
   if (r.kind === "ok" && r.status === 200) return json(pick(obj(r.json)));

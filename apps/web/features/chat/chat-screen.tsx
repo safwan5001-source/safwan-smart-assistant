@@ -484,6 +484,10 @@ export default function ChatScreen() {
     const sendKey = convKey;
     if (sendingIn.current.has(sendKey)) return;
     sendingIn.current.add(sendKey);
+    // The documents are committed to this send NOW (before the tap's task yields, a quick command runs or a confirmation is asked): until the send's
+    // outcome is known they cannot be removed (nor deleted on the server). Released in the outer `finally` on every exit; a handed-off one is gone by then.
+    const docIds = docFiles.map((f) => f.id);
+    docs.queue?.lock(docIds);
     // perf (verifier round 2): the tap's own task ends here — the send's work and the screen's re-render run in the next task, so a
     // phone never shows one long task at the tap (the text sent is the draft as it was at the tap: `raw`)
     await new Promise<void>((r) => setTimeout(r, 0));
@@ -536,7 +540,6 @@ export default function ChatScreen() {
           // B2: a model that does not read images would never see them — say so before sending
           if (photos.length && modelReadsImages(model.state?.model.id, model.models) === false
             && !(await confirm({ title: "النموذج الحالي لا يقرأ الصور", message: "لن يرى باشت الصور مع هذا النموذج. يمكنك اختيار نموذج يقرأ الصور من زر النموذج، أو الإرسال على أي حال.", confirmLabel: "إرسال على أي حال" }))) return;
-          docs.queue?.lock(docFiles.map((f) => f.id)); // the same for the documents: no removal (nor server delete) while the send is in flight
           pics.lock(photos.map((p) => p.id)); // until accepted, the sent photos cannot be removed or revoked (ownership in transit)
           try { await basht.send(text, photos, threadsOn ? { tid: sendKey, ...docsOpt } : {}); clearSent(); pics.clear(photos.map((p) => p.id)); // the draft is cleared only once BASHT accepted the turn (B4: or recorded it as unknown/interrupted)
             if (docFiles.length) docs.queue?.handOff(docFiles.map((f) => f.id)); } // the documents now belong to the message
@@ -580,7 +583,7 @@ export default function ChatScreen() {
           } finally { setStreaming(null); abortRef.current = null; }
         }
       } else clearSent();
-    } finally { setBusyFor(sendKey, false); sendingIn.current.delete(sendKey); }
+    } finally { docs.queue?.unlock(docIds); setBusyFor(sendKey, false); sendingIn.current.delete(sendKey); }
   };
 
   /** A voice note: recorded here, transcribed by the engine, then sent to BASHT as the owner's message (marked as a voice note).

@@ -1147,8 +1147,10 @@ def cancel(body: CancelBody, settings: Settings = Depends(get_settings), call: S
     abort travels (a Chromium upload can be fully buffered by the server before the abort, so the chain never sees it): the cancel NAMES the upload.
       - its file is already staged here -> deleted (never one that went into a message);
       - nothing recorded yet (the upload is still on its way) -> a `deleted` marker row under the same id: the upload that lands afterwards finds
-        it, its engine copy is deleted and it answers «deleted» (the same path a deleted file's retry takes);
-      - sent / failed / deleted -> untouched.
+        it, its engine copy is deleted and it is refused with the generic 409 `conflict` (nobody is waiting for that answer);
+      - already deleted, with a real engine copy -> the engine delete is RETRIED (a first one may have failed; `/delete` does the same);
+      - sent / failed / a marker -> untouched.
+    A marker is one small `deleted` row per cancelled key (never listed, searched or counted by the quota; the table has no DELETE grant by design).
     Serialized with the recording of an upload (the same per-account lock), so one of the two always sees the other."""
     account = bt._account(call)  # noqa: SLF001
     if not FILE_ID_RE.fullmatch(body.idem):
@@ -1167,6 +1169,8 @@ def cancel(body: CancelBody, settings: Settings = Depends(get_settings), call: S
         elif f.state == "staged":
             conn.execute("UPDATE basht_files SET state = 'deleted', deleted_at = now() WHERE id = %s", (row_id,))
             engine_id, outcome = f.engine_id, "deleted"
+        elif f.state == "deleted" and f.engine_id != row_id.hex:
+            engine_id, outcome = f.engine_id, "retried"      # a real engine copy whose first delete may have failed
         else:
             outcome = "untouched"
     if engine_id and engine_mode() == "on":

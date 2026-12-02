@@ -542,11 +542,16 @@ def test_cancel_by_key_covers_every_timing_and_never_touches_a_sent_file(client,
     k1 = str(uuid4())
     up(client, PDF, "one.pdf", key=k1)
     assert len(store.blobs) == 1
+    eid = next(iter(store.blobs))
     r = C(k1)
     assert r.status_code == 200 and r.json() == {"cancelled": True, "outcome": "deleted"}
     assert len(store.blobs) == 0, "the engine copy is gone"
     assert items() == []
-    assert C(k1).json() == {"cancelled": False, "outcome": "untouched"}, "repeating it changes nothing"
+    # a failed engine delete is retried by repeating the cancel (the row is already deleted: only the engine call is redone)
+    store.blobs[eid] = b"left behind"
+    assert C(k1).json() == {"cancelled": True, "outcome": "retried"}
+    assert len(store.blobs) == 0, "the retried delete removed the leftover engine copy"
+    assert C(str(uuid4())).json()["outcome"] == "marked" and len(store.blobs) == 0
     # 2. nothing recorded yet (the upload is still on its way): a marker; an upload that lands afterwards is refused as deleted
     k2 = str(uuid4())
     assert C(k2).json() == {"cancelled": True, "outcome": "marked"}

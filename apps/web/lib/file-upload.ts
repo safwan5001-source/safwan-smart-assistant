@@ -71,7 +71,9 @@ export const browserUploadDeps = (): UploadDeps => ({
 export class CryptoUnavailable extends Error {}
 type Entry = UploadItem & { blob: Blob; sha?: string; xhr?: XhrLike; cancelled?: boolean; sawHidden?: boolean; lastProgressAt?: number;
   /** cancelled after its last byte left: the server may well store it — the answer is awaited and that copy discarded */
-  discardOnAnswer?: boolean };
+  discardOnAnswer?: boolean;
+  /** a request with this entry's Idempotency-Key has LEFT the device at least once (even if it later failed and the entry waits in the queue again) */
+  started?: boolean };
 export type AddResult = { accepted: number; refused: { name: string; text: string }[]; images: File[] };
 
 export function createUploadQueue(deps: UploadDeps) {
@@ -131,7 +133,7 @@ export function createUploadQueue(deps: UploadDeps) {
     if (!deps.online()) { pause(e); emit(); return; }
     await new Promise<void>((resolve) => {
       const x = deps.xhr();
-      e.xhr = x; e.phase = "uploading"; e.loaded = 0; e.error = null; e.sawHidden = deps.hidden(); e.lastProgressAt = now();
+      e.xhr = x; e.started = true; e.phase = "uploading"; e.loaded = 0; e.error = null; e.sawHidden = deps.hidden(); e.lastProgressAt = now();
       emit();
       x.open("POST", deps.endpoint ?? "/api/basht/files");
       x.setRequestHeader("Content-Type", "application/octet-stream");
@@ -232,7 +234,7 @@ export function createUploadQueue(deps: UploadDeps) {
       else e.xhr?.abort();
       if (e.file && deps.discard) deps.discard(e.file.id);
       // a request that left (or may have left) the device: the server is told by KEY, whatever the abort did on the way
-      if (deps.cancel && (e.phase === "uploading" || e.phase === "extracting" || e.phase === "paused" || e.phase === "failed")) deps.cancel(e.idem);
+      if (deps.cancel && (e.started || e.phase === "uploading" || e.phase === "extracting" || e.phase === "paused" || e.phase === "failed")) deps.cancel(e.idem);
       entries = entries.filter((x) => x !== e);
       emit(); pump();
     },

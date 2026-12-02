@@ -198,21 +198,13 @@ describe("POST /api/basht/files — streamed upload", () => {
     expect(seen?.aborted).toBe(true);
     expect(r.status).toBe(400);
   });
-  it("Codex/Chromium: the browser aborted AFTER the API stored the file -> that orphan is deleted (not with the aborted signal); an `existing` file is left alone", async () => {
+  it("an abort after the API answered is NOT a delete: a pause / stall resumes with the same key and must find its file (only files/cancel deletes)", async () => {
     const ctl = new AbortController();
     upload.mockImplementationOnce(async (o: Up) => { await drain(o.body).catch(() => {}); ctl.abort(); return ok(201, staged); });
     const r = await send(upReq(PDF, {}, ctl.signal));
     expect(r.status).toBe(400);
-    const del = calls.filter((c) => c.path === "/internal/v1/basht/files/delete");
-    expect(del).toHaveLength(1);
-    expect(del[0].body).toEqual({ id: FID });
-    expect((backend.mock.calls.find((c) => (c[0] as Call).path === "/internal/v1/basht/files/delete")![0] as Call & { signal?: AbortSignal }).signal).toBeUndefined();
-    // a retry that found the file already there (existing: true) is NOT this attempt's file: nothing is deleted
-    calls.length = 0;
-    const ctl2 = new AbortController();
-    upload.mockImplementationOnce(async (o: Up) => { await drain(o.body).catch(() => {}); ctl2.abort(); return ok(200, { ...staged, existing: true }); });
-    await send(upReq(PDF, {}, ctl2.signal));
     expect(calls.filter((c) => c.path === "/internal/v1/basht/files/delete")).toHaveLength(0);
+    expect(calls.filter((c) => c.path === "/internal/v1/basht/files/cancel")).toHaveLength(0);
   });
   it("uploads have their OWN budget (20 a minute): the 21st is 429 while a send-class write still passes", async () => {
     for (let i = 0; i < 20; i++) expect((await send(upReq(PDF))).status).toBe(201);
