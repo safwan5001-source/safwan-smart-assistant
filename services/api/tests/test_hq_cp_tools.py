@@ -649,14 +649,14 @@ def test_nothing_is_active_by_default(hq, owner_sql):
 
 
 def test_manual_rollback_blocks_work_and_leave_the_rest_of_hq_intact(hq_db, tmp_path):
-    """The documented ROLLBACK-BEGIN/END blocks of 0013 / 0014 (forward-fix aids; the runner's own rollback drops the whole track)."""
+    """The documented ROLLBACK-BEGIN/END blocks of 0013..0017 (forward-fix aids; the runner's own rollback drops the whole track)."""
     import re
 
     from app.hq.migrate import HQ_MIGRATIONS_DIR
 
     dsn = hq_db.owner_dsn
     with psycopg.connect(dsn, autocommit=True) as c:
-        for f in sorted(HQ_MIGRATIONS_DIR.glob("001[3456]_*.sql"), reverse=True):                         # 0016 first, then 0015, 0014, 0013
+        for f in sorted(HQ_MIGRATIONS_DIR.glob("001[34567]_*.sql"), reverse=True):                        # 0017 first, then 0016 .. 0013
             block = re.search(r"-- ROLLBACK-BEGIN.*?\n(.*?)-- ROLLBACK-END", f.read_text(), re.S).group(1)
             sql = "\n".join(line[5:] if line.startswith("--   ") else "" for line in block.splitlines())
             c.execute(sql)
@@ -670,7 +670,9 @@ def test_manual_rollback_blocks_work_and_leave_the_rest_of_hq_intact(hq_db, tmp_
         assert c.execute("SELECT to_regclass('hq.tasks') IS NOT NULL AND to_regclass('hq.audit_events') IS NOT NULL").fetchone()[0]
         assert c.execute("SELECT count(*) FROM hq.schema_migrations").fetchone()[0] == 12
         from app.hq.migrate import migrate_hq
-        assert migrate_hq(c) == ["0013", "0014", "0015", "0016"]                                                                 # and they re-apply cleanly
+        assert c.execute("SELECT count(*) FROM information_schema.columns WHERE table_schema = 'hq' AND table_name = 'task_dispatches'"
+                         " AND column_name = 'wake_nonce'").fetchone()[0] == 0                                                   # 0017 rolled back
+        assert migrate_hq(c) == ["0013", "0014", "0015", "0016", "0017"]                                                         # and they re-apply cleanly
 
 
 def test_dlp_units():
@@ -1047,3 +1049,53 @@ def test_the_migration_seeds_every_operation_disabled(hq_db, owner_sql):
     sql = next(HQ_MIGRATIONS_DIR.glob("0013_*.sql")).read_text()
     seeds = sql[sql.index("INSERT INTO hq.grantable_operations"):sql.index("ON CONFLICT (pattern) DO NOTHING")]
     assert seeds.count("false)") == 5 and "true)" not in seeds
+
+
+# ═══════════════════════════ round 4 (independent review of round 3) ════════════════════════════════════════════════════════════
+def test_post_grants_cannot_issue_an_operation_whose_caps_are_not_enforced(hq, hq_db, owner_sql):
+    """(D) Owner decision 12 reversed: POST /grants (owner AND main) was a way around the vocabulary gate (the reviewer's probe: main
+    granted broker__media_generate with caps {"max_usd": 999999} and preflight answered allow). The database refuses the grant row."""
+    seed(hq)
+    disable_caps(owner_sql)
+    t, key = task_session(hq)
+    body = lambda ops, **kw: {"tenant_id": "alpha", "grantee": "mizan", "operations": ops, "ttl_seconds": 3600, **kw}
+    for ops in (["broker__media_generate"], [OP], ["broker__github_pr_open"], ["broker__media_*"], ["broker__*"], ["broker__github_*"],
+                ["hq__task_update", "broker__media_generate"]):
+        for who in ("owner", "main"):
+            r = hq.owner(f"{P}/grants", body(ops)) if who == "owner" else \
+                hq.agent("main", f"{P}/grants", body(ops, caps={"max_usd": 999999}), auto_session=False)
+            assert (r.status_code, code(r)) == (422, "operation_caps_not_enforced"), (who, ops)
+    assert count(owner_sql, "grants") == 0
+    # plain tool allowances (outside the vocabulary) keep working, for both
+    ok(hq.owner(f"{P}/grants", body(["hq__task_update"])))
+    ok(hq.agent("main", f"{P}/grants", body(["web_search", "broker__unrelated_tool"]), auto_session=False))
+    # direct SQL: the runtime role as main, and the table owner itself (the trigger is not a policy: it binds everybody)
+    ins = ("INSERT INTO hq.grants (tenant_id, grantor, grantee, operations, valid_until) VALUES ('alpha', %s, 'mizan', %s, now() + interval '1 hour')"
+           " RETURNING grant_id")
+    assert call(hq_db.runtime_dsn, "main", ins, ("agent:main", ["broker__media_generate"])) == ("err", "HQ422")
+    assert call(hq_db.runtime_dsn, "main", ins, ("agent:main", ["broker__d*"])) == ("err", "HQ422")                 # a wildcard reaching in
+    with pytest.raises(psycopg.Error) as e:
+        owner_sql.execute(ins, ("owner", ["broker__media_generate"]))
+    assert e.value.sqlstate == "HQ422"
+    assert call(hq_db.runtime_dsn, "main", ins, ("agent:main", ["broker__other"]))[0] == "ok"
+    assert owner_sql.execute("SELECT count(*) FROM hq.grants WHERE operations && ARRAY['broker__media_generate', 'broker__*']").fetchone()[0] == 0
+
+
+def test_a_grant_on_a_vocabulary_operation_is_dead_while_its_caps_are_not_enforced(hq, owner_sql):
+    """(D) check_grant / preflight require hq.operation_enabled for vocabulary operations: a grant issued while the caps were enforced (or
+    before the gate existed) stops working the moment the operation is switched off again."""
+    seed(hq)
+    t, key = task_session(hq)
+    op = "broker__media_generate"
+    ok(hq.owner(f"{P}/grants", {"tenant_id": "alpha", "grantee": "mizan", "operations": [op, "hq__other_tool"], "ttl_seconds": 3600}))
+    pf = lambda o: ok(hq.agent("mizan", f"{P}/preflight", {"agent_id": "mizan", "session_key": key, "operation": o}, auto_session=False))
+    chk = lambda o: ok(hq.agent("mizan", f"{P}/grants/check", {"agent_id": "mizan", "session_key": key, "operation": o}, auto_session=False))
+    assert pf(op)["decision"] == "allow" and chk(op)["active"] is True
+    disable_caps(owner_sql)
+    p = pf(op)
+    assert p["decision"] == "deny" and p["reasons"] == ["operation_caps_not_enforced"]
+    assert chk(op)["active"] is False
+    assert pf("hq__other_tool")["decision"] == "allow"                                                             # outside the vocabulary: unaffected
+    owner_sql.execute("UPDATE hq.grantable_operations SET caps_enforced = true WHERE pattern = 'broker__media_*'")
+    assert pf(op)["decision"] == "allow"
+

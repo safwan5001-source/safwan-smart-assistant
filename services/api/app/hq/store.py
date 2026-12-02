@@ -391,6 +391,12 @@ def issue_grant(conn: psycopg.Connection, p: Principal, *, tenant: str, grantee:
                        (tenant, grantor, grantee, list(task_ids), operations, Jsonb(caps), float(ttl_seconds)))
     except psycopg.errors.CheckViolation:
         raise HQError(422, "grant_rejected", tenant=tenant) from None
+    except psycopg.Error as exc:
+        # migrations_hq/0017 grants_caps_gate (owner decision D): an operation that overlaps a vocabulary row whose caps nothing enforces
+        # is not grantable at all, by the owner or by main (operations outside the vocabulary are unaffected)
+        if getattr(exc, "sqlstate", None) == "HQ422" and "caps not enforced" in str(exc):
+            raise HQError(422, "operation_caps_not_enforced", tenant=tenant) from None
+        raise
     audit(conn, p, "grant.issue", "ok", tenant=tenant, detail={"grant": row["grant_id"], "grantee": grantee, "ops": operations})
     return row
 
@@ -413,6 +419,10 @@ def check_grant(conn: psycopg.Connection, p: Principal, *, agent_id: str, tenant
         raise HQError(403, "grant_check_of_another_agent", tenant=tenant)
     if not p.is_owner and not _tenant_access(conn, tenant, "read"):
         return {"active": False, "reason": "tenant_forbidden"}
+    # (D, round 4) an operation of the grant vocabulary is usable only while its caps are enforced (hq.operation_enabled): a grant
+    # issued before the gate, or an operation switched off again, is dead here (preflight denies: operation_caps_not_enforced)
+    if conn.execute("SELECT hq.operation_grantable(%s) AND NOT hq.operation_enabled(%s)", (operation, operation)).fetchone()[0]:
+        return {"active": False, "grant_id": None, "valid_until": None, "reason": "operation_caps_not_enforced"}
     row = _one(conn, f"SELECT g.grant_id, g.valid_until FROM hq.grants g WHERE g.tenant_id = %(t)s AND g.grantee = %(a)s"
                      f" AND g.status = 'active' AND g.valid_from <= now() AND g.valid_until > now()"
                      f" AND {_OP_MATCH.format(op='%(op)s')}"
@@ -884,7 +894,7 @@ def preflight(conn: psycopg.Connection, p: Principal, *, agent_id: str, tenant: 
     if operation and tenant and "tenant_forbidden" not in reasons:
         g = check_grant(conn, p, agent_id=agent_id, tenant=tenant, operation=operation, task_id=task_id)
         if not g["active"]:
-            reasons.append("no_active_grant")
+            reasons.append(g.get("reason", "no_active_grant"))
     return {"decision": "deny" if reasons else "allow", "reasons": reasons, "tenant_id": tenant,
             "task_id": str(task_id) if task_id else None}
 
