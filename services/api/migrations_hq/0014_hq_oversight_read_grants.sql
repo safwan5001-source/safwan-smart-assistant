@@ -5,14 +5,17 @@
 -- The only read path is hq.oversight_read(): it re-checks the grant, reduces the fields, caps the rows, rate-limits and writes
 -- a use row AND a hash-chained audit event in the same transaction, so there is no read without a trace.
 -- It does NOT touch POST /audit/list (which stays strictly per tenant: 0015 removes the old all_tenants switch).
--- Additive, HQ track only: 0001..0013 are applied files and are never edited. Same hardening as before.
+-- Additive, HQ track only: 0001..0012 are applied files and are never edited. 0013 and this file were revised IN PLACE in round 4 of
+-- the CP-tools review (unmerged branch, nothing deployed): the audit-task binding no longer counts a `proposed` task, the bound audit
+-- task must belong to one of the grant's tenants, and an overseer sees (RLS) only grants / uses of tenants of a live audit binding.
+-- A database that applied the earlier text of 0013 / 0014 must be reset (lab / staging only). Same hardening as before.
 --
 -- ROLLBACK-BEGIN  (manual forward-fix aid, owner role; `python -m app.hq.migrate rollback --confirm-drop-hq` drops the WHOLE track)
 --   DROP FUNCTION IF EXISTS hq.oversight_read(uuid, text[], text[], integer, bigint, boolean, text, uuid);
 --   DROP INDEX IF EXISTS hq.audit_events_by_tenant_seq;
 --   DROP TABLE IF EXISTS hq.oversight_read_uses, hq.oversight_read_grants CASCADE;
 --   DROP FUNCTION IF EXISTS hq.oversight_read_grants_guard();
---   DROP FUNCTION IF EXISTS hq.has_audit_binding();
+--   DROP FUNCTION IF EXISTS hq.has_audit_binding(text[]);
 --   DROP FUNCTION IF EXISTS hq.tenant_ids_valid(text[]);
 --   DELETE FROM hq.limits WHERE name IN ('oversight_reads_per_grant_per_minute', 'oversight_reads_per_grant_per_hour',
 --     'oversight_reads_per_grantee_per_minute', 'oversight_reads_per_grantee_per_hour');
@@ -39,15 +42,16 @@ AS $$
             FROM pg_catalog.unnest(p_tenants) AS t)
 $$;
 
--- the caller (an overseer) holds a live session binding to an AUDIT task (kind audit_request / evidence_request)
-CREATE FUNCTION hq.has_audit_binding() RETURNS boolean
+-- the caller (an overseer) holds a live session binding to an AUDIT task (kind audit_request / evidence_request) IN ONE OF p_tenants
+-- (round 4: a live audit task of one tenant opens only the grants that cover that tenant)
+CREATE FUNCTION hq.has_audit_binding(p_tenants text[]) RETURNS boolean
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 AS $$
   SELECT hq.is_overseer() AND EXISTS (
     SELECT 1 FROM hq.session_bindings b JOIN hq.tasks t ON t.tenant_id = b.tenant_id AND t.task_id = b.task_id
-     WHERE b.agent_id = hq.current_agent() AND b.gateway = hq.current_gateway()
+     WHERE b.agent_id = hq.current_agent() AND b.gateway = hq.current_gateway() AND b.tenant_id = ANY (p_tenants)
        AND b.superseded_at IS NULL AND b.revoked_at IS NULL AND b.expires_at > pg_catalog.now()
-       AND t.state NOT IN ('done', 'failed', 'cancelled') AND t.assignee = b.agent_id AND t.kind IN ('audit_request', 'evidence_request')
+       AND t.state NOT IN ('proposed', 'done', 'failed', 'cancelled') AND t.assignee = b.agent_id AND t.kind IN ('audit_request', 'evidence_request')
        AND hq.agent_can_access(b.tenant_id, 'read'))
 $$;
 
@@ -185,6 +189,11 @@ BEGIN
   IF v_g.status <> 'active' OR v_g.valid_from > pg_catalog.now() OR v_g.expires_at <= pg_catalog.now() THEN
     RAISE EXCEPTION 'oversight read grant not active' USING ERRCODE = 'HQ403';
   END IF;
+  -- (round 4) the audit task the read is made from must belong to one of the grant's tenants: a live audit task of another tenant does
+  -- not open this grant (docs/hq/CP_TOOLS_DESIGN.md section 12 A)
+  IF NOT (p_task_tenant = ANY (v_g.tenant_ids)) THEN
+    RAISE EXCEPTION 'the bound audit task is outside the grant tenants' USING ERRCODE = 'HQ403';
+  END IF;
   IF (p_tenants IS NOT NULL AND pg_catalog.cardinality(p_tenants) = 0) OR (p_classes IS NOT NULL AND pg_catalog.cardinality(p_classes) = 0) THEN
     RAISE EXCEPTION 'an empty list is not a request' USING ERRCODE = 'HQ422';
   END IF;
@@ -269,7 +278,7 @@ $$;
 
 ALTER TABLE hq.oversight_read_grants ENABLE ROW LEVEL SECURITY;
 CREATE POLICY oversight_read_grants_read ON hq.oversight_read_grants FOR SELECT TO safwan_app
-  USING (hq.is_owner() OR (hq.is_overseer() AND grantee = hq.current_agent() AND hq.has_audit_binding()));
+  USING (hq.is_owner() OR (hq.is_overseer() AND grantee = hq.current_agent() AND hq.has_audit_binding(tenant_ids)));
 CREATE POLICY oversight_read_grants_owner_insert ON hq.oversight_read_grants FOR INSERT TO safwan_app WITH CHECK (hq.is_owner());
 CREATE POLICY oversight_read_grants_owner_update ON hq.oversight_read_grants FOR UPDATE TO safwan_app
   USING (hq.is_owner()) WITH CHECK (hq.is_owner());
@@ -278,9 +287,9 @@ GRANT UPDATE (status, revoked_by, revoked_at, revoke_reason) ON hq.oversight_rea
 
 ALTER TABLE hq.oversight_read_uses ENABLE ROW LEVEL SECURITY;
 CREATE POLICY oversight_read_uses_read ON hq.oversight_read_uses FOR SELECT TO safwan_app
-  USING (hq.is_owner() OR (hq.is_overseer() AND agent_id = hq.current_agent() AND hq.has_audit_binding()));
+  USING (hq.is_owner() OR (hq.is_overseer() AND agent_id = hq.current_agent() AND hq.has_audit_binding(tenant_ids)));
 GRANT SELECT ON hq.oversight_read_uses TO safwan_app;   -- inserts only through hq.oversight_read
 
-REVOKE ALL ON FUNCTION hq.tenant_ids_valid(text[]), hq.has_audit_binding(), hq.oversight_read_grants_guard(),
+REVOKE ALL ON FUNCTION hq.tenant_ids_valid(text[]), hq.has_audit_binding(text[]), hq.oversight_read_grants_guard(),
   hq.oversight_read(uuid, text[], text[], integer, bigint, boolean, text, uuid) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION hq.tenant_ids_valid(text[]), hq.has_audit_binding(), hq.oversight_read(uuid, text[], text[], integer, bigint, boolean, text, uuid) TO safwan_app;
+GRANT EXECUTE ON FUNCTION hq.tenant_ids_valid(text[]), hq.has_audit_binding(text[]), hq.oversight_read(uuid, text[], text[], integer, bigint, boolean, text, uuid) TO safwan_app;

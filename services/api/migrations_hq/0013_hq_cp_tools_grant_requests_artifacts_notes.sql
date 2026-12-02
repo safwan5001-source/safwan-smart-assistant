@@ -1,7 +1,10 @@
 -- HQ track 0013 (CP tools): the control-plane side of three agent tools that every shipped agent spec allow-lists but that had no
 -- route: hq__grant_request (an agent ASKS the owner for a narrow, task-scoped permission), hq__artifact_put (versioned, immutable
 -- task artifacts) and hq__note_put (append-only working notes). Design: docs/hq/CP_TOOLS_DESIGN.md.
--- Additive, HQ track only: 0001..0012 are applied files and are never edited. Same hardening as before: SECURITY DEFINER functions
+-- Additive, HQ track only: 0001..0012 are applied files and are never edited. (This file itself was revised IN PLACE in round 4 of the
+-- CP-tools review, before anything of the HQ track was deployed or merged: `proposed` tasks no longer count as live bindings, and
+-- task_chain / task_related answer only for a tenant the caller may read. A database that applied the earlier text must be reset; lab /
+-- staging only.) Same hardening as before: SECURITY DEFINER functions
 -- pin search_path = pg_catalog, pg_temp, schema-qualify every relation and take identity ONLY from the verified principal settings
 -- (hq.principal / hq.agent_id / hq.gateway), never from arguments. Nothing here is active by default: every table starts empty and
 -- every route sits behind HQ_CONTROL_PLANE_ENABLED like the rest of the control plane.
@@ -42,8 +45,9 @@ CREATE FUNCTION hq.is_gateway_agent() RETURNS boolean
 LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp
 AS $$ SELECT coalesce(pg_catalog.current_setting('hq.principal', true) = 'agent', false) $$;
 
--- the caller has a LIVE session binding (not superseded / revoked / expired; its task not finished and still assigned to the
--- agent; the agent still has access to the tenant) in the tenant, and for p_task when given. Same rule as the API's
+-- the caller has a LIVE session binding (not superseded / revoked / expired; its task not finished, not still `proposed` (round 4:
+-- an owner-gated delegation is not live before the owner accepts it) and still assigned to the agent; the agent still has access to
+-- the tenant) in the tenant, and for p_task when given. Same rule as the API's
 -- store._LIVE_BINDING, re-asserted here so the definer functions below never rely on the API alone. STABLE: used by RLS policies.
 CREATE FUNCTION hq.has_live_binding(p_tenant text, p_task uuid) RETURNS boolean
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
@@ -53,7 +57,7 @@ AS $$
      WHERE b.agent_id = hq.current_agent() AND b.gateway = hq.current_gateway()
        AND b.tenant_id = p_tenant AND (p_task IS NULL OR b.task_id = p_task)
        AND b.superseded_at IS NULL AND b.revoked_at IS NULL AND b.expires_at > pg_catalog.now()
-       AND t.state NOT IN ('done', 'failed', 'cancelled') AND t.assignee = b.agent_id
+       AND t.state NOT IN ('proposed', 'done', 'failed', 'cancelled') AND t.assignee = b.agent_id
        AND hq.agent_can_access(b.tenant_id, 'read'))
 $$;
 
@@ -70,7 +74,7 @@ BEGIN
    WHERE b.agent_id = hq.current_agent() AND b.gateway = hq.current_gateway()
      AND b.tenant_id = p_tenant AND (p_task IS NULL OR b.task_id = p_task)
      AND b.superseded_at IS NULL AND b.revoked_at IS NULL AND b.expires_at > pg_catalog.now()
-     AND t.state NOT IN ('done', 'failed', 'cancelled') AND t.assignee = b.agent_id
+     AND t.state NOT IN ('proposed', 'done', 'failed', 'cancelled') AND t.assignee = b.agent_id
      AND hq.agent_can_access(b.tenant_id, 'read')
    FOR SHARE OF b, t;
   RETURN FOUND;
@@ -132,11 +136,14 @@ $$;
 -- Notes and artifacts are shared by TASK SCOPE, not by tenant: a row is readable by the task that wrote it and by the tasks of the same
 -- parent / child CHAIN (its ancestors and descendants, never siblings or other trees) while the reader holds a live session binding to
 -- such a task; and by the owner. Same trust domain only (an overseer's audit tree never mixes with TD-A work).
+-- (round 4) both answer only for a tenant the caller may read (or the owner): otherwise empty / false, so a principal without access
+-- learns nothing about another tenant's task ancestry.
 CREATE FUNCTION hq.task_chain(p_tenant text, p_task uuid) RETURNS uuid[]
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 AS $$
   WITH RECURSIVE up(task_id, parent_task_id, depth) AS (
-    SELECT t.task_id, t.parent_task_id, 1 FROM hq.tasks t WHERE t.tenant_id = p_tenant AND t.task_id = p_task
+    SELECT t.task_id, t.parent_task_id, 1 FROM hq.tasks t
+     WHERE t.tenant_id = p_tenant AND t.task_id = p_task AND hq.agent_can_access(p_tenant, 'read')
     UNION ALL
     SELECT t.task_id, t.parent_task_id, u.depth + 1 FROM hq.tasks t JOIN up u ON t.task_id = u.parent_task_id
      WHERE t.tenant_id = p_tenant AND u.depth < 8)
@@ -146,7 +153,8 @@ $$;
 CREATE FUNCTION hq.task_related(p_tenant text, p_a uuid, p_b uuid) RETURNS boolean
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 AS $$
-  SELECT p_a = p_b OR p_b = ANY (hq.task_chain(p_tenant, p_a)) OR p_a = ANY (hq.task_chain(p_tenant, p_b))
+  SELECT hq.agent_can_access(p_tenant, 'read')
+     AND (p_a = p_b OR p_b = ANY (hq.task_chain(p_tenant, p_a)) OR p_a = ANY (hq.task_chain(p_tenant, p_b)))
 $$;
 
 -- the caller holds a LIVE binding (same rule as has_live_binding) to a task that is related to p_task
@@ -157,7 +165,7 @@ AS $$
     SELECT 1 FROM hq.session_bindings b JOIN hq.tasks t ON t.tenant_id = b.tenant_id AND t.task_id = b.task_id
      WHERE b.agent_id = hq.current_agent() AND b.gateway = hq.current_gateway() AND b.tenant_id = p_tenant
        AND b.superseded_at IS NULL AND b.revoked_at IS NULL AND b.expires_at > pg_catalog.now()
-       AND t.state NOT IN ('done', 'failed', 'cancelled') AND t.assignee = b.agent_id
+       AND t.state NOT IN ('proposed', 'done', 'failed', 'cancelled') AND t.assignee = b.agent_id
        AND hq.agent_can_access(b.tenant_id, 'read')
        AND hq.task_related(p_tenant, b.task_id, p_task))
 $$;

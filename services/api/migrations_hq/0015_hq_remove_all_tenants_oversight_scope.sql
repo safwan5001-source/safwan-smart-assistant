@@ -5,7 +5,7 @@
 -- rows and on tenants it has READ access to; the table and its POST /oversight/scope route are gone. /audit/list, /oversight/alerts/
 -- list, /oversight/holds/list and /audit/gateway-events all go through that one function, so none of them can return another tenant's
 -- events to an overseer any more (tests/test_hq_oversight_read.py, tests/test_hq_r4_regressions.py).
--- Additive for the schema track (0001..0014 are not edited); the function body is replaced (CREATE OR REPLACE keeps the OIDs that the
+-- Additive for the schema track (0001..0014 are not edited by it; 0013 / 0014 were revised in place in round 4); the function body is replaced (CREATE OR REPLACE keeps the OIDs that the
 -- RLS policies reference) and the table dropped.
 --
 -- ROLLBACK-BEGIN  (manual forward-fix aid, owner role; restores the 0003 state INCLUDING the all_tenants switch, seeded OFF)

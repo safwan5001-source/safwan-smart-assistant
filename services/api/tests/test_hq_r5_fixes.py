@@ -170,7 +170,7 @@ def test_L5_only_the_owner_moves_an_oversight_request_out_of_proposed(hq, hq_db,
             assert r.status_code == 403 and code(r) == "oversight_request_needs_owner_decision", (kind, to)
         r = _tr(hq, "main", t, "assigned", assignee="main")
         assert r.status_code == 403 and code(r) == "oversight_request_needs_owner_decision"
-        assert _tr(hq, "mimar", t, "assigned").status_code == 403    # nor the proposed assignee
+        assert _tr(hq, "mimar", t, "assigned").status_code == 404    # nor the proposed assignee (round 4: its session to a proposed task is not live)
         assert _tr(hq, "haseen", t, "assigned").status_code == 403   # nor the overseer
         # the database refuses the same for main in raw SQL (state, and assignee)
         _raw(hq_db, "main", "UPDATE hq.tasks SET state = 'assigned' WHERE tenant_id = 'alpha' AND task_id = %s", (t["task_id"],))

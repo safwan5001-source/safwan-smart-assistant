@@ -48,13 +48,21 @@ def test_task_create_is_idempotent_per_key(hq):
     assert len(ok(hq.owner(f"{P}/tasks/list", {"tenant_id": "alpha"}))["tasks"]) == 1
 
 
+@pytest.fixture
+def caps_enforced(hq_db):
+    """These tests exercise grant mechanics on `broker__daftra_propose*`, a grant-vocabulary operation. Since round 4 (migrations_hq/0017)
+    such an operation is grantable only while its caps are enforced (shipped: false), so they simulate that day, like test_hq_cp_tools.py."""
+    with psycopg.connect(hq_db.owner_dsn, autocommit=True) as c:
+        c.execute("UPDATE hq.grantable_operations SET caps_enforced = true")
+
+
 def test_tasks_from_non_coordinators_are_proposed_and_only_owner_or_main_accept(hq):
     seed(hq)
     session_for(hq, "mizan")           # mizan proposes from inside a bound session (R1.2); the proposal lands in the bound tenant
     t = new_task(hq, assignee="mimar", by="mizan")
     assert t["state"] == "proposed" and t["created_by"] == "agent:mizan"
     r = hq.agent("mimar", f"{P}/tasks/transition", {"tenant_id": "alpha", "task_id": t["task_id"], "to_state": "assigned"})
-    assert r.status_code == 403
+    assert (r.status_code, code(r)) == (404, "session_not_bound")      # round 4: a binding to a still-proposed task is not live
     moved = ok(hq.agent("main", f"{P}/tasks/transition", {"tenant_id": "alpha", "task_id": t["task_id"], "to_state": "assigned"}))
     assert moved["state"] == "assigned"
     assert new_task(hq, assignee="mizan", by="main")["state"] == "assigned"
@@ -107,6 +115,7 @@ def test_task_events_and_audit_are_written(hq, owner_sql):
 
 
 # ── grants ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+@pytest.mark.usefixtures("caps_enforced")
 def test_grant_issue_check_revoke_and_expiry(hq, owner_sql):
     seed(hq)
     t = new_task(hq)
@@ -151,6 +160,7 @@ def _consume(hq, t, req, action="broker__daftra_propose_invoice", digest=DIGEST_
                                                         "action": action, "payload_digest": digest})
 
 
+@pytest.mark.usefixtures("caps_enforced")
 def test_approval_flow_and_single_use(hq):
     seed(hq)
     t = new_task(hq)
@@ -169,6 +179,7 @@ def test_approval_flow_and_single_use(hq):
     assert r.status_code == 409 and code(r) == "approval_already_used"                  # replay
 
 
+@pytest.mark.usefixtures("caps_enforced")
 def test_approval_expiry_and_inactive_grant_are_rejected(hq, owner_sql):
     seed(hq)
     t = new_task(hq)
@@ -201,6 +212,7 @@ def test_approval_status_machine_is_enforced_in_the_database(hq, hq_db):
                          (req,))
 
 
+@pytest.mark.usefixtures("caps_enforced")
 def test_concurrent_consumers_use_an_approval_exactly_once(hq, hq_db):
     seed(hq)
     t = new_task(hq)

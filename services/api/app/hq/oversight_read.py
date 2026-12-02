@@ -12,7 +12,9 @@ call, an expiry. Revocable at any time, never widened (a new scope is a new gran
 TD-A principals (main included), the broker, the dispatcher and the owner are refused on the read route (the owner reads with /audit/list).
 (A, owner decision 2026-12-02) The overseer must ALSO hold a LIVE session binding to an AUDIT task (kind audit_request / evidence_request) and
 send its session key on the read and on the list of its own grants: a stolen overseer key alone reads nothing, and every event of the read
-records the bound task.
+records the bound task. (Round 4) The bound audit task must belong to one of the grant's tenants (403 audit_task_not_in_grant_tenants), and
+the list shows only the grants that cover the bound task's tenant: a live audit task of one tenant does not open grants of others. The
+dispatcher's session key of an audit task carries a random nonce (migrations_hq/0017), so knowing the task id is not enough either.
 POST /audit/list stays strictly per tenant (the old `all_tenants` switch was removed by migration 0015): this grant is the ONLY way an
 overseer reads another tenant's audit events.
 All the decisions of the read are taken in SQL (hq.oversight_read, SECURITY DEFINER), so a bug here cannot widen a grant.
@@ -114,8 +116,9 @@ def list_grants(conn: psycopg.Connection, p: Principal, *, grantee: str | None, 
 
     if not (p.is_owner or p.is_overseer):
         raise _err(403, "oversight_endpoint_forbidden")
+    bound_tenant = None
     if p.is_overseer:
-        _audit_scope(conn, p, session_key)
+        bound_tenant = _audit_scope(conn, p, session_key).tenant
     elif session_key is not None:
         raise _err(422, "session_key_not_for_owner")
     if p.is_overseer and grantee not in (None, p.agent_id):
@@ -125,8 +128,9 @@ def list_grants(conn: psycopg.Connection, p: Principal, *, grantee: str | None, 
                       " (SELECT coalesce(sum(u.rows_returned), 0) FROM hq.oversight_read_uses u WHERE u.grant_id = g.grant_id) AS rows_used,"
                       " (SELECT max(u.at) FROM hq.oversight_read_uses u WHERE u.grant_id = g.grant_id) AS last_used_at"
                       " FROM hq.oversight_read_grants g WHERE (%(g)s::text IS NULL OR grantee = %(g)s)"
+                      " AND (%(bt)s::text IS NULL OR %(bt)s = ANY (tenant_ids))"          # an overseer: the grants its audit task opens
                       " AND (NOT %(a)s OR (status = 'active' AND valid_from <= now() AND expires_at > now()))"
-                      " ORDER BY created_at DESC LIMIT 200", {"g": who, "a": active_only})
+                      " ORDER BY created_at DESC LIMIT 200", {"g": who, "a": active_only, "bt": bound_tenant})
     return [_mask(r, p) for r in rows]
 
 
@@ -165,6 +169,8 @@ def read(conn: psycopg.Connection, p: Principal, *, session_key: str | None, gra
         if state == "HQ404":
             raise _err(404, "oversight_read_grant_not_found") from None
         if state == "HQ403":
+            if "audit task" in text:
+                raise _err(403, "audit_task_not_in_grant_tenants", tenant=s.tenant, task=s.task_uuid) from None
             raise _err(403, "oversight_read_budget_exhausted" if "budget" in text else "oversight_read_grant_not_active") from None
         if state == "HQ429":
             raise _err(429, "oversight_read_rate_limited") from None

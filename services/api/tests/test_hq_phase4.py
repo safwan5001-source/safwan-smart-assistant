@@ -130,9 +130,14 @@ def test_m9_dispatcher_sql_principal_has_only_its_narrow_powers(hq, hq_db, owner
     with as_principal(hq_db.runtime_dsn, DISPATCHER) as c:
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             c.execute("SELECT * FROM hq.bind_session('mimar', 'hook:hq:dsp-2', 'alpha', %s, NULL)", (pending["task_id"],))
+    # ... and only with the dispatch's own (nonce) key (round 4, migrations_hq/0017)
     with as_principal(hq_db.runtime_dsn, DISPATCHER) as c:
-        assert c.execute("SELECT created FROM hq.bind_session('mizan', 'hook:hq:dsp-3', 'alpha', %s, NULL)",
-                         (pending["task_id"],)).fetchone()[0] is True
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            c.execute("SELECT * FROM hq.bind_session('mizan', 'hook:hq:dsp-3', 'alpha', %s, NULL)", (pending["task_id"],))
+    with as_principal(hq_db.runtime_dsn, DISPATCHER) as c:
+        dkey = c.execute("SELECT hq.dispatch_session_key('alpha', %s)", (pending["task_id"],)).fetchone()[0]
+        assert c.execute("SELECT created FROM hq.bind_session('mizan', %s, 'alpha', %s, NULL)",
+                         (dkey, pending["task_id"])).fetchone()[0] is True
     # the quota route it uses is read-only for it: no state transition, no signal row
     before = owner_sql.execute("SELECT count(*) FROM hq.quota_signals").fetchone()[0]
     ok(hq.dispatcher(f"{P}/tasks/dispatch", {}))
@@ -351,8 +356,10 @@ def test_review_l_same_file_with_different_regions_is_a_conflict_not_a_silent_re
 def test_second_review_dispatcher_cannot_forge_woken_or_cancel_a_live_dispatch(hq, hq_db, owner_sql, sender):
     seed(hq)
     t = ok(_delegate(hq))["task"]; tid = t["task_id"]                                 # pending dispatch to mizan, task `assigned`
-    det = "hook:hq:" + tid.replace("-", "")[:20]
-    for key in ("hook:hq:forged", det):                                              # an arbitrary key, then the right key but NO binding
+    old = "hook:hq:" + tid.replace("-", "")[:20]                                      # the derivable key of round 3: no longer valid
+    det = owner_sql.execute("SELECT hq.dispatch_key_of(task_id, wake_nonce) FROM hq.task_dispatches WHERE task_id = %s", (tid,)).fetchone()[0]
+    assert det.startswith(old + "-") and len(det) == len(old) + 33
+    for key in ("hook:hq:forged", old, det):                                         # arbitrary, derivable, then the right key but NO binding
         with as_principal(hq_db.runtime_dsn, DISPATCHER) as c:
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 c.execute("UPDATE hq.task_dispatches SET status = 'woken', session_key = %s WHERE task_id = %s", (key, tid))
@@ -360,7 +367,10 @@ def test_second_review_dispatcher_cannot_forge_woken_or_cancel_a_live_dispatch(h
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             c.execute("UPDATE hq.task_dispatches SET status = 'cancelled', reason = 'x' WHERE task_id = %s", (tid,))
     assert owner_sql.execute("SELECT status FROM hq.task_dispatches WHERE task_id = %s", (tid,)).fetchone()[0] == "pending"
-    # the legitimate path: the dispatcher binds the deterministic session itself, then marks the row woken
+    # the legitimate path: the dispatcher binds the dispatch's session itself, then marks the row woken; the derivable key is refused
+    with as_principal(hq_db.runtime_dsn, DISPATCHER) as c:
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            c.execute("SELECT * FROM hq.bind_session('mizan', %s, 'alpha', %s, NULL)", (old, tid))
     with as_principal(hq_db.runtime_dsn, DISPATCHER) as c:
         c.execute("SELECT * FROM hq.bind_session('mizan', %s, 'alpha', %s, NULL)", (det, tid))
         c.execute("UPDATE hq.task_dispatches SET status = 'woken', session_key = %s WHERE task_id = %s", (det, tid))

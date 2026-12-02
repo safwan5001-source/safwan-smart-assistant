@@ -5,14 +5,40 @@ For the engine plugin (`plugins/basht-hq/lib/cp-tools.mjs`, client `vendor/hq-cp
 Every call is `POST /internal/v1/hq<path>` signed as the gateway principal exactly like the existing tools
 (`request('POST', path, body, { agent })`; the agent is the HOST's `toolContext.agentId`, never model text).
 
+## CHANGES FOR THE PLUGIN, ROUND 4 (independent security review of round 3; read this first)
+
+1. **Session key format of dispatcher wake-ups changed.** Was `hook:hq:<first 20 hex of the task id>` (derivable). Now
+   `hook:hq:<first 20 hex of the task id>-<32 lowercase hex random nonce>` (61 characters logical; the gateway stores it as
+   `agent:<agentId>:hook:hq:<...>`). It still matches `HOOK_KEY_RE` / `HOOK_SESSION_RE` (`[A-Za-z0-9_.:-]` after `hook:hq:`), so the shape
+   checks need no change. The plugin must NEVER build or derive a session key (e.g. from a task id): only forward `toolContext.sessionKey`.
+   The `task_id` prefix is informative only; the CP resolves a key by exact match. Owner-bound keys (`POST /sessions/bind`) are unchanged.
+2. **`POST /grants` refuses operations whose caps are not enforced** (owner and main): any operation that overlaps a grant-vocabulary row with
+   `caps_enforced = false` (an exact name like `broker__media_generate`, or a wildcard like `broker__*` / `broker__media_*`) ->
+   `422 operation_caps_not_enforced`, nothing stored. Today that is every `broker__daftra_propose*`, `broker__github_*` (the three listed),
+   `broker__media_*` operation. Operations outside the vocabulary (plain tool allowances) are granted as before. `POST /preflight` with such an
+   operation answers `deny` with reason `operation_caps_not_enforced` (new reason code; it replaces `no_active_grant` for these operations) even
+   if an older grant exists, and `POST /grants/check` answers `{"active": false, ..., "reason": "operation_caps_not_enforced"}`.
+3. **`POST /tasks/delegate`:** `needs_owner_acceptance` is a TOP-LEVEL field of the reply (`{created, task, dispatch, needs_owner_acceptance}`),
+   not a task field. Task objects (every route that returns a task) carry `owner_gate` (`"cross_tenant"` or null), `origin_tenant_id`,
+   `origin_task_id`. A gated delegation's `dispatch` is `{"status": "pending", "reason": "awaiting_owner_acceptance", ...}` from the start.
+   New `422 cross_tenant_audit_request_not_allowed`: `kind: "audit_request"` with a `parent_task_id` of another tenant (delegate the audit
+   from a parent in the target tenant or without a parent). `429 delegation_rate_limited` now counts EVERY task main creates or delegates
+   (`POST /tasks` too, same-tenant children too, any tenant; 20 per hour by default); an exact replay (same idempotency key and request) is
+   never refused: it returns the existing task.
+4. **Oversight read: the audit task must be in one of the grant's tenants.** Reading a grant whose `tenant_ids` do not contain the tenant of the
+   presented audit session -> `403 audit_task_not_in_grant_tenants`; `POST /oversight/read-grants/list` (overseer) returns only the grants that
+   cover the bound task's tenant. Round 3's sentence "the audit task may belong to ANY tenant" no longer holds.
+5. **A session bound to a still-`proposed` task is not live**: every bound route answers `404 session_not_bound` until the owner accepts the task.
+6. `POST /grants/vocabulary/list` now has a body model like every other route: send `{}`; an unknown field is 422 (FastAPI list `detail`).
+
 ## CHANGES FOR THE PLUGIN, ROUND 3 (owner decisions 2026-12-02; read this before round 2 below)
 
 1. **(A) Oversight reads need a LIVE audit-task session binding.** `POST /audit/oversight-read` and, for an overseer, `POST /oversight/read-grants/list`
    now REQUIRE `session_key` (the HOST session key of the overseer's audit task: a task of kind `audit_request` or `evidence_request`
    assigned to it, woken by the dispatcher). The earlier rule "must NOT send session_key" is reversed. Without it: `403 session_binding_required`;
    an unknown / expired / foreign key: `404 session_not_bound`; a session of an ordinary (non-audit) task:
-   `403 oversight_read_needs_audit_task`. The reply of a read gains `bound_task_id`; every audit event of the read records that task. The audit
-   task may belong to ANY tenant the overseer can read (it need not be one of the grant's tenants). The tool must therefore send
+   `403 oversight_read_needs_audit_task`. The reply of a read gains `bound_task_id`; every audit event of the read records that task. (Round 4:
+   the audit task must belong to one of the grant's tenants, `403 audit_task_not_in_grant_tenants`.) The tool must therefore send
    `toolContext.sessionKey` and refuse locally (`NO_SESSION`) outside an audit-task session. A stolen overseer key alone reads nothing, not
    even the list of its grants. `tenant_id` / `task_id` stay forbidden (422).
 2. **(B) Notes and artifacts follow the TASK TREE, not the tenant.** A note / artifact is visible to the task that wrote it and to the tasks
@@ -26,11 +52,12 @@ Every call is `POST /internal/v1/hq<path>` signed as the gateway principal exact
      `tenant_id` other than the bound one is still `409 tenant_not_bound`).
    * Tools that need to share work between agents must put it in a task chain (child tasks of one parent) instead of relying on the tenant.
 3. **(C) Cross-tenant delegation needs the owner.** `POST /tasks/delegate` (hq__task_delegate, main): when `parent_task_id` belongs to a
-   DIFFERENT tenant than `tenant_id`, the task is created `proposed` (not linked to that parent), the reply has `needs_owner_acceptance: true`,
+   DIFFERENT tenant than `tenant_id`, the task is created `proposed` (not linked to that parent), the reply has a top-level `needs_owner_acceptance: true`,
    `task.state: "proposed"`, `task.owner_gate: "cross_tenant"`, `task.origin_tenant_id` / `task.origin_task_id`, and nothing wakes it until the
    OWNER accepts it. `POST /tasks/transition` of such a task by anyone but the owner: `403 cross_tenant_task_needs_owner_acceptance`.
-   New `429 delegation_rate_limited` (main's parentless and cross-tenant delegations: 20 per hour by default). `needs_owner_acceptance` and the
-   three new task fields (`owner_gate`, `origin_tenant_id`, `origin_task_id`; null normally) appear on EVERY task object of the CP. The tool
+   New `429 delegation_rate_limited` (round 4: every task main creates or delegates, 20 per hour by default). `needs_owner_acceptance` is a
+   top-level field of the `/tasks/delegate` reply only; the three new task fields (`owner_gate`, `origin_tenant_id`, `origin_task_id`; null
+   normally) appear on EVERY task object of the CP. The tool
    must tell BASHT "proposed, waiting for the owner" and not report the work as started. Same-tenant delegation, owner requests and parentless
    delegations (audited with `top_level`) behave as before.
 4. **(D) No operation is requestable today.** Every row of the grant vocabulary has `caps_enforced = false` (no executor enforces its caps), so
@@ -124,7 +151,7 @@ A repeat of an IDENTICAL request (same derived key) returns the stored request w
 to ask again, the agent must change the request (reason / operations / ttl), which gives a new key.
 
 Errors: 403 `agents_only`, `main_has_no_task_session`, `oversight_has_no_execution_powers`, `session_binding_required`; 404
-`session_not_bound`; 422 `operation_invalid`, `operation_not_grantable`, `ttl_out_of_range`, `reason_length`,
+`session_not_bound`; 422 `operation_invalid`, `operation_not_grantable`, `operation_caps_not_enforced` (in the vocabulary but not `enabled`: today every operation), `ttl_out_of_range`, `reason_length`,
 `hidden_characters_refused`, `content_refused`; 409 `idempotency_key_reused_with_different_request`;
 429 `grant_request_rate_limited` (10/h per agent, 5/h per agent and tenant, 5 pending per agent), `content_refusal_rate_limited`.
 
@@ -190,7 +217,7 @@ through `POST /audit/list` can stay for tasks without a grant (strictly per tena
 
 1. Discover my grants: `POST /oversight/read-grants/list` `{ "session_key": "...", "active_only": true }` -> `{ "grants": [ { "grant_id", "grantee", "tenant_ids": [...],
 "event_classes": [...], "allow_detail": bool, "window_from", "window_to", "max_rows", "reason", "valid_from", "expires_at", "status",
-"active": bool, "max_total_rows", "max_calls", "uses": int, "rows_used": int, "last_used_at" } ] }` (only the caller's own; TD-A: 403 `oversight_endpoint_forbidden`).
+"active": bool, "max_total_rows", "max_calls", "uses": int, "rows_used": int, "last_used_at" } ] }` (only the caller's own grants that cover the tenant of the presented audit session (round 4); TD-A: 403 `oversight_endpoint_forbidden`).
 2. Read: `POST /audit/oversight-read`
 ```json
 { "session_key": "hook:hq:abc123", "grant_id": "<uuid>", "tenant_ids": ["acme"], "event_classes": ["task", "effect"], "limit": 50,
@@ -204,7 +231,7 @@ only with include_detail), "returned": n, "more": bool, "next_before_seq": <seq>
 "window_from", "window_to", "expires_at", "audit_seq", "bound_task_id", "budget": { "calls_used", "calls_max", "rows_used", "rows_max" },
 "reference_data": true, "notice": "..." }`. Newest first. Platform-wide events
 (no tenant) are never returned. Every call is itself audited (`oversight.read`) and counts toward 10/min and 200/h per grant.
-Errors: 403 `session_binding_required` / `oversight_read_needs_audit_task`, 404 `session_not_bound` (round 3, A), 403 `oversight_endpoint_forbidden` (not miyar/haseen), `oversight_read_grant_not_active` (expired, revoked, not yet valid),
+Errors: 403 `session_binding_required` / `oversight_read_needs_audit_task`, 404 `session_not_bound` (round 3, A), 403 `audit_task_not_in_grant_tenants` (round 4: the audit session's tenant is not one of the grant's), 403 `oversight_endpoint_forbidden` (not miyar/haseen), `oversight_read_grant_not_active` (expired, revoked, not yet valid),
 `oversight_read_budget_exhausted`, `tenant_not_in_grant`, `event_class_not_in_grant`, `detail_not_in_grant`, `limit_above_grant`; 404 `oversight_read_grant_not_found` (unknown or someone
 else's grant); 429 `oversight_read_rate_limited` (per grant 10/min 200/h, per grantee 20/min 400/h); 422 on shape (wildcard tenant, empty list, unknown class,
 `limit` out of range, extra field).
