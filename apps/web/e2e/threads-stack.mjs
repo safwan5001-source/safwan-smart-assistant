@@ -62,7 +62,7 @@ export async function startThreadsStack({ dsn, threads = true, apiThreads = true
 
   // ── the fake engine ──
   const TOKEN = secret(), SERVICE_SECRET = secret(), OWNER_CODE = secret() + "-Owner-Code-0123456789";
-  const engine = chain ? await startChainEngine({ certDir: tmp, token: TOKEN, threads, engineDir }) : await startFakeEngine({ certDir: tmp, token: TOKEN, threads, rich, extraSessions: b6, files: b7 });
+  const engine = chain ? await startChainEngine({ certDir: tmp, token: TOKEN, threads, engineDir, env: b7 ? { BASHT_FILES: "on" } : {} }) : await startFakeEngine({ certDir: tmp, token: TOKEN, threads, rich, extraSessions: b6, files: b7 });
   cleanups.push(() => engine.stop());
 
   // ── API: development mode (memory nonce store), runtime role, owner login, flag on; no proxy variables at all ──

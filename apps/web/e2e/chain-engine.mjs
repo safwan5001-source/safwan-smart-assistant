@@ -49,6 +49,9 @@ export async function startChainEngine({ certDir, token, engineDir = engineDirFr
   const { createAppBridge } = await imp("app-bridge.js");
   const { createGatewayLink, LINK_SCOPES } = await imp("gateway-link.js");
   const { createGatewayWriteLink, WRITE_LINK_CONFIG } = await imp("gateway-write-link.js");
+  // B7: with BASHT_FILES=on the REAL document wiring of the engine (store, staging, extractor gate, taint marker, outbox) is injected exactly as server.js does
+  const filesOn = env?.BASHT_FILES === "on";
+  const { createFilesDeps } = filesOn ? await imp("files-wiring.js") : {};
 
   execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", join(certDir, "engine-key.pem"), "-out", join(certDir, "engine-cert.pem"),
     "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"], { stdio: "ignore" });
@@ -229,7 +232,8 @@ export async function startChainEngine({ certDir, token, engineDir = engineDirFr
     const writeLink = threads ? createGatewayWriteLink({ url: "ws://fake", token: "synthetic-gateway-token-0123456789abcdef", WebSocketImpl: socketClass(true) }) : null;
     const router = createAppBridge({ token, gatewayUrl: "http://gw.invalid", gatewayToken: "synthetic-gateway-token-0123456789abcdef", configPath, fetchImpl, gatewayCall, link, writeLink,
       log: { info() {}, warn: (...a) => gw.logs.push(a.join(" ")), error: (...a) => gw.logs.push(a.join(" ")) },
-      stateDir: join(certDir, "state"), workspaceDir: join(certDir, "workspace"), env: threads ? { BASHT_THREADS: "on", ...env } : { ...env }, threadsGate: OPEN_GATE });
+      stateDir: join(certDir, "state"), workspaceDir: join(certDir, "workspace"), env: threads ? { BASHT_THREADS: "on", ...env } : { ...env }, threadsGate: OPEN_GATE,
+      ...(filesOn ? { filesDeps: createFilesDeps({ env: { ...process.env, ...env }, stateDir: join(certDir, "state"), workspaceDir: join(certDir, "workspace") }) } : {}) });
     link.start(); writeLink?.start();
     return { router, link, writeLink };
   };
