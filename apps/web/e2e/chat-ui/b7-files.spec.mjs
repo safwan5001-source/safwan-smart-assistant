@@ -66,6 +66,7 @@ test("upload → warnings before the send → send → the document on the messa
   const msgFile = page.locator("article.bubble.user .msg-file", { hasText: "تقرير الربع طويل.pdf" });
   await expect(msgFile).toBeVisible({ timeout: 30_000 });
   await expect(msgFile.locator(".file-notes")).toContainText("قرأ باشت 20 من 30 صفحة فقط.");
+  await expect(page.locator("[data-doc-guard]")).toContainText("ابدأ محادثة جديدة"); // the conversation with a document stays protected: said once, calmly
   await expect(page.locator("article.bubble.assistant").last()).toContainText("رد باشت على: لخّص التقرير", { timeout: 20_000 });
   await shot(page, "b7-3-message-document", testInfo, msgFile.locator("xpath=ancestor::article"));
   const dl = page.waitForEvent("download");

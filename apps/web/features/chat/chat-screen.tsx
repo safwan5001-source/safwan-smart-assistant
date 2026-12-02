@@ -925,6 +925,10 @@ export default function ChatScreen() {
   return (
     <div className="page chat-page" ref={root}>
       {storageError && <Notice tone="warn" role="alert">{storageError}</Notice>}
+      {/* B7 (owner decision 2026-12-02): a conversation that received a document stays protected for acting tools after the first minutes too:
+          reading, the extractor and plain chat are free; execution/writing/sending ask. A new conversation is free of it (documents never cross). */}
+      {filesOn && view.kind === "main" && basht.messages?.some((m) => m.media?.some((x) => x.fileId)) &&
+        <Notice tone="info" role="status" data-doc-guard>هذه المحادثة تحوي مستندًا: القراءة والتحليل مفتوحان، وأي تنفيذ أو كتابة أو إرسال يحتاج موافقتك. للعمل بحرية ابدأ محادثة جديدة.</Notice>}
       <div className="chat">
         <aside className="chat-side" aria-label="المحادثات">{desktop && list}</aside>
         <section className="chat-main" aria-label="المحادثة الحالية" {...(filesOn && view.kind === "main" ? {
