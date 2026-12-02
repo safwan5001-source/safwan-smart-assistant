@@ -628,6 +628,56 @@ def test_main_cannot_attach_a_wake_up_to_a_task_it_did_not_create(hq, owner_sql,
     assert all(b["sessionKey"] and t["task_id"].replace("-", "")[:20] not in b["sessionKey"] for b in sent)
 
 
+def test_a_delegate_replay_that_attaches_a_new_brief_is_scanned(hq, owner_sql):
+    """Codex (PR #78, fd1326b): main made a task with POST /tasks, then /tasks/delegate with the same key: the replay path skipped DLP, the
+    dispatch row was attached with an unscanned brief and woken. A new brief is now scanned before the dispatch exists."""
+    seed(hq)
+    for key, brief, want in (("mt-dlg-scan-0001", "use key AKIAABCDEFGHIJKLMNOP for it", (422, "content_refused")),
+                             ("mt-dlg-scan-0002", "tidy\u200bup the ledger", (422, "hidden_characters_refused"))):
+        t = ok(hq.agent("main", f"{P}/tasks", {"tenant_id": "beta", "title": "same", "assignee": "rawaj", "idempotency_key": key},
+                        auto_session=False))["task"]
+        r = hq.agent("main", f"{P}/tasks/delegate", {"tenant_id": "beta", "title": "same", "assignee": "rawaj", "brief": brief,
+                                                     "idempotency_key": key}, auto_session=False)
+        assert rc(r) == want
+        assert owner_sql.execute("SELECT count(*) FROM hq.task_dispatches WHERE task_id = %s", (t["task_id"],)).fetchone()[0] == 0
+    assert [x[0] for x in owner_sql.execute("SELECT route FROM hq.dlp_refusals WHERE agent_id = 'main' ORDER BY refusal_id")] == \
+        ["task_top_level", "task_top_level"]
+    # the clean variant attaches the brief; repeating it is a genuine replay (nothing new, nothing scanned or counted)
+    t = ok(hq.agent("main", f"{P}/tasks", {"tenant_id": "beta", "title": "same", "assignee": "rawaj", "idempotency_key": "mt-dlg-scan-0003"},
+                    auto_session=False))["task"]
+    body = {"tenant_id": "beta", "title": "same", "assignee": "rawaj", "brief": "do the work", "idempotency_key": "mt-dlg-scan-0003"}
+    first = ok(hq.agent("main", f"{P}/tasks/delegate", body, auto_session=False))
+    assert first["created"] is False and first["task"]["task_id"] == t["task_id"] and first["dispatch"]["status"] == "pending"
+    assert ok(hq.agent("main", f"{P}/tasks/delegate", body, auto_session=False))["dispatch"]["status"] == "pending"
+    assert owner_sql.execute("SELECT count(*) FROM hq.task_dispatches WHERE task_id = %s", (t["task_id"],)).fetchone()[0] == 1
+
+
+def test_mains_audit_request_under_a_finished_owner_task_is_woken(hq, owner_sql, monkeypatch):
+    """Codex (PR #78, fd1326b): the dispatcher blocked every dispatch of main's under a finished ancestor, so the allowed audit request
+    under a failed / cancelled task was created but never ran. Only `work` is blocked, mirroring the creation rule."""
+    sent = _hooks(monkeypatch)
+    monkeypatch.setenv("HQ_HOOKS_URL_TDB", "http://127.0.0.1:9/hooks/agent")
+    monkeypatch.setenv("HQ_HOOKS_TOKEN_TDB", "lab-hooks-token-tdb-0123456789abcdef")
+    seed(hq)
+    failed = new_task(hq, tenant="alpha", assignee="mizan")
+    for s_ in ("in_progress", "failed"):
+        ok(hq.owner(f"{P}/tasks/transition", {"tenant_id": "alpha", "task_id": failed["task_id"], "to_state": s_}))
+    audit_t = ok(dlg(hq, "alpha", "miyar", kind="audit_request", parent_task_id=failed["task_id"]))["task"]
+    assert rc(dlg(hq, "alpha", "mizan", parent_task_id=failed["task_id"])) == (409, "parent_not_live")      # main's work: refused
+    # a main work task under the same anchor that predates the rule (planted) is blocked, the audit request is woken
+    owner_sql.execute("SET session_replication_role = replica")
+    work = owner_sql.execute("INSERT INTO hq.tasks (tenant_id, title, assignee, created_by, idempotency_key, state, parent_task_id, delegation_depth)"
+                             " VALUES ('alpha', 'old work', 'mizan', 'agent:main', 'planted-work-01', 'assigned', %s, 2) RETURNING task_id::text",
+                             (failed["task_id"],)).fetchone()[0]
+    owner_sql.execute("INSERT INTO hq.task_dispatches (tenant_id, task_id, agent_id, brief, requested_by, kind) VALUES"
+                      " ('alpha', %s, 'mizan', 'b', 'agent:main', 'work')", (work,))
+    owner_sql.execute("SET session_replication_role = origin")
+    res = ok(hq.dispatcher(f"{P}/tasks/dispatch", {"limit": 20}))
+    by_task = {x["task_id"]: (x["status"], x["reason"]) for x in res["results"]}
+    assert by_task[audit_t["task_id"]] == ("woken", None) and by_task[work] == ("blocked", "parent_not_live")
+    assert [b["agentId"] for b in sent] == ["miyar"]
+
+
 def test_the_digest_carries_no_count_of_other_tenants(hq, hq_db):
     """Third review: `main_last_hour` (main's creations in ALL tenants) sat in each tenant's trail, readable by an overseer of that tenant."""
     seed(hq)

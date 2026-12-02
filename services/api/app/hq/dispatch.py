@@ -91,6 +91,14 @@ def delegate(conn: psycopg.Connection, p: Principal, *, tenant: str, title: str,
         # (third review) a replay that lands on a task the caller did not create (e.g. main reusing the owner's key) never attaches a
         # dispatch / brief to it: the key belongs to someone else's request
         raise _err(409, "idempotency_conflict", tenant=tenant)
+    if (not r["created"] and not p.is_owner
+            and _one(conn, "SELECT 1 AS x FROM hq.task_dispatches WHERE tenant_id = %s AND task_id = %s",
+                           (tenant, task["task_id"])) is None):
+        # (Codex, PR #78) the key names main's own task (e.g. made with POST /tasks) that has no dispatch yet: this "replay" attaches a NEW
+        # brief, so it gets the same DLP scan as a fresh delegation BEFORE the dispatch row exists (create_task scanned nothing on the
+        # replay). A genuine replay (dispatch already there, same brief) attaches nothing and stays unscanned.
+        from .cp_tools import dlp_check
+        dlp_check(conn, p, tenant, {"title": title, "brief": brief}, route="task_top_level" if task["origin"] else "task_main")
     conn.execute("INSERT INTO hq.task_dispatches (tenant_id, task_id, agent_id, brief, requested_by, kind, reason) VALUES (%s, %s, %s, %s, %s, %s, %s)"
                  " ON CONFLICT (tenant_id, task_id) DO NOTHING", (tenant, task["task_id"], assignee, brief.strip(), p.short_ref, kind,
                                                                   "awaiting_owner_acceptance" if task["owner_gate"] else None))
@@ -200,7 +208,8 @@ def _dispatch_one(conn, p, r, mark, audit, bind_session, preflight_reasons, quot
             mark("cancelled", f"task_{r['state']}")
             return
         # (round 5 review C6 + third review) the anchor ended: main's work under it, or a wake-up main asked for, is never woken
-        if r.get("chain") == "terminal" and "agent:main" in (r.get("created_by"), r.get("requested_by")):
+        # kind `work` only, the creation rule's mirror: main's audit request (allowed under a finished task) is woken (Codex, PR #78)
+        if r.get("chain") == "terminal" and r.get("kind") == "work" and "agent:main" in (r.get("created_by"), r.get("requested_by")):
             mark("blocked", "parent_not_live")                          # permanent: a finished task never comes back
             audit(conn, p, "task.dispatch", "blocked", tenant=r["tenant_id"], task=r["task_id"],
                   detail={"agent": r["agent_id"], "reason": "parent_not_live"})

@@ -343,8 +343,9 @@ authoritative. For the origin task of a cross-tenant proposal the caller must be
 missing, unreadable, proposed or finished origin task gets the same refusal (no oracle on another tenant). An exact replay of an existing
 key is answered with the existing task, never refused by this. The dispatcher (`hq.task_chain_blocker`, owner / dispatcher only) leaves
 pending any task with a `proposed` ancestor (belt and braces), and BLOCKS for good (dispatch status `blocked`, reason `parent_not_live`,
-audited `task.dispatch` / `blocked`) the pending dispatch of a task MAIN created, or of any task whose wake-up MAIN requested
-(`requested_by = 'agent:main'`), whose ancestor has finished. Third review: main can no longer attach a wake-up to a task it did not create:
+audited `task.dispatch` / `blocked`) the pending dispatch of a `work` task MAIN created, or of any `work` task whose wake-up MAIN
+requested (`requested_by = 'agent:main'`), whose ancestor has finished (the mirror of the creation rule: main's audit request under a
+finished task is allowed and is woken). Third review: main can no longer attach a wake-up to a task it did not create:
 the `task_dispatches` insert policy (0010, narrowed in 0018) lets main insert only for a task with `created_by = 'agent:main'`, and
 `POST /tasks/delegate` answers a replay whose existing task the caller did not create (e.g. main reusing the owner's idempotency key)
 with 409 `idempotency_conflict`, attaching nothing. In short: the owner ending the anchor
