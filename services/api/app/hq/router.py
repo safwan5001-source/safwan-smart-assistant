@@ -24,7 +24,7 @@ from typing import Annotated, Any, Callable, Literal
 from uuid import UUID
 
 import psycopg
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -1394,6 +1394,23 @@ def hq_note_list(body: NoteListIn, p: Principal = Depends(require_hq_principal))
                                                          limit=body.limit))
 
 
+def _audit_td_a_attempt(request: Request, principal: Principal = Depends(require_hq_principal)) -> None:
+    """Declared BEFORE `_no_td_a` on the oversight-read routes: a TD-A agent calling them is refused by `_no_td_a`, but that refusal
+    happens before `_run`, so it would leave no evidence. This writes the `refused.<route>` audit row first (best effort; the 403
+    is raised either way). `require_hq_principal` is cached per request: the signature and nonce are verified once."""
+    if principal.kind != "agent" or principal.gateway != "TD-A":
+        return
+    endpoint = getattr(request.scope.get("endpoint"), "__name__", "call").removeprefix("hq_")
+    try:
+        conn = connect_runtime(get_settings().database_url, production=get_settings().is_production, application_name="safwan-hq")
+    except DatabaseUnavailable:
+        return
+    try:
+        _audit_refusal(conn, principal, endpoint, "oversight_endpoint_forbidden", None, None)
+    finally:
+        conn.close()
+
+
 class OversightReadGrantIn(_M):
     grantee: Literal["miyar", "haseen"]
     tenant_ids: list[TenantId] = Field(min_length=1, max_length=10)
@@ -1407,7 +1424,7 @@ class OversightReadGrantIn(_M):
 
 
 @router.post("/oversight/read-grants")
-def hq_oversight_read_grant_create(body: OversightReadGrantIn, p: Principal = Depends(require_hq_principal)) -> dict:
+def hq_oversight_read_grant_create(body: OversightReadGrantIn, _audited: None = Depends(_audit_td_a_attempt), p: Principal = Depends(_no_td_a)) -> dict:
     return _run(p, lambda c, pp: oversight_read_mod.create_grant(
         c, pp, grantee=body.grantee, tenant_ids=body.tenant_ids, event_classes=list(body.event_classes), allow_detail=body.allow_detail,
         window_from=body.window_from, window_to=body.window_to, max_rows=body.max_rows, ttl_seconds=body.ttl_seconds, reason=body.reason))
@@ -1419,7 +1436,7 @@ class OversightReadGrantListIn(_M):
 
 
 @router.post("/oversight/read-grants/list")
-def hq_oversight_read_grant_list(body: OversightReadGrantListIn, p: Principal = Depends(require_hq_principal)) -> dict:
+def hq_oversight_read_grant_list(body: OversightReadGrantListIn, _audited: None = Depends(_audit_td_a_attempt), p: Principal = Depends(_no_td_a)) -> dict:
     return {"grants": _run(p, lambda c, pp: oversight_read_mod.list_grants(c, pp, grantee=body.grantee, active_only=body.active_only))}
 
 
@@ -1429,7 +1446,7 @@ class OversightReadGrantRevokeIn(_M):
 
 
 @router.post("/oversight/read-grants/revoke")
-def hq_oversight_read_grant_revoke(body: OversightReadGrantRevokeIn, p: Principal = Depends(require_hq_principal)) -> dict:
+def hq_oversight_read_grant_revoke(body: OversightReadGrantRevokeIn, _audited: None = Depends(_audit_td_a_attempt), p: Principal = Depends(_no_td_a)) -> dict:
     return _run(p, lambda c, pp: oversight_read_mod.revoke_grant(c, pp, grant_id=body.grant_id, reason=body.reason))
 
 
@@ -1443,8 +1460,8 @@ class OversightReadIn(_M):
 
 
 @router.post("/audit/oversight-read")
-def hq_oversight_read(body: OversightReadIn, p: Principal = Depends(require_hq_principal)) -> dict:
-    # NOT behind _no_td_a on purpose: a TD-A / owner call is refused INSIDE _run, so the refusal is audited (refused.oversight_read)
+def hq_oversight_read(body: OversightReadIn, _audited: None = Depends(_audit_td_a_attempt), p: Principal = Depends(_no_td_a)) -> dict:
+    # TD-A: refused by _no_td_a after _audit_td_a_attempt wrote the evidence; the owner (no gateway) is refused inside _run (audited)
     return _run(p, lambda c, pp: oversight_read_mod.read(c, pp, grant_id=body.grant_id, tenant_ids=body.tenant_ids,
                                                          event_classes=list(body.event_classes) if body.event_classes else None,
                                                          limit=body.limit, before_seq=body.before_seq, include_detail=body.include_detail))

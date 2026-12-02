@@ -113,7 +113,8 @@ a physical purge is an owner/DBA operation (needs the append-only triggers disab
 filename, version, bytes, media type; never content), `note.put` (digest + size), `oversight_read_grant.create` / `.revoke`,
 `oversight.read` (actor `agent:miyar`, gateway TD-B, detail: grant, rows, tenants, classes, detail flag, `before_seq`; written inside
 `hq.oversight_read`, so no read exists without it), and `refused.<route>:<code>` for every refusal (including TD-A calling the
-oversight read route). Replays by idempotency key write no second event.
+oversight read route: `_audit_td_a_attempt` writes the row before `_no_td_a` refuses; the repo's structural test requires `_no_td_a` on every
+`/oversight*` and `/audit*` route, and it is on all four new ones). Replays by idempotency key write no second event.
 
 ## 8. Idempotency
 
