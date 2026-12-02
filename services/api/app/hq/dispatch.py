@@ -65,9 +65,10 @@ def delegate(conn: psycopg.Connection, p: Principal, *, tenant: str, title: str,
     # the dispatcher does not wake it until the owner accepts. Same-tenant parents, owner requests and parentless (top-level) delegations
     # keep working. EVERY task main creates or delegates counts against one hourly limit (store.main_creation_gate, called by
     # create_task AFTER the idempotency lookup, so an exact replay at the limit returns the existing task). Round 5 (owner decision 1):
-    # parentless delegation stays allowed, but a main-rooted task (no parent, or under a main-rooted parent) also needs WRITE access, no
-    # hold / kill switch, room under the per-tenant open and hourly caps (hq.top_level_caps) and a clean DLP scan of title + brief; the
-    # database enforces the same (migrations_hq/0018).
+    # parentless delegation stays allowed; every task main creates needs no hold / kill switch and a clean DLP scan of title + brief, and a
+    # main-rooted one (anything but a cross-tenant proposal or work under a live owner-created parent) also WRITE access and room under
+    # the per-tenant open and hourly caps (hq.top_level_caps); a parent must be live (409 parent_not_live). The database enforces all of
+    # it except DLP (migrations_hq/0018).
     cross: tuple[str, UUID] | None = None
     create_parent = parent_task_id
     if not p.is_owner and parent_task_id is not None:
@@ -155,10 +156,12 @@ def dispatch_pending(conn: psycopg.Connection, p: Principal, *, limit: int = 20)
         require_owner(p)                                               # for a manual sweep from the app)
     # (round 4) a `proposed` task (an owner-gated cross-tenant delegation) is not even looked at: it would be re-marked every sweep and fill
     # the batch with no-ops. Its dispatch stays pending (reason awaiting_owner_acceptance from the delegation) and is picked up by the first
-    # sweep after the owner accepts it.
+    # sweep after the owner accepts it. (Round 5 review) the same for a task whose PARENT chain holds a proposed task
+    # (hq.task_chain_proposed, migrations_hq/0018; since 0018 no task can be created under a proposed parent, so this is belt and braces).
     rows = _all(conn, "SELECT d.tenant_id, d.task_id, d.agent_id, d.brief, d.attempts, d.kind, t.title, t.state, t.assignee, a.trust_domain, a.readiness"
                       " FROM hq.task_dispatches d JOIN hq.tasks t USING (tenant_id, task_id) JOIN hq.agents a ON a.agent_id = d.agent_id"
-                      " WHERE d.status = 'pending' AND t.state <> 'proposed' ORDER BY d.updated_at LIMIT %s FOR UPDATE OF d SKIP LOCKED", (limit,))
+                      " WHERE d.status = 'pending' AND t.state <> 'proposed' AND hq.task_chain_proposed(d.tenant_id, d.task_id) IS FALSE"
+                      " ORDER BY d.updated_at LIMIT %s FOR UPDATE OF d SKIP LOCKED", (limit,))
     out = []
     for r in rows:
         key = (r["tenant_id"], r["task_id"])

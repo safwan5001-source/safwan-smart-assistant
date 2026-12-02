@@ -150,7 +150,7 @@ def test_holds_and_kill_switches_stop_top_level_creation(hq, owner_sql, hq_db):
     ok(dlg(hq, "alpha"))                                                                 # another tenant: unaffected
     with as_principal(hq_db.runtime_dsn, agent_principal("main")) as c:
         c.execute("SAVEPOINT s")
-        with pytest.raises(psycopg.Error, match="top-level creation held"):
+        with pytest.raises(psycopg.Error, match="creation by main held"):
             c.execute("INSERT INTO hq.tasks (tenant_id, title, assignee, created_by, idempotency_key, state) VALUES"
                       " ('beta', 'raw', 'rawaj', 'agent:main', 'raw-held-0001', 'assigned')")
         c.execute("ROLLBACK TO s")
@@ -200,6 +200,181 @@ def test_the_database_enforces_the_caps_and_the_origin(hq, owner_sql, hq_db):
     # a forged origin by the OWNER (or anyone) on insert is overwritten too
     t = new_task(hq, tenant="alpha", assignee="mizan")
     assert t["origin"] is None
+
+
+# ══════════════════════ decision 1: regressions of the independent review of round 5 ══════════════════════════════════════════
+RAW_MAIN = ("INSERT INTO hq.tasks (tenant_id, title, assignee, created_by, idempotency_key, state, parent_task_id) VALUES"
+            " (%s, 'raw', %s, %s, %s, 'assigned', %s) RETURNING task_id, origin, created_by, created_at")
+
+
+def raw_as(hq_db, agent, tenant, key, *, created_by=None, parent=None, assignee="rawaj"):
+    with as_principal(hq_db.runtime_dsn, agent_principal(agent)) as c:
+        return c.execute(RAW_MAIN, (tenant, assignee, created_by or f"agent:{agent}", key, parent)).fetchone()
+
+
+def test_a_child_of_an_unaccepted_proposal_is_refused_everywhere(hq, owner_sql, hq_db, monkeypatch):
+    """Review H1: a cross-tenant proposal P (owner_gate, not main-rooted) was a same-tenant parent with origin NULL: a child of P skipped
+    write access, holds, caps, DLP and the digest, and the dispatcher woke it while P was still proposed."""
+    seed(hq)
+    caps(hq, "beta", 0, 0)
+    p = ok(dlg(hq, "beta", "rawaj", parent_task_id=new_task(hq, tenant="alpha", assignee="mimar")["task_id"]))["task"]
+    assert p["state"] == "proposed" and p["owner_gate"] == "cross_tenant"
+    r = dlg(hq, "beta", "rawaj", parent_task_id=p["task_id"], brief="use key AKIAABCDEFGHIJKLMNOP for it")
+    assert rc(r) == (409, "parent_not_live")
+    assert rc(main_task(hq, "beta", parent_task_id=p["task_id"])) == (409, "parent_not_live")
+    assert rc(hq.owner(f"{P}/tasks", {"tenant_id": "beta", "title": "x", "idempotency_key": "own-under-prop-1", "parent_task_id": p["task_id"]})) == \
+        (409, "parent_not_live")                                                         # no principal anchors work on a proposal
+    with pytest.raises(psycopg.Error, match="parent task not live"):
+        raw_as(hq_db, "main", "beta", "raw-under-prop-1", parent=p["task_id"])
+    assert owner_sql.execute("SELECT count(*) FROM hq.tasks WHERE parent_task_id = %s", (p["task_id"],)).fetchone()[0] == 0
+    # once the OWNER accepts P, work under it is main-rooted (P was created by main): the caps apply (0 / 0 here) and so does DLP
+    ok(hq.owner(f"{P}/tasks/transition", {"tenant_id": "beta", "task_id": p["task_id"], "to_state": "assigned"}))
+    assert rc(dlg(hq, "beta", "rawaj", parent_task_id=p["task_id"])) == (409, "open_top_level_cap")
+    caps(hq, "beta", 5, 5)
+    assert rc(dlg(hq, "beta", "rawaj", parent_task_id=p["task_id"], brief="use key AKIAABCDEFGHIJKLMNOP for it")) == (422, "content_refused")
+    kid = ok(dlg(hq, "beta", "rawaj", parent_task_id=p["task_id"]))["task"]
+    assert kid["origin"] == "main_top_level_tree"
+    assert owner_sql.execute("SELECT count(*) FROM hq.audit_events WHERE action = 'task.main_top_level' AND task_id = %s",
+                             (kid["task_id"],)).fetchone()[0] == 1
+
+
+def test_the_dispatcher_never_wakes_a_task_under_a_proposed_parent(hq, owner_sql, hq_db, monkeypatch):
+    """Belt and braces for H1: a child that exists under a proposed parent (planted with the triggers off) is not woken."""
+    from app.hq import dispatch
+    seed(hq)
+    sent = []
+    monkeypatch.setattr(dispatch, "SENDER", lambda url, token, body: (sent.append(body) or (200, "")))
+    monkeypatch.setenv("HQ_HOOKS_URL_TDA", "http://127.0.0.1:9/hooks/agent")
+    monkeypatch.setenv("HQ_HOOKS_TOKEN_TDA", "lab-hooks-token-0123456789abcdef")
+    p = ok(dlg(hq, "beta", "rawaj", parent_task_id=new_task(hq, tenant="alpha", assignee="mimar")["task_id"]))["task"]
+    owner_sql.execute("SET session_replication_role = replica")                        # plant the pre-fix state
+    kid = owner_sql.execute("INSERT INTO hq.tasks (tenant_id, title, assignee, created_by, idempotency_key, state, parent_task_id, delegation_depth)"
+                            " VALUES ('beta', 'planted', 'rawaj', 'agent:main', 'planted-kid-01', 'assigned', %s, 2) RETURNING task_id",
+                            (p["task_id"],)).fetchone()[0]
+    owner_sql.execute("INSERT INTO hq.task_dispatches (tenant_id, task_id, agent_id, brief, requested_by, kind) VALUES"
+                      " ('beta', %s, 'rawaj', 'b', 'agent:main', 'work')", (kid,))
+    owner_sql.execute("SET session_replication_role = origin")
+    res = ok(hq.dispatcher(f"{P}/tasks/dispatch", {"limit": 20}))
+    assert res["processed"] == 0 and sent == []
+    assert owner_sql.execute("SELECT status FROM hq.task_dispatches WHERE task_id = %s", (kid,)).fetchone()[0] == "pending"
+    with as_principal(hq_db.runtime_dsn, agent_principal("main")) as c:                 # answers the owner / dispatcher only
+        assert c.execute("SELECT hq.task_chain_proposed('beta', %s)", (kid,)).fetchone()[0] is None
+
+
+def test_created_by_must_be_the_inserting_principal(hq, owner_sql, hq_db):
+    """Review H2: raw SQL as main with created_by = 'agent:rawaj' / 'owner' / 'agent:mizan' escaped every counter (they count
+    created_by = 'agent:main') and wrote no digest event."""
+    seed(hq)
+    caps(hq, "beta", 1, 1)
+    for i, forged in enumerate(["agent:rawaj", "owner", "agent:mizan"]):
+        with pytest.raises(psycopg.errors.InsufficientPrivilege, match="created_by must be the inserting principal"):
+            raw_as(hq_db, "main", "beta", f"raw-forge-{i:04d}", created_by=forged)
+    with pytest.raises(psycopg.errors.InsufficientPrivilege, match="created_by"):         # and nobody creates in main's name
+        raw_as(hq_db, "rawaj", "beta", "raw-forge-rawaj-1", created_by="agent:main")
+    assert raw_as(hq_db, "main", "beta", "raw-forge-ok-01")[1] == "main_top_level"
+    with pytest.raises(psycopg.Error, match="open top-level cap"):
+        raw_as(hq_db, "main", "beta", "raw-forge-ok-02")
+    assert owner_sql.execute("SELECT created_by, count(*) FROM hq.tasks WHERE tenant_id = 'beta' GROUP BY 1").fetchall() == [("agent:main", 1)]
+    assert ok(main_task(hq, "alpha"))["task"]["created_by"] == "agent:main"              # the API's own inserts are unaffected
+    assert new_task(hq, tenant="alpha")["created_by"] == "owner"
+
+
+def test_created_at_is_the_database_clock(hq, owner_sql, hq_db):
+    """Review H3: a backdated created_at (now() - 2 h) escaped the hourly counters."""
+    seed(hq)
+    caps(hq, "beta", 100, 1)
+    ins = ("INSERT INTO hq.tasks (tenant_id, title, assignee, created_by, idempotency_key, state, created_at, updated_at) VALUES"
+           " ('beta', 'raw', 'rawaj', 'agent:main', %s, 'assigned', now() - interval '2 hours', now() - interval '2 hours')"
+           " RETURNING created_at > now() - interval '1 minute', updated_at > now() - interval '1 minute'")
+    with as_principal(hq_db.runtime_dsn, agent_principal("main")) as c:
+        assert c.execute(ins, ("raw-back-0001",)).fetchone() == (True, True)
+    with as_principal(hq_db.runtime_dsn, agent_principal("main")) as c, pytest.raises(psycopg.Error, match="top-level rate limit"):
+        c.execute(ins, ("raw-back-0002",))
+    assert rc(dlg(hq, "beta", "rawaj")) == (429, "top_level_rate_limited")
+
+
+def test_an_owner_parent_must_be_live_and_holds_and_dlp_bind_every_creation_by_main(hq, owner_sql, hq_db):
+    """Review M4: an owner-created task (even cancelled) anchored main's work past the kill switch, write access and DLP."""
+    seed(hq)
+    ok(hq.owner(f"{P}/tenants/access", {"agent_id": "main", "tenant_id": "beta", "access": "draft"}))
+    dead = new_task(hq, tenant="beta", assignee="rawaj", title="old owner task")
+    ok(hq.owner(f"{P}/tasks/transition", {"tenant_id": "beta", "task_id": dead["task_id"], "to_state": "cancelled"}))
+    live = new_task(hq, tenant="beta", assignee="rawaj", title="live owner task")
+    assert rc(dlg(hq, "beta", "rawaj", parent_task_id=dead["task_id"])) == (409, "parent_not_live")
+    with pytest.raises(psycopg.Error, match="parent task not live"):
+        raw_as(hq_db, "main", "beta", "raw-dead-0001", parent=dead["task_id"])
+    # under a LIVE owner parent draft access is enough, but DLP and holds apply
+    r = dlg(hq, "beta", "rawaj", parent_task_id=live["task_id"], brief="use key AKIAABCDEFGHIJKLMNOP for it")
+    assert rc(r) == (422, "content_refused")
+    assert owner_sql.execute("SELECT route FROM hq.dlp_refusals WHERE agent_id = 'main'").fetchall() == [("task_main",)]
+    ok(hq.owner(f"{P}/kill-switch", {"scope": "agent:main", "active": True, "reason": "test"}))
+    r = dlg(hq, "beta", "rawaj", parent_task_id=live["task_id"])
+    assert rc(r) == (423, "held") and r.json()["detail"]["reasons"] == ["kill_switch_agent"]
+    with pytest.raises(psycopg.Error, match="creation by main held"):
+        raw_as(hq_db, "main", "beta", "raw-held-0002", parent=live["task_id"])
+    r = dlg(hq, "beta", "rawaj", parent_task_id=new_task(hq, tenant="alpha", assignee="mimar")["task_id"])
+    assert rc(r) == (423, "held")                                                        # a cross-tenant proposal too
+    ok(hq.owner(f"{P}/kill-switch", {"scope": "agent:main", "active": False}))
+    # a hold on the PARENT task stops work under it (same scope in the API and in the database)
+    ok(hq.agent("haseen", f"{P}/oversight/holds", {"scope_kind": "task", "tenant_id": "beta", "task_id": live["task_id"], "reason": "check",
+                                                    "evidence_refs": ["e"]}, auto_session=False))
+    r = dlg(hq, "beta", "rawaj", parent_task_id=live["task_id"])
+    assert rc(r) == (423, "held") and r.json()["detail"]["reasons"] == ["oversight_hold"]
+    with pytest.raises(psycopg.Error, match="creation by main held"):
+        raw_as(hq_db, "main", "beta", "raw-held-0003", parent=live["task_id"])
+    other = new_task(hq, tenant="beta", assignee="rawaj", title="other owner task")
+    assert ok(dlg(hq, "beta", "rawaj", parent_task_id=other["task_id"]))["task"]["origin"] is None
+
+
+def test_every_main_rooted_insert_writes_one_digest_event(hq, owner_sql, hq_db):
+    """Review M5: raw-SQL creations passed the trigger but wrote no `task.main_top_level` event; the API path must not log twice."""
+    seed(hq)
+    caps(hq, "beta", 10, 10)
+    a = raw_as(hq_db, "main", "beta", "raw-digest-01")
+    b = raw_as(hq_db, "main", "beta", "raw-digest-02", parent=a[0])
+    t = ok(dlg(hq, "beta", "rawaj"))["task"]
+    m = ok(main_task(hq, "beta"))["task"]
+    ev = owner_sql.execute("SELECT task_id::text, actor, gateway, outcome, detail FROM hq.audit_events WHERE action = 'task.main_top_level'"
+                           " ORDER BY seq").fetchall()
+    assert [e[0] for e in ev] == [str(a[0]), str(b[0]), t["task_id"], m["task_id"]]     # exactly one per task
+    assert {(e[1], e[2], e[3]) for e in ev} == {("agent:main", "TD-A", "created")}
+    assert [e[4]["via"] for e in ev] == ["sql", "sql", "delegate", "tasks"]
+    assert [e[4]["origin"] for e in ev] == ["main_top_level", "main_top_level_tree", "main_top_level", "main_top_level"]
+    assert [(e[4]["open"], e[4]["last_hour"], e[4]["open_max"], e[4]["per_hour"]) for e in ev] == [(i, i, 10, 10) for i in (1, 2, 3, 4)]
+    assert all(e[4]["notify_owner"] is True for e in ev) and ev[1][4]["parent"] == str(a[0])
+    # an owner-gated proposal and work under a live owner parent are not main-rooted: no digest event of this kind
+    ok(dlg(hq, "beta", "rawaj", parent_task_id=new_task(hq, tenant="alpha", assignee="mimar")["task_id"]))
+    ok(dlg(hq, "beta", "rawaj", parent_task_id=new_task(hq, tenant="beta", assignee="rawaj")["task_id"]))
+    assert owner_sql.execute("SELECT count(*) FROM hq.audit_events WHERE action = 'task.main_top_level'").fetchone()[0] == 4
+
+
+def test_cancelling_frees_the_open_cap_but_never_the_hourly_cap(hq, owner_sql):
+    seed(hq)
+    caps(hq, "beta", 1, 2)
+    for _ in range(2):
+        t = ok(dlg(hq, "beta", "rawaj"))["task"]
+        ok(hq.agent("main", f"{P}/tasks/transition", {"tenant_id": "beta", "task_id": t["task_id"], "to_state": "cancelled"}, auto_session=False))
+    assert rc(dlg(hq, "beta", "rawaj")) == (429, "top_level_rate_limited")
+
+
+def test_helper_functions_are_no_oracle_for_other_agents(hq, hq_db, owner_sql):
+    """Review L6: hq.main_creation_held was executable by every agent and told them other tenants' kill switches / holds; the caps table
+    was readable by every agent."""
+    seed(hq)
+    caps(hq, "beta", 3, 3)
+    ok(hq.owner(f"{P}/kill-switch", {"scope": "tenant:beta", "active": True, "reason": "x"}))
+    for sql in ("SELECT hq.main_creation_held('beta', NULL)", "SELECT hq.tasks_main_creation_guard()", "SELECT hq.tasks_main_creation_digest()"):
+        with as_principal(hq_db.runtime_dsn, agent_principal("mizan")) as c, pytest.raises(psycopg.errors.InsufficientPrivilege):
+            c.execute(sql)
+    with as_principal(hq_db.runtime_dsn, agent_principal("mizan")) as c:
+        assert c.execute("SELECT * FROM hq.top_level_caps").fetchall() == []
+        assert c.execute("SELECT hq.task_chain_proposed('alpha', gen_random_uuid())").fetchone()[0] is None
+    with as_principal(hq_db.runtime_dsn, agent_principal("main")) as c:
+        assert sorted(r[0] for r in c.execute("SELECT scope FROM hq.top_level_caps")) == ["*", "beta"]
+    rows = owner_sql.execute("SELECT p.oid::regprocedure::text FROM pg_proc p WHERE p.pronamespace = 'hq'::regnamespace AND p.proname IN"
+                             " ('main_creation_held', 'tasks_main_creation_guard', 'tasks_main_creation_digest')"
+                             " AND (has_function_privilege('safwan_app', p.oid, 'EXECUTE') OR has_function_privilege('public', p.oid, 'EXECUTE'))").fetchall()
+    assert rows == []
 
 
 # ══════════════════════════════════ decision 2: explicit shares ══════════════════════════════════════════════════════════════
