@@ -19,7 +19,9 @@ from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
 import app.service_auth as sa
+from app import hq as _hq
 from app import main
+from app.hq.auth import require_hq_principal
 from app.main import app
 from app.service_auth import MemoryNonceStore, require_service_call, require_service_call_audio, require_service_call_media, sign
 
@@ -129,6 +131,102 @@ SIGNED_ROUTES = {
     ("POST", "/internal/v1/auth/passkeys/login/verify"),
 }
 BROWSER_TOKEN_ROUTES = {("POST", "/internal/browser/smoke"), ("POST", "/internal/browser/read")}
+# A THIRD mechanism, present only when HQ_CONTROL_PLANE_ENABLED is set at startup (BASHT HQ control plane, local prototype,
+# docs/hq/HQ-CONTROL-PLANE-COORDINATION.md): `require_hq_principal` = the BFF signature above (owner, with a signed account) OR a
+# gateway signature (HQ_GATEWAY_TDA_SECRET / HQ_GATEWAY_TDB_SECRET asserting an agentId) OR the broker signature (HQ_BROKER_SECRET,
+# limited to app.hq.auth.BROKER_ROUTES). Listed deliberately, route by route.
+HQ_ROUTES = {
+    ("GET", "/internal/v1/hq/agents"),
+    ("POST", "/internal/v1/hq/agents/readiness"),
+    ("GET", "/internal/v1/hq/tenants"),
+    ("POST", "/internal/v1/hq/tenants"),
+    ("POST", "/internal/v1/hq/tenants/access"),
+    ("POST", "/internal/v1/hq/tasks"),
+    ("POST", "/internal/v1/hq/tasks/get"),
+    ("POST", "/internal/v1/hq/tasks/list"),
+    ("POST", "/internal/v1/hq/tasks/transition"),
+    ("POST", "/internal/v1/hq/grants"),
+    ("POST", "/internal/v1/hq/grants/revoke"),
+    ("POST", "/internal/v1/hq/grants/check"),
+    ("POST", "/internal/v1/hq/approvals/request"),
+    ("POST", "/internal/v1/hq/approvals/decide"),
+    ("POST", "/internal/v1/hq/approvals/consume"),
+    ("POST", "/internal/v1/hq/effects/reserve"),
+    ("POST", "/internal/v1/hq/effects/get"),
+    ("POST", "/internal/v1/hq/effects/in_flight"),
+    ("POST", "/internal/v1/hq/effects/confirm"),
+    ("POST", "/internal/v1/hq/effects/unknown"),
+    ("POST", "/internal/v1/hq/effects/fail"),
+    ("POST", "/internal/v1/hq/effects/reconcile"),
+    ("POST", "/internal/v1/hq/effects/retry"),
+    ("POST", "/internal/v1/hq/effects/sweep"),
+    ("POST", "/internal/v1/hq/budgets"),
+    ("POST", "/internal/v1/hq/usage"),
+    ("POST", "/internal/v1/hq/budget/check"),
+    ("POST", "/internal/v1/hq/kill-switch"),
+    ("POST", "/internal/v1/hq/preflight"),
+    ("POST", "/internal/v1/hq/oversight/holds"),
+    ("POST", "/internal/v1/hq/oversight/holds/list"),
+    ("POST", "/internal/v1/hq/oversight/holds/lift"),
+    ("POST", "/internal/v1/hq/oversight/holds/sweep"),
+    ("POST", "/internal/v1/hq/oversight/alerts"),
+    ("POST", "/internal/v1/hq/oversight/alerts/list"),
+    ("POST", "/internal/v1/hq/oversight/alerts/ack"),
+    ("GET", "/internal/v1/hq/oversight/verify"),
+    ("POST", "/internal/v1/hq/audit/list"),
+    ("GET", "/internal/v1/hq/audit/verify"),
+    ("POST", "/internal/v1/hq/knowledge/propose"),
+    ("POST", "/internal/v1/hq/knowledge/approve"),
+    ("POST", "/internal/v1/hq/knowledge/search"),
+    ("POST", "/internal/v1/hq/sessions/bind"),
+    ("POST", "/internal/v1/hq/sessions/binding"),
+    ("POST", "/internal/v1/hq/sessions/unbind"),
+    ("POST", "/internal/v1/hq/gateway/tool-events"),
+    ("POST", "/internal/v1/hq/audit/gateway-events"),
+    ("POST", "/internal/v1/hq/broker/events"),
+    ("POST", "/internal/v1/hq/audit/heads"),
+    # P2 Track C (local prototype, HQ track 0005..0007): business fingerprints, usage meter / budget guard, egress grants,
+    # knowledge seed import. Same require_hq_principal; broker-callable ones are in app.hq.auth.BROKER_ROUTES.
+    ("POST", "/internal/v1/hq/business/fingerprints/check"),
+    ("POST", "/internal/v1/hq/business/fingerprints/reserve"),
+    ("POST", "/internal/v1/hq/business/fingerprints/resolve"),
+    ("POST", "/internal/v1/hq/business/overrides"),
+    ("POST", "/internal/v1/hq/business/fingerprints/list"),
+    ("POST", "/internal/v1/hq/usage/model-events"),
+    ("POST", "/internal/v1/hq/budget/precheck"),
+    ("POST", "/internal/v1/hq/budget/release"),
+    ("POST", "/internal/v1/hq/budget/settings"),
+    ("POST", "/internal/v1/hq/usage/prices"),
+    ("POST", "/internal/v1/hq/usage/prices/list"),
+    ("POST", "/internal/v1/hq/usage/summary"),
+    ("POST", "/internal/v1/hq/egress/grants/request"),
+    ("POST", "/internal/v1/hq/egress/grants/decide"),
+    ("POST", "/internal/v1/hq/egress/grants/revoke"),
+    ("POST", "/internal/v1/hq/egress/grants/list"),
+    ("POST", "/internal/v1/hq/egress/grants/check"),
+    ("POST", "/internal/v1/hq/egress/categories"),
+    ("POST", "/internal/v1/hq/knowledge/import"),
+    ("POST", "/internal/v1/hq/knowledge/leak-markers"),
+    # Phase 3: quota sentinel (HQ 0008), persistent search meter (0009; broker principal), organisational operation (0010)
+    ("POST", "/internal/v1/hq/quota/signal"),
+    ("POST", "/internal/v1/hq/quota/route"),
+    ("POST", "/internal/v1/hq/quota/state"),
+    ("POST", "/internal/v1/hq/quota/dev-status"),
+    ("POST", "/internal/v1/hq/quota/dev-report"),
+    ("POST", "/internal/v1/hq/quota/owner-reset"),
+    ("POST", "/internal/v1/hq/quota/configure"),
+    ("POST", "/internal/v1/hq/egress/search/consume"),
+    ("POST", "/internal/v1/hq/org/status"),
+    ("POST", "/internal/v1/hq/tasks/delegate"),
+    ("POST", "/internal/v1/hq/tasks/dispatch"),
+    ("POST", "/internal/v1/hq/tasks/report"),
+    ("POST", "/internal/v1/hq/tasks/reports"),
+    ("POST", "/internal/v1/hq/visual-assets/propose"),
+    ("POST", "/internal/v1/hq/visual-assets/decide"),
+    ("POST", "/internal/v1/hq/visual-assets/list"),
+    ("POST", "/internal/v1/hq/visual-assets/gate"),
+}
+HQ_MOUNTED = _hq.enabled()  # evaluated like app/main.py, at import time
 # The signature dependency, and its two larger-body variants (same check; 10 MiB raw audio, 19 MiB photo JSON) — each only on
 # the routes listed here.
 SIGNATURE_GUARDS = {require_service_call, require_service_call_audio, require_service_call_media}
@@ -200,7 +298,7 @@ def _signed_headers(method="GET", target="/internal/v1/ping", body=b""):
 # ── 1. inventory: nothing under /internal is unguarded, nothing is silently exempt ───────────────────────────────
 def test_every_internal_route_is_on_one_approved_list():
     found = {(m, p) for m, p, _ in _internal_routes()}
-    assert found == SIGNED_ROUTES | BROWSER_TOKEN_ROUTES, (
+    assert found == SIGNED_ROUTES | BROWSER_TOKEN_ROUTES | (HQ_ROUTES if HQ_MOUNTED else set()), (
         "a route under /internal was added or removed: give it an explicit guard and list it in this test deliberately"
     )
 
@@ -224,6 +322,14 @@ def test_every_signed_route_depends_on_the_service_signature():
             assert (require_service_call_audio in deps) == ((method, path) in AUDIO_BODY_ROUTES), f"{method} {path}: wrong body cap"
             # the larger photo body is allowed on the photo route only
             assert (require_service_call_media in deps) == ((method, path) in MEDIA_BODY_ROUTES), f"{method} {path}: wrong body cap"
+
+
+def test_every_hq_route_depends_on_the_hq_principal_and_nothing_else_does():
+    for method, path, route in _internal_routes():
+        deps = set(_walk(route.dependant))
+        assert (require_hq_principal in deps) == ((method, path) in HQ_ROUTES), f"{method} {path}: wrong mechanism"
+    if not HQ_MOUNTED:
+        assert not any(p.startswith("/internal/v1/hq") for _, p, _ in _internal_routes()), "HQ routes mounted with the flag off"
 
 
 def test_there_is_no_global_exemption_or_guard_hiding_behind_middleware():
