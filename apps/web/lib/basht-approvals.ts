@@ -16,6 +16,8 @@ export type PendingApproval = {
   thread?: string; threadTitle?: string;
   /** A plugin approval's severity and tool, when the API passes them (the resume guard asks with severity "critical"). */
   severity?: string; toolName?: string;
+  /** B7: a plugin approval's own description (the guard's card text with the redacted command preview), ≤ 480 characters; threads flag on only */
+  detail?: string;
 };
 export type DecidedApproval = {
   id: string; kind: ApprovalKind | null; summary: string | null; status: string | null; decision: "allow-once" | "allow-always" | "deny" | null;

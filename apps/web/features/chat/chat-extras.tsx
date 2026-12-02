@@ -61,10 +61,13 @@ export function WindowBanner({ onBack }: { onBack: () => void }) {
   );
 }
 
-export function RetryBar({ text, images, onRetry, disabled }: { text: string; images: number; onRetry: () => void; disabled: boolean }) {
+/** B7: the documents of the failed turn stay in the conversation (sent with the original message): the retry sends the text alone. */
+export const RETRY_FILES_NOTE = "المستندات باقية في سياق المحادثة من رسالتك الأصلية؛ تُعاد كتابتك وحدها.";
+export function RetryBar({ text, images, onRetry, disabled, files = 0 }: { text: string; images: number; onRetry: () => void; disabled: boolean; files?: number }) {
   return (
     <div className="retry-bar" role="group" aria-label="إعادة المحاولة">
-      <small className="muted">لم يكتمل الرد على: <bdi>«{text.length > 60 ? text.slice(0, 60) + "…" : text || "صورة"}»</bdi>{images ? ` · ${images} صورة` : ""}</small>
+      <small className="muted">لم يكتمل الرد على: <bdi>«{text.length > 60 ? text.slice(0, 60) + "…" : text || "صورة"}»</bdi>{images ? ` · ${images} صورة` : ""}
+        {files > 0 && <span className="retry-files-note"> {RETRY_FILES_NOTE}</span>}</small>
       <button type="button" className="btn btn-sm" onClick={onRetry} disabled={disabled}><Icon name="repeat" size={16} />إعادة المحاولة</button>
     </div>
   );

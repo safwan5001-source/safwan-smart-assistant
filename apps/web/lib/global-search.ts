@@ -75,3 +75,10 @@ export function relativeTime(at: number, now: number): string | null {
   const d = Math.round(s / 86_400);
   return d <= 7 ? rtf.format(-d, "day") : null;
 }
+
+/** B7 (files_v1): what to search — everything, messages only, or files only (files by NAME). */
+export type TypeChip = "all" | "messages" | "files";
+export const TYPE_CHIPS: { id: TypeChip; label: string }[] = [{ id: "all", label: "الكل" }, { id: "messages", label: "رسائل" }, { id: "files", label: "ملفات" }];
+/** `types` for the API: «رسائل» asks nothing special (exactly the search before B7); «الكل» both; «ملفات» files only. */
+export const typesOf = (chip: TypeChip): ("messages" | "files")[] | undefined => (chip === "messages" ? undefined : chip === "files" ? ["files"] : ["messages", "files"]);
+export const FILES_TEXT = { types: "نوع النتائج", files: "ملفات", openFile: "فتح في ملفاتي · مع باشت" } as const;

@@ -7,7 +7,7 @@
  * - An owner's message with no text and no picture the app can show is NEVER an empty bubble: it shows «صورة غير متاحة» with a retry.
  * «حفظ في ملفاتي» puts a copy of a file into the app's existing Files library (lib/files-db, IndexedDB on this device).
  */
-import { useEffect, useMemo, useReducer, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useReducer, useState } from "react";
 import Icon from "@/components/icon";
 import MediaViewer from "@/components/media-viewer";
 import { useDialogs } from "@/components/dialogs";
@@ -16,6 +16,8 @@ import { downloadBlob, putFiles } from "@/lib/files-db";
 import { canRetryImage, imageLoadReducer, initImageLoad } from "@/lib/image-load";
 import { isPdf, serverImage, viewerItems, type LocalImageView, type ViewerItem } from "@/lib/viewer-items";
 import type { LiveImage } from "./use-basht";
+// B7: a document's chip (and its previews) is its own chunk: loaded only when a row carries a library document (files_v1)
+const MessageFile = lazy(() => import("./message-file"));
 import "./chat-media.css";
 
 export const formatBytes = (n: number | null | undefined) =>
@@ -114,6 +116,12 @@ export default function MessageMedia({ sessionKey, messageId, media, local, owne
       )}
       {localOnly && images.some((i) => i.local) && <small className="muted">{MEDIA_TEXT.localOnly}</small>}
       {others.map((m, i) => {
+        // B7 (files_v1): a document of the owner's library (the API adds its id and what the extractor read): its own chip
+        if (m.kind === "file" && (m.fileId || m.extract)) return (
+          <Suspense key={m.fileId ?? m.ref ?? i} fallback={<span className="attach-chip media-chip"><Icon name="file" size={16} /><span>{m.name}</span></span>}>
+            <MessageFile id={m.fileId ?? null} name={m.name} mime={m.mime} size={m.size} extract={m.extract} available={m.available !== false && !!m.fileId} />
+          </Suspense>
+        );
         if (m.kind === "link" && m.url) return (
           <a key={"l" + i} className="attach-chip media-chip" href={m.url} target="_blank" rel="noopener noreferrer"><Icon name="link" size={16} /><span>{m.name}</span></a>
         );

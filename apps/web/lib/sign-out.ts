@@ -50,6 +50,8 @@ async function wipe(): Promise<WipeResult> {
   tasksStore.reset(); threadsStore.reset(); activityStore.reset();
   remindersStore.reset(); noticesStore.reset(); firedStore.reset(); prefsStore.reset(); tombstonesStore.reset();
   const draftsCleared = wipeDrafts(); // B5: every owner's drafts (memory and the device)
+  // B7: documents still uploading or waiting in a composer (memory only: nothing of them is on the device) are stopped and forgotten
+  void import("./file-upload").then((m) => m.resetUploadQueues(), () => {});
   const filesCleared = await clearFiles().then(() => true, () => false);
   // the photos sent to BASHT are kept on this device too, per owner (a cache only the owner clears: this is that explicit moment): every scope goes
   const attachmentsCleared = await withTimeout(localAttachments().clearAll(), ATTACHMENT_WIPE_MS);

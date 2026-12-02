@@ -22,9 +22,12 @@
 // E2: the thread history route speaks `?around=<id>&limit=N` (feature history.around.v1): a window of N rows centred on the message with
 // the cursors `earlier` ("before<index>", as the `before` pages) and `later` (the newest row id of the window while newer rows exist), or
 // found:false. `eng.state.aroundFails = true` makes the engine refuse `around` (500): the web falls back to paging.
+// B7: `files: true` adds the document store of CONTRACT §2.2 (`files.v1`, `files.office.v1`, `attachments.files`): POST /app/v1/files
+// (a RAW body, read as a stream, `?idem=`), GET/DELETE /app/v1/files/<id>, GET /app/v1/files/<id>/meta. Bytes in memory, test data only.
 import { createServer } from "node:https";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { REPLY_FIXTURES, RICH_MODELS, streamChunks } from "./chat-fixtures.mjs";
 
@@ -38,7 +41,7 @@ export const MAIN_KEY = "agent:main:main";
 export const WA_OWNER_KEY = "agent:main:whatsapp:direct:+966500000000";
 export const WA_GROUP_KEY = "agent:main:whatsapp:group:120363000000000000@g.us";
 
-export async function startFakeEngine({ certDir, token, threads = true, replyMs = 1200, rich = false, extraSessions = false }) {
+export async function startFakeEngine({ certDir, token, threads = true, replyMs = 1200, rich = false, extraSessions = false, files = false }) {
   execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", join(certDir, "engine-key.pem"), "-out", join(certDir, "engine-cert.pem"),
     "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"], { stdio: "ignore" });
   const state = {
@@ -53,6 +56,9 @@ export async function startFakeEngine({ certDir, token, threads = true, replyMs 
     epoch: "abcdef01",    // B6: the feed's epoch (changes when the engine restarts)
     waiters: new Set(),   // B6: long polls waiting for a record
     keyRows: new Map(),   // B6: rows of the owner's readable conversations by engine key (main, WhatsApp)
+    files: new Map(),     // B7: id -> { bytes, mime, ext, sha256, idem, createdAt, deleted }
+    fileUploads: [],      // B7: { idem, bytes, status } of every upload the store saw
+    fileDelayMs: 0, fileFailNext: [],
   };
   const wake = () => { for (const w of [...state.waiters]) w(); };
   /** B6: one record into the feed; wakes the long polls. */
@@ -64,10 +70,12 @@ export async function startFakeEngine({ certDir, token, threads = true, replyMs 
   const busyIn = () => { for (const r of state.runs.values()) if (r.status === "running") return r.tid; return null; };
   const sendCalls = () => state.calls.filter((c) => c.method === "POST" && /\/threads\/[^/]+\/send$/.test(c.path)).length;
 
-  const accept = (tid, k, message) => {
+  const accept = (tid, k, message, fileIds = []) => {
     const t = thread(tid);
     t.started = true; t.lastActivityAt = Date.now();
-    t.rows.push({ id: rowId(), role: "user", text: message, at: Date.now(), media: [], runId: k });
+    // B7: the documents of the turn, as the engine lists them: doc-<n>.<ext> (it never knows the owner's names)
+    const media = fileIds.map((id, i) => { const f = state.files.get(id); return f ? { kind: "file", name: `doc-${i + 1}.${f.kind}`, ref: id, mime: f.mime, size: f.bytes.length, available: !f.deleted } : null; }).filter(Boolean);
+    t.rows.push({ id: rowId(), role: "user", text: message, at: Date.now(), media, runId: k });
     const run = { tid, status: "running", text: "", startedAt: Date.now(), finishedAt: null, prompt: message };
     state.runs.set(k, run);
     const fixture = Object.keys(REPLY_FIXTURES).find((k) => message.includes(k));
@@ -144,9 +152,10 @@ export async function startFakeEngine({ certDir, token, threads = true, replyMs 
 
   const routes = [
     ["GET", /^\/healthz$/, () => [200, { ok: true, gateway: "ready" }]],
-    ["GET", /^\/app\/v1\/status$/, () => [200, { ok: true, engine: { version: "2026.11.1" }, wrapper: { commit: "abc1234" }, features: state.features,
-      attachments: { maxImages: 8, maxImageBytes: 6291456 }, link: { state: "up", pendingApprovals: state.approvals.length }, voice: { speak: "unconfigured", reason: "no_tts_config" },
-      runs: { active: busyIn() ? 1 : 0, total: busyIn() ? 1 : 0, approvalsPending: state.approvals.length, complete: true }, signing: { mode: "off", active: false }, writeLinkProfile: "A" }]],
+    ["GET", /^\/app\/v1\/status$/, () => [200, { ok: true, engine: { version: "2026.11.1" }, wrapper: { commit: "abc1234" }, features: [...state.features, ...(files ? ["files.v1", "files.office.v1", "search.scope.v2"] : [])],
+      attachments: { maxImages: 8, maxImageBytes: 6291456, ...(files ? { files: { maxFiles: 3, maxFileBytes: 15000000, maxTotalBytes: 18874368, kinds: ["pdf", "txt", "md", "csv", "json", "docx", "xlsx", "pptx", "xls"] } } : {}) }, link: { state: "up", pendingApprovals: state.approvals.length }, voice: { speak: "unconfigured", reason: "no_tts_config" },
+      runs: { active: busyIn() ? 1 : 0, total: busyIn() ? 1 : 0, approvalsPending: state.approvals.length, complete: true }, signing: { mode: "off", active: false }, writeLinkProfile: "A",
+      ...(files ? { files: { usage: { count: [...state.files.values()].filter((f) => !f.deleted).length, bytes: [...state.files.values()].filter((f) => !f.deleted).reduce((n, f) => n + f.bytes.length, 0) } } } : {}) }]],
     ["GET", /^\/app\/v1\/sessions$/, () => [200, { sessions: [{ key: "agent:main:app:owner", label: "التطبيق", channel: "app", updatedAt: Date.now(), writable: true },
       ...(extraSessions ? [{ key: MAIN_KEY, label: "الرئيسية", channel: "main", updatedAt: Date.now() - 5000, writable: false },
         { key: WA_OWNER_KEY, label: "واتساب", channel: "whatsapp", updatedAt: Date.now() - 4000, writable: false },
@@ -185,9 +194,14 @@ export async function startFakeEngine({ certDir, token, threads = true, replyMs 
       if (state.runs.has(k)) return [202, { ok: true, runId: k, thread: tid, ack: state.runs.get(k).status === "running" ? "in_flight" : "ok", boot: BOOT, sessionSha256: SHA }];
       const other = busyIn();
       if (other) return [409, { ok: false, error: "busy", busyThread: other }];
-      accept(tid, k, message);
+      if (Array.isArray(b?.files) && b.files.some((id) => !state.files.has(id))) return [400, { ok: false, error: "bad_request", reason: "unknown_file" }];
+      const fileIds = Array.isArray(b?.files) ? b.files : [];
+      accept(tid, k, message, fileIds);
       if (/#cut/.test(message)) { req.socket.destroy(); return null; } // accepted, then the answer is lost on the way
-      return [202, { ok: true, runId: k, thread: tid, ack: "started", boot: BOOT, sessionSha256: SHA }];
+      // B7 (ENG-1): the documents put on the turn are echoed [{id, n}] (the API refuses a send whose files are not); `state.dropFileEcho`
+      // = an engine that took the turn without them (files_not_delivered)
+      const echo = fileIds.length && !state.dropFileEcho ? { files: fileIds.map((id, i) => ({ id, n: i + 1 })) } : {};
+      return [202, { ok: true, runId: k, thread: tid, ack: "started", boot: BOOT, sessionSha256: SHA, ...echo }];
     }],
     ["GET", /^\/app\/v1\/threads\/([^/]+)\/sends\/([^/?]+)\?since=\d+$/, (m) => {
       const t = thread(m[1]);
@@ -196,8 +210,9 @@ export async function startFakeEngine({ certDir, token, threads = true, replyMs 
     ["POST", /^\/app\/v1\/threads\/([^/]+)\/sends\/([^/]+)\/resend$/, (m, b) => {
       const t = thread(m[1]);
       if (t.rows.some((r) => r.role === "user" && r.runId === m[2])) return [409, { ok: false, error: "resend_not_allowed", reason: "already_received" }];
-      accept(m[1], m[2], b?.message ?? "");
-      return [202, { ok: true, runId: m[2], thread: m[1], ack: "started", boot: BOOT, sessionSha256: SHA, resent: true }];
+      const fileIds = Array.isArray(b?.files) ? b.files : [];
+      accept(m[1], m[2], b?.message ?? "", fileIds);
+      return [202, { ok: true, runId: m[2], thread: m[1], ack: "started", boot: BOOT, sessionSha256: SHA, resent: true, ...(fileIds.length ? { files: fileIds.map((id, i) => ({ id, n: i + 1 })) } : {}) }];
     }],
     ["GET", /^\/app\/v1\/threads\/([^/]+)\/runs\/([^/]+)$/, (m) => { const r = state.runs.get(m[2]); return r && r.tid === m[1] ? [200, runView(m[2], r)] : [404, { ok: false, error: "not_found" }]; }],
     ["POST", /^\/app\/v1\/threads\/([^/]+)\/runs\/([^/]+)\/abort$/, (m) => { const r = state.runs.get(m[2]); if (r && r.status === "running") { r.status = "stopped"; r.finishedAt = Date.now(); return [200, { ok: true, aborted: true }]; } return [200, { ok: true, aborted: false }]; }],
@@ -228,7 +243,80 @@ export async function startFakeEngine({ certDir, token, threads = true, replyMs 
     ["POST", /^\/app\/v1\/threads\/legacy\/reset$/, () => [200, { ok: true, at: Date.now(), earlier: false }]],
   ];
 
+  /** B7: the document store of ENG-1 (raw bodies: never read as text). `?idem=` is the API's file id, `&ext=` a hint for text kinds.
+   *  201 { ok, file: { id (32 hex), kind, mime, size, sha256, state, expiresAt }, extract } — the API refuses any 201 that does not describe
+   *  exactly the bytes it streamed. Extract is simulated from MARKERS in the bytes (test data): LONGDOC (pages/text cut), SCANNED (OCR),
+   *  and for xlsx «external links ignored». Knobs: state.fileDelayMs (per chunk, to watch progress / cancel / go offline mid-upload),
+   *  state.fileFailNext = [{ status, error, retryAfterMs }] (after the body), state.fileUploads (every upload: idem, bytes, status). */
+  const KIND_MIME = { pdf: "application/pdf", txt: "text/plain", md: "text/markdown", csv: "text/csv", json: "application/json",
+    docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation", xls: "application/vnd.ms-excel" };
+  const EXT_KIND = { pdf: "pdf", txt: "txt", text: "txt", log: "txt", md: "md", markdown: "md", csv: "csv", json: "json", docx: "docx", xlsx: "xlsx", pptx: "pptx", xls: "xls" };
+  const kindOf = (bytes, ext) => {
+    const k = EXT_KIND[ext] ?? "txt";
+    if (bytes.subarray(0, 5).toString("latin1") === "%PDF-") return "pdf";
+    if (bytes[0] === 0x50 && bytes[1] === 0x4b) return ["docx", "xlsx", "pptx"].includes(k) ? k : null;
+    if (bytes[0] === 0xd0 && bytes[1] === 0xcf) return k === "xls" ? "xls" : null;
+    return ["txt", "md", "csv", "json"].includes(k) ? k : "txt";
+  };
+  const extractOf = (bytes, kind) => {
+    const head = bytes.subarray(0, 4096).toString("latin1");
+    if (head.includes("LONGDOC")) return { kind, truncated: true, warnings: ["pages_truncated", "text_truncated"], pages: 30, pagesRead: 20, chars: 150128, charsRead: 60000, textLayer: "full" };
+    if (head.includes("TRANSCODED")) return { kind, truncated: false, warnings: ["transcoded"] };
+    if (head.includes("SCANNED")) return { kind, truncated: false, warnings: ["ocr_used"], pages: 2, pagesRead: 2, textLayer: "none" };
+    if (kind === "xlsx" || kind === "xls") return { kind, truncated: false, warnings: ["external_links_ignored"], sheets: 2, rows: 120 };
+    return { kind, truncated: false, warnings: [] };
+  };
+  const fileRoutes = (req, res) => {
+    const send = (status, body) => { if (res.headersSent) return; res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(body)); };
+    const u = new URL(req.url, "https://x");
+    if (req.method === "POST" && u.pathname === "/app/v1/files") {
+      const idem = u.searchParams.get("idem") ?? "", ext = u.searchParams.get("ext") ?? "";
+      const declared = Number(req.headers["content-length"]);
+      const chunks = []; let n = 0, ended = false;
+      const rec = { idem, bytes: 0, status: "started" };
+      state.fileUploads.push(rec);
+      req.on("data", (d) => {
+        chunks.push(d); n += d.length; rec.bytes = n;
+        if (state.fileDelayMs) { req.pause(); setTimeout(() => req.resume(), state.fileDelayMs); }
+      });
+      req.on("close", () => { if (!ended) rec.status = "aborted"; });
+      req.on("end", () => {
+        ended = true;
+        if (n !== declared) { rec.status = "short"; return send(400, { ok: false, error: "corrupt" }); }
+        const bytes = Buffer.concat(chunks);
+        const sha256 = createHash("sha256").update(bytes).digest("hex");
+        const fail = state.fileFailNext.shift();
+        if (fail) { rec.status = fail.error; return send(fail.status, { ok: false, error: fail.error, ...(fail.retryAfterMs ? { retryAfterMs: fail.retryAfterMs } : {}) }); }
+        const kind = kindOf(bytes, ext);
+        if (!kind) { rec.status = "unsupported_type"; return send(415, { ok: false, error: "unsupported_type" }); }
+        if (bytes.subarray(0, 4096).toString("latin1").includes("MACRO")) { rec.status = "macro_rejected"; return send(422, { ok: false, error: "macro_rejected" }); }
+        const same = [...state.files.entries()].find(([, f]) => f.idem === idem && f.sha256 === sha256 && !f.deleted);
+        const id = same ? same[0] : randomBytes(16).toString("hex");
+        const extract = extractOf(bytes, kind);
+        if (!same) state.files.set(id, { bytes, sha256, idem, kind, mime: KIND_MIME[kind], extract, createdAt: Date.now(), deleted: false });
+        rec.status = same ? "replayed" : "complete";
+        send(201, { ok: true, file: { id, kind, mime: KIND_MIME[kind], size: bytes.length, sha256, state: "staged", expiresAt: Date.now() + 86_400_000 }, extract });
+      });
+      req.on("error", () => {});
+      return true;
+    }
+    const m = /^\/app\/v1\/files\/([0-9a-f]{32})(\/meta)?$/.exec(u.pathname);
+    if (!m) return false;
+    const f = state.files.get(m[1]);
+    req.resume();
+    if (req.method === "DELETE") { if (f) f.deleted = true; send(200, { ok: true, deleted: true }); return true; }
+    if (!f || f.deleted) { send(404, { ok: false, error: "not_found" }); return true; }
+    if (m[2]) { send(200, { ok: true, size: f.bytes.length, sha256: f.sha256, kind: f.kind, extract: f.extract }); return true; }
+    res.writeHead(200, { "content-type": f.mime, "content-length": String(f.bytes.length) });
+    res.end(f.bytes);
+    return true;
+  };
   const server = createServer({ key: readFileSync(join(certDir, "engine-key.pem")), cert: readFileSync(join(certDir, "engine-cert.pem")) }, (req, res) => {
+    if (files && (req.url ?? "").startsWith("/app/v1/files")) {
+      if (req.headers.authorization !== `Bearer ${token}`) { res.writeHead(401); res.end(); req.resume(); return; }
+      if (fileRoutes(req, res)) return;
+    }
     let raw = "";
     req.on("data", (d) => { raw += d; });
     req.on("end", async () => {

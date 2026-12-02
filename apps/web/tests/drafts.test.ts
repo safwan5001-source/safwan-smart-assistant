@@ -382,7 +382,10 @@ describe("the screen's rules (never sent by itself; cleared only once the text i
     const catchBlock = send.slice(send.indexOf("catch (e) { pics.unlock("), send.indexOf("} else if (id) {"));
     expect(catchBlock).not.toMatch(/clearSent|consume/);
     // refused up front (offline, locked, archived, busy): returns before anything clears
-    expect(send.indexOf("if (!quick.handled && (text || photos.length) && !ready) {")).toBeLessThan(call);
+    // (B7: documents count as content too; the refusal still comes before the send)
+    const refusedAt = send.indexOf("if (!quick.handled && (text || photos.length || docFiles.length) && !ready) {");
+    expect(refusedAt).toBeGreaterThan(-1);
+    expect(refusedAt).toBeLessThan(call);
   });
   it("sign-out wipes the drafts (lib/sign-out) and says so when it could not", async () => {
     const so = src("lib/sign-out.ts");

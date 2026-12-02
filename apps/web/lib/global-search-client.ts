@@ -2,6 +2,7 @@
  * B6-3: the client side of the global search, kept out of the chat bundle: loaded (dynamic import) on the first search only.
  * `call` / `post` are the threads client's own request helpers (same error mapping, same cookies).
  */
+import { parseFileHit, type FileHit } from "./basht-files";
 import { isTid, type GlobalHit, type GlobalSearchBody, type GlobalSearchResult, type SearchSource } from "./basht-threads";
 
 export const SEARCH_SOURCES = ["app", "main", "whatsapp_owner"] as const;
@@ -19,7 +20,10 @@ export function parseGlobalHit(v: unknown): GlobalHit | null {
 }
 
 export async function searchAll(call: <T>(path: string, init?: RequestInit) => Promise<T>, post: (body: unknown) => RequestInit, b: GlobalSearchBody, signal?: AbortSignal): Promise<GlobalSearchResult> {
-  const body = { q: b.q, ...(b.sources ? { sources: b.sources } : {}), ...(b.fromMs !== undefined ? { from_ms: b.fromMs } : {}), ...(b.toMs !== undefined ? { to_ms: b.toMs } : {}) };
+  const body = { q: b.q, ...(b.sources ? { sources: b.sources } : {}), ...(b.fromMs !== undefined ? { from_ms: b.fromMs } : {}), ...(b.toMs !== undefined ? { to_ms: b.toMs } : {}),
+    ...(b.types ? { types: b.types } : {}) };
   const j = obj(await call("/search", { ...post(body), ...(signal ? { signal } : {}) }));
-  return { results: (Array.isArray(j.results) ? j.results : []).map(parseGlobalHit).filter((h): h is GlobalHit => !!h), truncated: j.truncated === true, indexing: j.indexing === true };
+  return { results: (Array.isArray(j.results) ? j.results : []).map(parseGlobalHit).filter((h): h is GlobalHit => !!h), truncated: j.truncated === true, indexing: j.indexing === true,
+    // B7: file hits (by name) only when files were asked for
+    ...(b.types?.includes("files") ? { files: (Array.isArray(j.files) ? j.files : []).map(parseFileHit).filter((h): h is FileHit => !!h).slice(0, 25) } : {}) };
 }
