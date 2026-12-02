@@ -136,11 +136,14 @@ $$;
 -- Notes and artifacts are shared by TASK SCOPE, not by tenant: a row is readable by the task that wrote it and by the tasks of the same
 -- parent / child CHAIN (its ancestors and descendants, never siblings or other trees) while the reader holds a live session binding to
 -- such a task; and by the owner. Same trust domain only (an overseer's audit tree never mixes with TD-A work).
+-- (round 4) both answer only for a tenant the caller may read (or the owner): otherwise empty / false, so a principal without access
+-- learns nothing about another tenant's task ancestry.
 CREATE FUNCTION hq.task_chain(p_tenant text, p_task uuid) RETURNS uuid[]
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 AS $$
   WITH RECURSIVE up(task_id, parent_task_id, depth) AS (
-    SELECT t.task_id, t.parent_task_id, 1 FROM hq.tasks t WHERE t.tenant_id = p_tenant AND t.task_id = p_task
+    SELECT t.task_id, t.parent_task_id, 1 FROM hq.tasks t
+     WHERE t.tenant_id = p_tenant AND t.task_id = p_task AND hq.agent_can_access(p_tenant, 'read')
     UNION ALL
     SELECT t.task_id, t.parent_task_id, u.depth + 1 FROM hq.tasks t JOIN up u ON t.task_id = u.parent_task_id
      WHERE t.tenant_id = p_tenant AND u.depth < 8)
@@ -150,7 +153,8 @@ $$;
 CREATE FUNCTION hq.task_related(p_tenant text, p_a uuid, p_b uuid) RETURNS boolean
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 AS $$
-  SELECT p_a = p_b OR p_b = ANY (hq.task_chain(p_tenant, p_a)) OR p_a = ANY (hq.task_chain(p_tenant, p_b))
+  SELECT hq.agent_can_access(p_tenant, 'read')
+     AND (p_a = p_b OR p_b = ANY (hq.task_chain(p_tenant, p_a)) OR p_a = ANY (hq.task_chain(p_tenant, p_b)))
 $$;
 
 -- the caller holds a LIVE binding (same rule as has_live_binding) to a task that is related to p_task

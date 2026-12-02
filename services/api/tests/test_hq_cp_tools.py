@@ -1099,3 +1099,22 @@ def test_a_grant_on_a_vocabulary_operation_is_dead_while_its_caps_are_not_enforc
     owner_sql.execute("UPDATE hq.grantable_operations SET caps_enforced = true WHERE pattern = 'broker__media_*'")
     assert pf(op)["decision"] == "allow"
 
+
+def test_task_chain_and_task_related_answer_only_for_a_readable_tenant(hq, hq_db):
+    """Round 4: the two SECURITY DEFINER helpers were callable by any runtime principal for any tenant (an ancestry / relatedness oracle)."""
+    seed(hq)                                                                       # mizan: alpha only; rawaj: beta
+    root = new_task(hq, tenant="beta", assignee="rawaj", title="beta root")
+    child = new_task(hq, tenant="beta", assignee="rawaj", title="beta child", parent=root["task_id"])
+    d = hq_db.runtime_dsn
+    chain = "SELECT hq.task_chain('beta', %s)"
+    rel = "SELECT hq.task_related('beta', %s, %s)"
+    for outsider in ("mizan", "mimar"):
+        assert call(d, outsider, "SELECT count(*) FROM hq.tasks WHERE tenant_id = 'beta'") == ("ok", 0)               # RLS hides them ...
+        assert call(d, outsider, chain, (child["task_id"],)) == ("ok", [])                                          # ... and so do the helpers
+        assert call(d, outsider, rel, (child["task_id"], root["task_id"])) == ("ok", False)
+        assert call(d, outsider, rel, (child["task_id"], child["task_id"])) == ("ok", False)
+    kind, val = call(d, "rawaj", chain, (child["task_id"],))
+    assert kind == "ok" and [str(x) for x in val] == [child["task_id"], root["task_id"]]
+    assert call(d, "rawaj", rel, (child["task_id"], root["task_id"])) == ("ok", True)
+    with as_principal(d, OWNER) as c:
+        assert c.execute(rel, (root["task_id"], child["task_id"])).fetchone()[0] is True
