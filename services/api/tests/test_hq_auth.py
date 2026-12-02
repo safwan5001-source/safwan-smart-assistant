@@ -23,10 +23,13 @@ API_DIR = Path(__file__).resolve().parents[1]
 
 
 def _routes_with_flag(flag: str | None) -> dict:
-    env = {k: v for k, v in os.environ.items() if k != "HQ_CONTROL_PLANE_ENABLED"}
+    env = {k: v for k, v in os.environ.items() if k not in ("HQ_CONTROL_PLANE_ENABLED", "HQ_PUBLIC_INGRESS", "RAILWAY_PUBLIC_DOMAIN")}
     env["APP_ENV"] = "test"
     if flag is not None:
         env["HQ_CONTROL_PLANE_ENABLED"] = flag
+        # W3 review finding 1: with HQ on, the API refuses to start unless HQ_PUBLIC_INGRESS is chosen explicitly. The opt-out keeps
+        # the middleware stack as it was, so this test still compares routes only.
+        env["HQ_PUBLIC_INGRESS"] = "unguarded"
     script = """
 import json, sys
 from fastapi.routing import APIRoute

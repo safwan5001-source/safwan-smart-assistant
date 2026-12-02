@@ -26,13 +26,19 @@ from .basht_control import router as basht_control_router
 from .basht_threads import router as basht_threads_router
 from .auth.owner import router as owner_auth_router
 from . import hq as _hq
+from .hq import ingress as _hq_ingress
 from .permissions import PermissionMode, Risk, policy_matrix
 from .security import require_auth
 from .status import health_payload, integration_summary
 from .tools import execute_tool, registry
 from .tools.builtin import register_builtin
 
-app = FastAPI(title="Safwan Assistant API", version=SERVICE_VERSION)
+# W3 (finding 1): decided BEFORE the app exists, so a misconfigured exposure refuses to start (RuntimeError naming the variable).
+_INGRESS_MODE = _hq_ingress.startup_mode()
+# The interactive docs and the schema are never served in production, whatever the origin of the request (fail closed: anything
+# that is not an explicit development/test environment is production, app/config.py).
+_DOCS = {} if not get_settings().is_production else {"docs_url": None, "redoc_url": None, "openapi_url": None}
+app = FastAPI(title="Safwan Assistant API", version=SERVICE_VERSION, **_DOCS)
 
 
 def _unencodable(v: Any, depth: int = 0) -> bool:
@@ -99,6 +105,16 @@ app.add_middleware(BodyLimitMiddleware, limits=[("/internal/browser/", 4096), ("
                                                 ("/internal/v1/basht/threads/sends/", 1_048_576),
                                                 ("/internal/v1/basht/threads/sends/resend", _thread_photo_cap),
                                                 ("/internal/", 1_048_576)])
+# W3 (review finding 4): with the control plane on, /internal/v1/hq/* without well-formed, fresh signature headers is a uniform 401
+# before any body is read or parsed, and framework 400/404/405/422 answers before a verified signature are the same 401.
+if _hq.enabled():
+    app.add_middleware(_hq_ingress.HQPreAuthMiddleware)
+# W3: HQ_PUBLIC_INGRESS=hq-only (app/hq/ingress.py) lets a request from OUTSIDE the private network reach only /internal/v1/hq/* and
+# /health, so a public domain can carry the signed HQ calls of the gateway and broker (another Railway project) without exposing the
+# rest of the API. Added last = outermost: it decides before the body limit, any route or any database work. Not installed when
+# unset/off/`unguarded`; startup_mode() above refuses those whenever the service has a public domain (or HQ is on without the opt-out).
+if _INGRESS_MODE:
+    app.add_middleware(_hq_ingress.HQPublicIngressMiddleware)
 
 
 class TaskRequest(BaseModel):
@@ -191,6 +207,12 @@ def browser_read(payload: BrowserSmokeRequest, authorization: str | None = Heade
 @app.get("/health")
 def health(settings: Settings = Depends(get_settings)) -> dict[str, Any]:
     """Public, minimal and truthful: what is actually running right now."""
+    return health_payload(settings)
+
+
+@app.head("/health", include_in_schema=False)
+def health_head(settings: Settings = Depends(get_settings)) -> dict[str, Any]:
+    """HEAD /health (uptime checkers probe with it; the W3 ingress guard allows GET|HEAD). Same answer, the server drops the body."""
     return health_payload(settings)
 
 

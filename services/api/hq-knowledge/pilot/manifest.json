@@ -1,0 +1,90 @@
+{
+ "from": "out/cp_import_v3 (same records, regrouped per agent like p5/pilot/knowledge_pilot)",
+ "records": 1275,
+ "files": [
+  {
+   "file": "first_mizan.json",
+   "records": 197,
+   "sha256": "9a3dcee5dacf6c1ab657747871909f25e07f8b3003615387dfa64d8062144282"
+  },
+  {
+   "file": "rest_mizan_01.json",
+   "records": 200,
+   "sha256": "8fe9d4b410d64aea6c9921f587011a9a623de7ad4d1d0e65a60279916ea5e317"
+  },
+  {
+   "file": "rest_mizan_02.json",
+   "records": 200,
+   "sha256": "b2b18289c18d5fdff5b5ccb5fa9d6cebec6cfdc3e823afa7f00231ff55468526"
+  },
+  {
+   "file": "rest_mizan_03.json",
+   "records": 200,
+   "sha256": "f5ce3c41d4e24de702dba490d9f0d4a0d2a82111968e419e83f287f24aadc2af"
+  },
+  {
+   "file": "rest_mizan_04.json",
+   "records": 81,
+   "sha256": "f4f112eccf276ceb1186b9e53207720d9a02edee396bf1cf4b2ce74eab4f28f2"
+  },
+  {
+   "file": "first_rawaj.json",
+   "records": 173,
+   "sha256": "862d9c3009e290b8b7a482dc58da03daee40babc0b7533d10c9c83b864cadab7"
+  },
+  {
+   "file": "rest_rawaj_01.json",
+   "records": 13,
+   "sha256": "ec8679e527070d2c8115ad2deb4ec0703a2d4db16c122add1717d993363333be"
+  },
+  {
+   "file": "first_ibdaa.json",
+   "records": 200,
+   "sha256": "1f766e9f416e6acb377662885f5ac4ab4a589215cb8c0775d598903fab228d78"
+  },
+  {
+   "file": "rest_ibdaa_01.json",
+   "records": 11,
+   "sha256": "e64bb9a45ec5b347f33c91b4c5139a8dc23e2aab4fffb439cc70e11cc2732378"
+  }
+ ],
+ "withheld_from_public_repo": {
+  "reason": "third-party own text (Snap ad policies, Daftra API docs): withheld from the public repo; to be imported later through the private path",
+  "sources": [
+   "snap-ad-policies",
+   "daftra-api-docs"
+  ],
+  "seed_keys": [
+   "daftra-api-docs:14e041f1124e",
+   "daftra-api-docs:02d0f2b29298",
+   "daftra-api-docs:062e11f0e6f9",
+   "snap-ad-policies:a01929d3730d",
+   "snap-ad-policies:ff54919de887",
+   "snap-ad-policies:f1ad1651b903",
+   "snap-ad-policies:9d8804b342bf",
+   "snap-ad-policies:1b235fc58798",
+   "snap-ad-policies:93e7d3ca4d47",
+   "snap-ad-policies:93fc53bc67d3",
+   "snap-ad-policies:77049261d324",
+   "snap-ad-policies:e4ce4a0ba4fa",
+   "snap-ad-policies:0ccf6407a9b1",
+   "snap-ad-policies:b050d0a0d9e0",
+   "snap-ad-policies:e66479fbad4e",
+   "snap-ad-policies:3aba6e09f917",
+   "snap-ad-policies:b51d56f8f491",
+   "snap-ad-policies:36897a7b92f1",
+   "snap-ad-policies:f73674679fb5",
+   "snap-ad-policies:6b043a4ea9fe",
+   "snap-ad-policies:49ebcac61c24",
+   "snap-ad-policies:a06a4b6e9fe4",
+   "snap-ad-policies:491c5c9ab369",
+   "snap-ad-policies:8b029e760e21",
+   "snap-ad-policies:3da9a9ffa32c",
+   "snap-ad-policies:ecd018d5f012",
+   "snap-ad-policies:849aebd2dd05",
+   "snap-ad-policies:837b4b2af94a",
+   "snap-ad-policies:51b11d113d55",
+   "snap-ad-policies:d603aaaae9bb"
+  ]
+ }
+}

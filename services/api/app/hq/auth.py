@@ -56,9 +56,13 @@ from . import enabled
 from ..browser_token import collides_with_service_secret
 from ..config import Settings, get_settings
 from ..service_auth import (BODY_READ_DEADLINE_SECONDS, MAX_BODY_BYTES, MIN_SECRET_BYTES, NONCE_TTL_SECONDS, SKEW_SECONDS,
-                            NonceStore, _read_body_limited, body_sha256, get_nonce_store, require_service_call)
+                            NonceStore, _read_body_limited, body_sha256, get_nonce_store, looks_unrendered,  # noqa: F401 (re-exported)
+                            require_service_call)
 
 log = logging.getLogger("safwan.hq.auth")
+
+# app/hq/ingress.py reads this scope key (kept here as a literal so this module does not import the ingress module)
+AUTHENTICATED_SCOPE_KEY = "safwan.hq_authenticated"
 
 GW_CONTEXT = "basht-hq-gw-v1"
 GW_AGENT_CONTEXT = "basht-hq-gw-agent-v1"
@@ -223,6 +227,9 @@ def _principal_keys(name: str) -> list[bytes] | None:
     or another agent's key (per-agent TD-A sub-keys included)."""
     keys = [v.encode() for v in (os.environ.get(name), os.environ.get(name + "_PREVIOUS")) if v]
     if not keys or any(len(k) < MIN_SECRET_BYTES for k in keys):
+        return None
+    if any(looks_unrendered(k) for k in keys):
+        log.error("hq auth: %s looks like an unrendered variable template, refused", name)   # the NAME only, never the value
         return None
     if len(set(keys)) != len(keys):
         raise ValueError(name)
@@ -398,8 +405,12 @@ async def require_hq_principal(
     if has_gw and has_svc:
         raise _deny("mixed principal headers")
     if has_gw:
-        return await _verify_gateway(request, store)
-    call = await require_service_call(request, settings, store)
-    if call.account_id is None:
-        raise _deny("owner calls must carry the signed owner account")
-    return Principal(kind="owner", account_id=call.account_id)
+        principal = await _verify_gateway(request, store)
+    else:
+        call = await require_service_call(request, settings, store)
+        if call.account_id is None:
+            raise _deny("owner calls must carry the signed owner account")
+        principal = Principal(kind="owner", account_id=call.account_id)
+    # The signature is verified: from here on, 400/404/405/422 answers are passed through by the pre-auth gate (app/hq/ingress.py).
+    request.scope[AUTHENTICATED_SCOPE_KEY] = True
+    return principal
