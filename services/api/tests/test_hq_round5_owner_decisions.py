@@ -1,0 +1,367 @@
+"""HQ track 0018, round 5: two owner decisions (docs/hq/CP_TOOLS_DESIGN.md section 14).
+
+(1) BASHT (`main`) MAY create top-level tasks (no parent) within its approved permissions, and the hourly counter is NOT the only brake:
+    a main-rooted task (no parent, or under a main-rooted parent) needs WRITE access, no hold / kill switch, room under per-tenant caps on
+    OPEN tasks and on tasks per hour (owner-set, 0 = revoked), passes the DLP scan, is flagged `origin` and audited with `notify_owner`.
+    The database enforces the same in a trigger on hq.tasks (raw SQL, anchor tasks, replays).
+(2) Notes / artifacts stay ISOLATED by default (task chain, trust domain). `share_task_id` (own task or an ancestor, same tenant and trust
+    domain) shares a row with that task's whole subtree; anything else is the same 404 as a missing task; RLS enforces it too.
+"""
+import hashlib
+import uuid
+
+import psycopg
+import pytest
+
+from tests.hq_support import *  # noqa: F403
+from tests.hq_support import P, agent_principal, as_principal, bind, code, new_task, ok, seed, start
+
+
+def dlg(hq, tenant, assignee="mizan", **kw):
+    body = {"tenant_id": tenant, "title": "t-" + uuid.uuid4().hex[:6], "assignee": assignee, "brief": "do the work",
+            "idempotency_key": "dlg-" + uuid.uuid4().hex[:12], **kw}
+    return hq.agent("main", f"{P}/tasks/delegate", body, auto_session=False)
+
+
+def main_task(hq, tenant, **kw):
+    body = {"tenant_id": tenant, "title": "plain " + uuid.uuid4().hex[:6], "idempotency_key": "mt-" + uuid.uuid4().hex[:12], **kw}
+    return hq.agent("main", f"{P}/tasks", body, auto_session=False)
+
+
+def caps(hq, scope, open_max, per_hour):
+    return ok(hq.owner(f"{P}/tasks/top-level-caps", {"scope": scope, "open_max": open_max, "per_hour": per_hour}))
+
+
+def rc(r):
+    return r.status_code, code(r)
+
+
+# ══════════════════════════════════ decision 1: main's top-level tasks ════════════════════════════════════════════════════════
+def test_top_level_tasks_are_flagged_audited_and_capped_per_tenant(hq, owner_sql):
+    seed(hq)
+    made = [ok(dlg(hq, "beta", "rawaj"))["task"] for _ in range(5)]                    # default '*' caps: 10 open, 5 per hour
+    assert {t["origin"] for t in made} == {"main_top_level"} and all(t["state"] == "assigned" for t in made)
+    assert rc(dlg(hq, "beta", "rawaj")) == (429, "top_level_rate_limited")              # the per-tenant hourly cap ...
+    assert rc(main_task(hq, "beta")) == (429, "top_level_rate_limited")                 # ... covers POST /tasks too
+    assert ok(dlg(hq, "alpha", "mizan"))["task"]["origin"] == "main_top_level"         # another tenant has its own cap
+    owner_body = {"tenant_id": "beta", "title": "owner", "assignee": "rawaj", "brief": "b", "idempotency_key": "own-" + uuid.uuid4().hex[:8]}
+    assert ok(hq.owner(f"{P}/tasks/delegate", owner_body))["task"]["origin"] is None     # the owner is neither capped nor flagged
+    ev = owner_sql.execute("SELECT tenant_id, outcome, detail FROM hq.audit_events WHERE action = 'task.main_top_level' ORDER BY seq").fetchall()
+    assert [e[0] for e in ev] == ["beta"] * 5 + ["alpha"]
+    assert all(e[1] == "created" and e[2]["notify_owner"] is True and e[2]["origin"] == "main_top_level" and e[2]["via"] == "delegate" for e in ev)
+    assert [e[2]["last_hour"] for e in ev[:5]] == [1, 2, 3, 4, 5] and ev[4][2]["per_hour"] == 5 and ev[4][2]["open_max"] == 10
+    refusals = owner_sql.execute("SELECT count(*) FROM hq.audit_events WHERE outcome = 'refused:top_level_rate_limited'").fetchone()[0]
+    assert refusals == 2
+    digest = ok(hq.owner(f"{P}/tasks/top-level-caps/list", {}))
+    assert digest["caps"][0]["scope"] == "*" and {u["tenant_id"]: (u["open"], u["last_hour"]) for u in digest["usage"]} == {"alpha": (1, 1), "beta": (5, 5)}
+
+
+def test_the_open_cap_counts_open_tasks_and_frees_when_one_finishes(hq, owner_sql):
+    seed(hq)
+    caps(hq, "beta", 2, 100)
+    a = ok(dlg(hq, "beta", "rawaj"))["task"]
+    ok(main_task(hq, "beta"))
+    assert rc(dlg(hq, "beta", "rawaj")) == (409, "open_top_level_cap")
+    ok(hq.owner(f"{P}/tasks/transition", {"tenant_id": "beta", "task_id": a["task_id"], "to_state": "cancelled"}))
+    ok(dlg(hq, "beta", "rawaj"))                                                         # a terminal task no longer counts
+    assert rc(dlg(hq, "beta", "rawaj")) == (409, "open_top_level_cap")
+
+
+def test_an_anchor_task_and_everything_under_it_count(hq, owner_sql):
+    """The round-4 anchor probe, again: main creates a parentless anchor with POST /tasks and delegates under it as a same-tenant parent.
+    The anchor is flagged `main_top_level`, every child inherits `main_top_level_tree`, and all of them count against the tenant's caps
+    (the global counter alone would allow 20 per hour)."""
+    seed(hq)
+    caps(hq, "beta", 10, 3)
+    anchor = ok(main_task(hq, "beta", assignee="rawaj"))["task"]
+    assert anchor["origin"] == "main_top_level"
+    kids = [ok(dlg(hq, "beta", "rawaj", parent_task_id=anchor["task_id"]))["task"] for _ in range(2)]
+    assert {k["origin"] for k in kids} == {"main_top_level_tree"}
+    assert rc(dlg(hq, "beta", "rawaj", parent_task_id=anchor["task_id"])) == (429, "top_level_rate_limited")
+    # work under a context the OWNER created is not main-rooted: only the global counter applies
+    owner_parent = new_task(hq, tenant="beta", assignee="rawaj", title="owner context")
+    child = ok(dlg(hq, "beta", "rawaj", parent_task_id=owner_parent["task_id"]))["task"]
+    assert child["origin"] is None
+    # a cross-tenant delegation is an owner-gated proposal, not a top-level task
+    gated = ok(dlg(hq, "beta", "rawaj", parent_task_id=new_task(hq, tenant="alpha", assignee="mimar")["task_id"]))["task"]
+    assert gated["owner_gate"] == "cross_tenant" and gated["origin"] is None
+
+
+def test_an_exact_replay_at_the_cap_returns_the_existing_task(hq, owner_sql, hq_db):
+    seed(hq)
+    caps(hq, "alpha", 1, 1)
+    body = {"tenant_id": "alpha", "title": "once", "assignee": "mizan", "brief": "b", "idempotency_key": "dlg-r5-replay-01"}
+    a = ok(hq.agent("main", f"{P}/tasks/delegate", body, auto_session=False))
+    b = ok(hq.agent("main", f"{P}/tasks/delegate", body, auto_session=False))
+    assert b["created"] is False and b["task"]["task_id"] == a["task"]["task_id"]
+    assert rc(hq.agent("main", f"{P}/tasks/delegate", {**body, "title": "other"}, auto_session=False)) == (409, "idempotency_key_reused_with_different_request")
+    assert rc(dlg(hq, "alpha")) == (409, "open_top_level_cap")
+    # the database copy: the same key through raw SQL at the cap is answered by ON CONFLICT, never refused by the trigger
+    with as_principal(hq_db.runtime_dsn, agent_principal("main")) as c:
+        assert c.execute("INSERT INTO hq.tasks (tenant_id, title, assignee, created_by, idempotency_key, state) VALUES"
+                         " ('alpha', 'once', 'mizan', 'agent:main', 'dlg-r5-replay-01', 'assigned') ON CONFLICT (tenant_id, idempotency_key)"
+                         " DO NOTHING RETURNING task_id").fetchone() is None
+    assert owner_sql.execute("SELECT count(*) FROM hq.audit_events WHERE action = 'task.main_top_level'").fetchone()[0] == 1
+
+
+def test_caps_of_zero_revoke_and_only_the_owner_sets_caps(hq, owner_sql, hq_db):
+    seed(hq)
+    caps(hq, "beta", 0, 5)
+    assert rc(dlg(hq, "beta", "rawaj")) == (409, "open_top_level_cap")
+    caps(hq, "beta", 5, 0)
+    assert rc(main_task(hq, "beta")) == (429, "top_level_rate_limited")
+    ok(dlg(hq, "alpha"))                                                                 # the '*' row still applies to alpha
+    caps(hq, "*", 0, 0)                                                                  # revoked everywhere without an own row
+    assert rc(dlg(hq, "alpha")) == (409, "open_top_level_cap")
+    ev = owner_sql.execute("SELECT detail FROM hq.audit_events WHERE action = 'task.top_level_caps' ORDER BY seq").fetchall()
+    assert [e[0]["revoked"] for e in ev] == [True, True, True]
+    assert rc(hq.agent("main", f"{P}/tasks/top-level-caps", {"scope": "beta", "open_max": 99, "per_hour": 99}, auto_session=False)) == (403, "owner_only")
+    assert rc(hq.agent("main", f"{P}/tasks/top-level-caps/list", {}, auto_session=False)) == (403, "owner_only")
+    assert hq.owner(f"{P}/tasks/top-level-caps", {"scope": "be*", "open_max": 1, "per_hour": 1}).status_code == 422
+    assert hq.owner(f"{P}/tasks/top-level-caps", {"scope": "beta", "open_max": -1, "per_hour": 1}).status_code == 422
+    for sql in ("UPDATE hq.top_level_caps SET open_max = 99", "INSERT INTO hq.top_level_caps (scope, open_max, per_hour) VALUES ('alpha', 9, 9)",
+                "DELETE FROM hq.top_level_caps", "SELECT hq.set_top_level_caps('alpha', 99, 99)"):
+        with as_principal(hq_db.runtime_dsn, agent_principal("main")) as c, pytest.raises(psycopg.errors.InsufficientPrivilege):
+            c.execute(sql)
+    # no row at all applies: fail closed
+    owner_sql.execute("DELETE FROM hq.top_level_caps")
+    owner_sql.execute("UPDATE hq.limits SET value = 1000 WHERE name = 'main_task_creations_per_hour'")
+    assert rc(dlg(hq, "alpha")) == (409, "open_top_level_cap")
+
+
+def test_a_top_level_task_needs_write_access(hq, owner_sql, hq_db):
+    seed(hq)
+    ok(hq.owner(f"{P}/tenants/access", {"agent_id": "main", "tenant_id": "beta", "access": "draft"}))
+    assert rc(dlg(hq, "beta", "rawaj")) == (403, "top_level_needs_write_access")
+    assert rc(main_task(hq, "beta")) == (403, "top_level_needs_write_access")
+    parent = new_task(hq, tenant="beta", assignee="rawaj", title="owner context")
+    ok(dlg(hq, "beta", "rawaj", parent_task_id=parent["task_id"]))                       # under the owner's context draft still suffices
+    with as_principal(hq_db.runtime_dsn, agent_principal("main")) as c, pytest.raises(psycopg.errors.InsufficientPrivilege):
+        c.execute("INSERT INTO hq.tasks (tenant_id, title, assignee, created_by, idempotency_key, state) VALUES"
+                  " ('beta', 'raw', 'rawaj', 'agent:main', 'raw-draft-0001', 'assigned')")
+    assert owner_sql.execute("SELECT count(*) FROM hq.tasks WHERE origin IS NOT NULL").fetchone()[0] == 0
+
+
+def test_holds_and_kill_switches_stop_top_level_creation(hq, owner_sql, hq_db):
+    seed(hq)
+    ok(hq.owner(f"{P}/kill-switch", {"scope": "tenant:beta", "active": True, "reason": "test"}))
+    r = dlg(hq, "beta", "rawaj")
+    assert rc(r) == (423, "held") and r.json()["detail"]["reasons"] == ["kill_switch_tenant"]
+    ok(dlg(hq, "alpha"))                                                                 # another tenant: unaffected
+    with as_principal(hq_db.runtime_dsn, agent_principal("main")) as c:
+        c.execute("SAVEPOINT s")
+        with pytest.raises(psycopg.Error, match="top-level creation held"):
+            c.execute("INSERT INTO hq.tasks (tenant_id, title, assignee, created_by, idempotency_key, state) VALUES"
+                      " ('beta', 'raw', 'rawaj', 'agent:main', 'raw-held-0001', 'assigned')")
+        c.execute("ROLLBACK TO s")
+    ok(hq.owner(f"{P}/kill-switch", {"scope": "tenant:beta", "active": False}))
+    ok(hq.agent("haseen", f"{P}/oversight/holds", {"scope_kind": "agent", "agent_id": "main", "reason": "check", "evidence_refs": ["e"]},
+                auto_session=False))
+    assert rc(dlg(hq, "beta", "rawaj")) == (423, "held")
+    assert rc(main_task(hq, "alpha")) == (423, "held")
+
+
+def test_the_free_text_of_a_top_level_task_is_scanned(hq, owner_sql):
+    seed(hq)
+    before = owner_sql.execute("SELECT count(*) FROM hq.tasks").fetchone()[0]
+    assert rc(dlg(hq, "beta", "rawaj", brief="use key AKIAABCDEFGHIJKLMNOP for it")) == (422, "content_refused")
+    assert rc(dlg(hq, "beta", "rawaj", brief="copy the Alpha ledger here")) == (422, "content_refused")      # another tenant's name
+    assert rc(main_task(hq, "beta", title="tidy​up")) == (422, "hidden_characters_refused")
+    assert owner_sql.execute("SELECT count(*) FROM hq.tasks").fetchone()[0] == before
+    kinds = [r[0] for r in owner_sql.execute("SELECT kind FROM hq.dlp_refusals WHERE agent_id = 'main' AND route = 'task_top_level' ORDER BY refusal_id")]
+    assert kinds == ["secret", "leak", "hidden"]
+    ok(dlg(hq, "alpha", brief="copy the Alpha ledger here"))                                 # its own tenant's name is fine
+
+
+def test_the_database_enforces_the_caps_and_the_origin(hq, owner_sql, hq_db):
+    """No API: main's raw INSERTs pass the same trigger (caps, global counter), `origin` is computed and immutable for every role."""
+    seed(hq)
+    caps(hq, "beta", 10, 2)
+    ins = ("INSERT INTO hq.tasks (tenant_id, title, assignee, created_by, idempotency_key, state, origin, parent_task_id) VALUES"
+           " ('beta', 'raw', 'rawaj', 'agent:main', %s, 'assigned', %s, %s) RETURNING task_id, origin")
+    with as_principal(hq_db.runtime_dsn, agent_principal("main")) as c:
+        a = c.execute(ins, ("raw-cap-0001", None, None)).fetchone()
+        assert a[1] == "main_top_level"                                                   # computed, the NULL from the caller is ignored
+        b = c.execute(ins, ("raw-cap-0002", "main_top_level", a[0])).fetchone()
+        assert b[1] == "main_top_level_tree"                                              # inherited, the forged value is ignored
+    with as_principal(hq_db.runtime_dsn, agent_principal("main")) as c, pytest.raises(psycopg.Error, match="top-level rate limit"):
+        c.execute(ins, ("raw-cap-0003", None, None))                                      # the per-tenant hourly cap (2) in SQL
+    with as_principal(hq_db.runtime_dsn, agent_principal("main")) as c, pytest.raises(psycopg.errors.InsufficientPrivilege):
+        c.execute("UPDATE hq.tasks SET state = 'assigned', origin = NULL WHERE task_id = %s", (a[0],))
+    assert owner_sql.execute("SELECT count(*) FROM hq.tasks WHERE origin IS NOT NULL").fetchone()[0] == 2
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        owner_sql.execute("UPDATE hq.tasks SET origin = NULL WHERE origin IS NOT NULL")      # the table owner too (trigger)
+    owner_sql.execute("UPDATE hq.limits SET value = 2 WHERE name = 'main_task_creations_per_hour'")
+    owner_parent = new_task(hq, tenant="beta", assignee="rawaj")
+    with as_principal(hq_db.runtime_dsn, agent_principal("main")) as c, pytest.raises(psycopg.Error, match="rate limit"):
+        c.execute(ins, ("raw-cap-0004", None, owner_parent["task_id"]))                  # the global counter, in SQL too
+    # the API maps the database's refusal when the Python checks are raced or skipped
+    assert rc(dlg(hq, "beta", "rawaj", parent_task_id=owner_parent["task_id"])) == (429, "delegation_rate_limited")
+    # a forged origin by the OWNER (or anyone) on insert is overwritten too
+    t = new_task(hq, tenant="alpha", assignee="mizan")
+    assert t["origin"] is None
+
+
+# ══════════════════════════════════ decision 2: explicit shares ══════════════════════════════════════════════════════════════
+def tree(hq, agent, parent=None, tenant="alpha", title="Tree task", kind=None):
+    body = {"tenant_id": tenant, "title": title, "idempotency_key": "k-" + uuid.uuid4().hex, "assignee": agent}
+    if parent:
+        body["parent_task_id"] = parent["task_id"]
+    if kind:
+        body["kind"] = kind
+    t = ok(hq.owner(f"{P}/tasks", body))["task"]
+    start(hq, t, tenant)
+    return t, bind(hq, t)
+
+
+def note(hq, agent, key, title, idem=None, **kw):
+    return hq.agent(agent, f"{P}/notes/put", {"session_key": key, "title": title, "content": f"content of {title}",
+                                              "idempotency_key": idem or "nt-" + uuid.uuid4().hex[:16], **kw}, auto_session=False)
+
+
+def art(hq, agent, key, filename, content="# x\n", idem=None, **kw):
+    return hq.agent(agent, f"{P}/artifacts/put", {"session_key": key, "filename": filename, "media_type": "text/markdown", "content": content,
+                                                  "idempotency_key": idem or "ar-" + uuid.uuid4().hex[:16], **kw}, auto_session=False)
+
+
+def titles(hq, agent, key, **kw):
+    return sorted(n["title"] for n in ok(hq.agent(agent, f"{P}/notes/list", {"session_key": key, **kw}, auto_session=False))["notes"])
+
+
+@pytest.fixture
+def family(hq):
+    seed(hq)
+    parent, kp = tree(hq, "mimar", title="parent")
+    a, ka = tree(hq, "mizan", parent=parent, title="child a")
+    b, kb = tree(hq, "mimar", parent=parent, title="child b")
+    other, ko = tree(hq, "mizan", title="other tree")
+    return {"p": (parent, kp), "a": (a, ka), "b": (b, kb), "o": (other, ko)}
+
+
+def test_default_isolation_is_unchanged_and_an_explicit_share_reaches_the_subtree(hq, family, owner_sql):
+    (parent, kp), (a, ka), (b, kb), (other, ko) = family["p"], family["a"], family["b"], family["o"]
+    ok(note(hq, "mizan", ka, "private a"))
+    r = ok(note(hq, "mizan", ka, "shared a", share_task_id=parent["task_id"]))
+    assert r["note"]["share_task_id"] == parent["task_id"]
+    ok(note(hq, "mizan", ka, "self shared a", share_task_id=a["task_id"]))                   # sharing with itself = the default reach
+    assert titles(hq, "mimar", kb) == ["shared a"]                                           # the sibling: only the explicit share
+    assert titles(hq, "mimar", kp) == ["private a", "self shared a", "shared a"]              # the parent: as before
+    assert titles(hq, "mizan", ko) == []                                                     # another tree: nothing
+    listed = ok(hq.agent("mimar", f"{P}/notes/list", {"session_key": kb}, auto_session=False))["notes"]
+    assert [n["share_task_id"] for n in listed] == [parent["task_id"]]
+    # artifacts: per version; the sibling sees only the shared version, `list` names the newest visible one
+    ok(art(hq, "mizan", ka, "plan.md", content="# v1 shared\n", share_task_id=parent["task_id"]))
+    ok(art(hq, "mizan", ka, "plan.md", content="# v2 private\n"))
+    got = ok(hq.agent("mimar", f"{P}/artifacts/get", {"session_key": kb, "task_id": a["task_id"], "filename": "plan.md"}, auto_session=False))
+    assert got["content"] == "# v1 shared\n" and got["artifact"]["version"] == 1 and got["artifact"]["share_task_id"] == parent["task_id"]
+    lst = ok(hq.agent("mimar", f"{P}/artifacts/list", {"session_key": kb, "task_id": a["task_id"]}, auto_session=False))["artifacts"]
+    assert [(x["filename"], x["version"]) for x in lst] == [("plan.md", 1)]
+    own = ok(hq.agent("mizan", f"{P}/artifacts/get", {"session_key": ka, "filename": "plan.md"}, auto_session=False))
+    assert own["artifact"]["version"] == 2 and own["artifact"]["share_task_id"] is None
+    nf = hq.agent("mimar", f"{P}/artifacts/get", {"session_key": kb, "task_id": a["task_id"], "filename": "plan.md", "version": 2}, auto_session=False)
+    assert rc(nf) == (404, "artifact_not_found")
+    assert ok(hq.agent("mizan", f"{P}/artifacts/list", {"session_key": ko, "task_id": a["task_id"]}, auto_session=False))["artifacts"] == []
+    # audited with the share target
+    ev = owner_sql.execute("SELECT detail FROM hq.audit_events WHERE action = 'note.put' ORDER BY seq").fetchall()
+    assert [e[0]["share_task"] for e in ev] == [None, parent["task_id"], a["task_id"]]
+    assert [e[0]["share_task"] for e in owner_sql.execute("SELECT detail FROM hq.audit_events WHERE action = 'artifact.put' ORDER BY seq")] == \
+        [parent["task_id"], None]
+    # the owner sees everything, with the share target
+    alln = ok(hq.owner(f"{P}/notes/list", {"tenant_id": "alpha"}))["notes"]
+    assert {n["title"]: n["share_task_id"] for n in alln}["shared a"] == parent["task_id"]
+
+
+def test_a_share_target_outside_the_own_chain_is_a_missing_task(hq, family, owner_sql):
+    (parent, kp), (a, ka), (b, kb), (other, ko) = family["p"], family["a"], family["b"], family["o"]
+    beta_t, _ = tree(hq, "rawaj", tenant="beta", title="beta task")
+    bodies = set()
+    for target in (b["task_id"], other["task_id"], beta_t["task_id"], str(uuid.uuid4())):              # sibling, other tree, other tenant, none
+        for r in (note(hq, "mizan", ka, "x", share_task_id=target), art(hq, "mizan", ka, "x.md", share_task_id=target)):
+            assert rc(r) == (404, "share_task_not_found")
+            bodies.add(r.content)
+    assert len(bodies) == 1                                                                  # byte-identical: no existence oracle
+    assert owner_sql.execute("SELECT count(*) FROM hq.notes").fetchone()[0] == 0
+    assert owner_sql.execute("SELECT count(*) FROM hq.artifacts").fetchone()[0] == 0
+    refusals = owner_sql.execute("SELECT tenant_id FROM hq.audit_events WHERE outcome = 'refused:share_task_not_found'").fetchall()
+    assert len(refusals) == 8 and {r[0] for r in refusals} == {"alpha"}                      # attributed to the BOUND tenant only
+    # a child of the writer is not in its chain either (a share goes UP to a common ancestor, never down): the parent shares with its child
+    assert rc(note(hq, "mimar", kp, "down", share_task_id=a["task_id"])) == (404, "share_task_not_found")
+
+
+def test_shares_never_cross_trust_domains(hq, family, owner_sql, hq_db):
+    (parent, kp), (a, ka), (b, kb), _ = family["p"], family["a"], family["b"], family["o"]
+    ev, km = tree(hq, "miyar", parent=parent, title="evidence", kind="evidence_request")
+    assert rc(note(hq, "miyar", km, "td-b to td-a parent", share_task_id=parent["task_id"])) == (404, "share_task_not_found")
+    ok(note(hq, "miyar", km, "td-b own"))
+    ok(note(hq, "mizan", ka, "td-a shared", share_task_id=parent["task_id"]))
+    assert titles(hq, "miyar", km) == ["td-b own"]                                           # in the parent's subtree, but TD-B: nothing of TD-A
+    assert "td-b own" not in titles(hq, "mimar", kp)
+    with as_principal(hq_db.runtime_dsn, agent_principal("miyar")) as c:
+        assert [r[0] for r in c.execute("SELECT title FROM hq.notes ORDER BY note_id")] == ["td-b own"]
+
+
+def test_shares_in_raw_sql_rls_and_immutability(hq, family, owner_sql, hq_db):
+    (parent, kp), (a, ka), (b, kb), (other, ko) = family["p"], family["a"], family["b"], family["o"]
+    ok(note(hq, "mizan", ka, "private a"))
+    ok(note(hq, "mizan", ka, "shared a", share_task_id=parent["task_id"]))
+    ok(art(hq, "mizan", ka, "s.md", share_task_id=parent["task_id"]))
+    with as_principal(hq_db.runtime_dsn, agent_principal("mimar")) as c:                    # mimar holds bindings to parent and b
+        assert sorted(r[0] for r in c.execute("SELECT title FROM hq.notes")) == ["private a", "shared a"]
+    ok(hq.owner(f"{P}/sessions/unbind", {"binding_id": ok(hq.agent("mimar", f"{P}/sessions/binding", {"agent_id": "mimar", "session_key": kp},
+                                                                 auto_session=False))["binding_id"]}))
+    with as_principal(hq_db.runtime_dsn, agent_principal("mimar")) as c:                    # only b (a's sibling) is left: the share only
+        assert [r[0] for r in c.execute("SELECT title FROM hq.notes")] == ["shared a"]
+        assert [r[0] for r in c.execute("SELECT filename FROM hq.artifacts")] == ["s.md"]
+        assert c.execute("SELECT hq.task_scope_visible('alpha', %s, NULL), hq.task_scope_visible('alpha', %s, %s)",
+                         (a["task_id"], a["task_id"], parent["task_id"])).fetchone() == (False, True)
+        # a share target that is not in the row's own chain is not honoured even if stored (re-asserted in RLS)
+        assert c.execute("SELECT hq.task_scope_visible('alpha', %s, %s)", (other["task_id"], parent["task_id"])).fetchone()[0] is False
+    with as_principal(hq_db.runtime_dsn, agent_principal("mizan")) as c:
+        c.execute("SAVEPOINT s")
+        # the definer refuses a foreign share target and the 0013 signature is no longer executable
+        with pytest.raises(psycopg.Error, match="share task not found"):
+            c.execute("SELECT * FROM hq.note_put('alpha', %s, 't', 'c', %s, 'direct-share-01', %s)",
+                      (a["task_id"], hashlib.sha256(b"c").hexdigest(), b["task_id"]))
+        c.execute("ROLLBACK TO s")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            c.execute("SELECT * FROM hq.note_put('alpha', %s, 't', 'c', %s, 'direct-share-02')", (a["task_id"], hashlib.sha256(b"c").hexdigest()))
+    for sql in ("UPDATE hq.notes SET share_task_id = NULL", "UPDATE hq.artifacts SET share_task_id = NULL"):
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):                            # append-only: the table owner cannot either
+            owner_sql.execute(sql)
+        with as_principal(hq_db.runtime_dsn, agent_principal("mizan")) as c, pytest.raises(psycopg.errors.InsufficientPrivilege):
+            c.execute(sql)
+
+
+def test_the_share_target_is_part_of_the_idempotent_request(hq, family):
+    (parent, kp), (a, ka) = family["p"], family["a"]
+    first = ok(note(hq, "mizan", ka, "same", idem="nt-share-idem-01", share_task_id=parent["task_id"]))
+    again = ok(note(hq, "mizan", ka, "same", idem="nt-share-idem-01", share_task_id=parent["task_id"]))
+    assert again["created"] is False and again["note"]["note_id"] == first["note"]["note_id"]
+    assert rc(note(hq, "mizan", ka, "same", idem="nt-share-idem-01")) == (409, "idempotency_key_reused_with_different_request")
+    ok(art(hq, "mizan", ka, "i.md", idem="ar-share-idem-01"))
+    assert rc(art(hq, "mizan", ka, "i.md", idem="ar-share-idem-01", share_task_id=parent["task_id"])) == \
+        (409, "idempotency_key_reused_with_different_request")
+    assert hq.agent("mizan", f"{P}/notes/put", {"session_key": ka, "title": "t", "content": "c", "idempotency_key": "nt-share-bad-01",
+                                                "share_task_id": "not-a-uuid"}, auto_session=False).status_code == 422
+
+
+def test_parallel_top_level_creations_never_exceed_the_cap(hq, hq_db, owner_sql):
+    """Raw SQL as main from 8 connections at once: the trigger counts under one advisory lock, so exactly `per_hour` pass."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    seed(hq)
+    caps(hq, "beta", 10, 3)
+
+    def one(i):
+        try:
+            with as_principal(hq_db.runtime_dsn, agent_principal("main")) as c:
+                c.execute("INSERT INTO hq.tasks (tenant_id, title, assignee, created_by, idempotency_key, state) VALUES"
+                          " ('beta', 'raw', 'rawaj', 'agent:main', %s, 'assigned')", (f"raw-par-{i:04d}",))
+            return "ok"
+        except psycopg.Error as exc:
+            return exc.sqlstate
+
+    with ThreadPoolExecutor(8) as ex:
+        res = list(ex.map(one, range(8)))
+    assert res.count("ok") == 3 and set(res) - {"ok"} == {"HQ429"}
+    assert owner_sql.execute("SELECT count(*) FROM hq.tasks WHERE tenant_id = 'beta' AND origin = 'main_top_level'").fetchone()[0] == 3

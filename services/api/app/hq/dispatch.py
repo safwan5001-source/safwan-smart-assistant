@@ -64,8 +64,10 @@ def delegate(conn: psycopg.Connection, p: Principal, *, tenant: str, title: str,
     # belongs to ANOTHER tenant makes this a cross-tenant delegation: the task is created PROPOSED for the owner (migrations_hq/0016) and
     # the dispatcher does not wake it until the owner accepts. Same-tenant parents, owner requests and parentless (top-level) delegations
     # keep working. EVERY task main creates or delegates counts against one hourly limit (store.main_creation_gate, called by
-    # create_task AFTER the idempotency lookup, so an exact replay at the limit returns the existing task). The gate stops an
-    # honest-but-careless main; a compromised main can still delegate without a parent (owner decision 11), only the limit brakes it.
+    # create_task AFTER the idempotency lookup, so an exact replay at the limit returns the existing task). Round 5 (owner decision 1):
+    # parentless delegation stays allowed, but a main-rooted task (no parent, or under a main-rooted parent) also needs WRITE access, no
+    # hold / kill switch, room under the per-tenant open and hourly caps (hq.top_level_caps) and a clean DLP scan of title + brief; the
+    # database enforces the same (migrations_hq/0018).
     cross: tuple[str, UUID] | None = None
     create_parent = parent_task_id
     if not p.is_owner and parent_task_id is not None:
@@ -81,7 +83,8 @@ def delegate(conn: psycopg.Connection, p: Principal, *, tenant: str, title: str,
         # without a parent, or ask the owner.
         raise _err(422, "cross_tenant_audit_request_not_allowed", tenant=tenant)
     r = create_task(conn, p, tenant=tenant, title=title, idempotency_key=idempotency_key, assignee=assignee,
-                    parent_task_id=create_parent, kind=kind, cross_tenant_origin=cross)
+                    parent_task_id=create_parent, kind=kind, cross_tenant_origin=cross, texts={"title": title, "brief": brief},
+                    via="delegate")
     task = r["task"]
     conn.execute("INSERT INTO hq.task_dispatches (tenant_id, task_id, agent_id, brief, requested_by, kind, reason) VALUES (%s, %s, %s, %s, %s, %s, %s)"
                  " ON CONFLICT (tenant_id, task_id) DO NOTHING", (tenant, task["task_id"], assignee, brief.strip(), p.short_ref, kind,

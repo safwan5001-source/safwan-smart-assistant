@@ -436,7 +436,7 @@ def test_artifacts_are_read_only_after_insert_and_hash_checked_by_the_database(h
                 " 'zzzzzzzz-9' FROM hq.artifacts"):
         refused(hq_db.runtime_dsn, "mizan", sql)
     # the definer function refuses a call whose binding is not live for THAT task (direct SQL, no API)
-    refused(hq_db.runtime_dsn, "mizan", "SELECT * FROM hq.artifact_put('alpha', %s, 'q.txt', 'text/plain', 'abc', %s, 'direct-key-1')",
+    refused(hq_db.runtime_dsn, "mizan", "SELECT * FROM hq.artifact_put('alpha', %s, 'q.txt', 'text/plain', 'abc', %s, 'direct-key-1', NULL)",
             (str(uuid4()), hashlib.sha256(b"abc").hexdigest()))
 
 
@@ -649,14 +649,14 @@ def test_nothing_is_active_by_default(hq, owner_sql):
 
 
 def test_manual_rollback_blocks_work_and_leave_the_rest_of_hq_intact(hq_db, tmp_path):
-    """The documented ROLLBACK-BEGIN/END blocks of 0013..0017 (forward-fix aids; the runner's own rollback drops the whole track)."""
+    """The documented ROLLBACK-BEGIN/END blocks of 0013..0018 (forward-fix aids; the runner's own rollback drops the whole track)."""
     import re
 
     from app.hq.migrate import HQ_MIGRATIONS_DIR
 
     dsn = hq_db.owner_dsn
     with psycopg.connect(dsn, autocommit=True) as c:
-        for f in sorted(HQ_MIGRATIONS_DIR.glob("001[34567]_*.sql"), reverse=True):                        # 0017 first, then 0016 .. 0013
+        for f in sorted(HQ_MIGRATIONS_DIR.glob("001[345678]_*.sql"), reverse=True):                       # 0018 first, then 0017 .. 0013
             block = re.search(r"-- ROLLBACK-BEGIN.*?\n(.*?)-- ROLLBACK-END", f.read_text(), re.S).group(1)
             sql = "\n".join(line[5:] if line.startswith("--   ") else "" for line in block.splitlines())
             c.execute(sql)
@@ -672,7 +672,8 @@ def test_manual_rollback_blocks_work_and_leave_the_rest_of_hq_intact(hq_db, tmp_
         from app.hq.migrate import migrate_hq
         assert c.execute("SELECT count(*) FROM information_schema.columns WHERE table_schema = 'hq' AND table_name = 'task_dispatches'"
                          " AND column_name = 'wake_nonce'").fetchone()[0] == 0                                                   # 0017 rolled back
-        assert migrate_hq(c) == ["0013", "0014", "0015", "0016", "0017"]                                                         # and they re-apply cleanly
+        assert c.execute("SELECT to_regclass('hq.top_level_caps')").fetchone()[0] is None                                       # 0018 rolled back
+        assert migrate_hq(c) == ["0013", "0014", "0015", "0016", "0017", "0018"]                                                 # and they re-apply cleanly
 
 
 def test_dlp_units():
@@ -733,8 +734,8 @@ def sha(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-NOTE_SQL = "SELECT note_id FROM hq.note_put(%s, %s, %s, %s, %s, %s)"
-ART_SQL = "SELECT artifact_id FROM hq.artifact_put(%s, %s, %s, %s, %s, %s, %s)"
+NOTE_SQL = "SELECT note_id FROM hq.note_put(%s, %s, %s, %s, %s, %s, NULL::uuid)"              # round 5 signature (share target last)
+ART_SQL = "SELECT artifact_id FROM hq.artifact_put(%s, %s, %s, %s, %s, %s, %s, NULL::uuid)"
 GR_SQL = "SELECT request_id FROM hq.grant_request_create(%s, %s, %s, %s, %s, %s, %s)"
 
 
