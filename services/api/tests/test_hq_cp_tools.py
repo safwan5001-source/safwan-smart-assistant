@@ -662,3 +662,249 @@ def test_scanners_are_linear_on_adversarial_256k_input():
         dlp.hidden_characters(v)
         dlp.leak_findings_for("t0x", {"content": v}, ref)
     assert time.monotonic() - start < 20            # ~4 s measured on a loaded 2-core box; quadratic behaviour would take minutes
+
+
+# ═══════════════════════════ round 2 (independent review) ═══════════════════════════════════════════════════════════════════════
+from concurrent.futures import ThreadPoolExecutor  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+
+from tests.hq_support import OWNER  # noqa: E402
+
+
+def call(dsn, agent, sql, params=()):
+    """One statement as `agent` in its own connection / transaction: ('ok', value) or ('err', sqlstate)."""
+    try:
+        with as_principal(dsn, agent_principal(agent)) as c:
+            row = c.execute(sql, params).fetchone()
+            return "ok", (row[0] if row else None)
+    except psycopg.Error as exc:
+        return "err", getattr(exc, "sqlstate", None) or type(exc).__name__
+
+
+def sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+NOTE_SQL = "SELECT note_id FROM hq.note_put(%s, %s, %s, %s, %s, %s)"
+ART_SQL = "SELECT artifact_id FROM hq.artifact_put(%s, %s, %s, %s, %s, %s, %s)"
+GR_SQL = "SELECT request_id FROM hq.grant_request_create(%s, %s, %s, %s, %s, %s, %s)"
+
+
+# ── grant vocabulary in SQL (review L) ──────────────────────────────────────────────────────────────────────────────────────
+def test_the_vocabulary_is_enforced_by_the_database_too(hq, hq_db, owner_sql):
+    seed(hq)
+    t, key = task_session(hq)
+    d = hq_db.runtime_dsn
+    assert call(d, "mizan", "SELECT hq.operation_grantable(%s)", ("broker__media_generate",)) == ("ok", True)
+    assert call(d, "mizan", "SELECT hq.operation_grantable(%s)", ("broker__daftra_propose_invoice",)) == ("ok", True)
+    for bad in ("hq__grant_decide", "broker__media", "broker__github_pr_open_all", "broker__media_*", "BROKER__MEDIA_X", ""):
+        assert call(d, "mizan", "SELECT hq.operation_grantable(%s)", (bad,)) == ("ok", False), bad
+    args = ("alpha", t["task_id"], ["hq__grant_decide"], "reason", 600, "direct-key-001", "a" * 64)
+    assert call(d, "mizan", GR_SQL, args) == ("err", "HQ422")                                                       # the definer itself refuses
+    assert call(d, "mizan", GR_SQL, (*args[:2], ["broker__media_generate"], *args[3:])) == ("ok", call(d, "mizan", GR_SQL, (*args[:2], ["broker__media_generate"], *args[3:]))[1])
+    assert count(owner_sql, "grant_requests") == 1
+    # the table is read-only for the runtime role: only a migration changes the vocabulary
+    refused(d, "mizan", "INSERT INTO hq.grantable_operations (pattern, description) VALUES ('hq__grant_decide', 'x')")
+    assert [r[0] for r in owner_sql.execute("SELECT pattern FROM hq.grantable_operations ORDER BY 1").fetchall()] == [
+        "broker__daftra_propose*", "broker__github_branch_create", "broker__github_commit_files", "broker__github_pr_open", "broker__media_*"]
+
+
+# ── approval caps (review L) ────────────────────────────────────────────────────────────────────────────────────────────────
+def test_approval_carries_the_vocabulary_caps_unless_the_owner_states_others(hq):
+    seed(hq)
+    _, key = task_session(hq)
+    r = ok(gr(hq, "mizan", key, ops=["broker__media_generate", "broker__github_pr_open"]))["request"]["request_id"]
+    g = ok(hq.owner(f"{P}/grants/requests/decide", {"request_id": r, "decision": "approve"}))["grant"]
+    assert g["caps"] == {"max_uses": 3, "max_usd": 5}                                          # the most restrictive per key; nothing is {}
+    r2 = ok(gr(hq, "mizan", key, ops=["broker__media_generate"], idem="caps-key-0002"))["request"]["request_id"]
+    g2 = ok(hq.owner(f"{P}/grants/requests/decide", {"request_id": r2, "decision": "approve", "caps": {"max_usd": 1, "max_uses": 2}}))["grant"]
+    assert g2["caps"] == {"max_uses": 2, "max_usd": 1}                                         # the owner's explicit caps win
+    r3 = ok(gr(hq, "mizan", key, ops=["broker__github_branch_create"], idem="caps-key-0003"))["request"]["request_id"]
+    for bad in ({"Max": 1}, {"max_uses": -1}, {f"k{i}": i for i in range(9)}):
+        r = hq.owner(f"{P}/grants/requests/decide", {"request_id": r3, "decision": "approve", "caps": bad})
+        assert r.status_code == 422, bad
+    assert hq.owner(f"{P}/grants/requests/decide", {"request_id": r3, "decision": "deny", "caps": {"max_uses": 1}}).status_code == 422
+    assert ok(hq.owner(f"{P}/grants/requests/decide", {"request_id": r3, "decision": "approve"}))["grant"]["caps"] == {"max_uses": 5}
+
+
+# ── atomicity: the audit event and the data commit together (review M) ─────────────────────────────────────────────────────
+def test_a_failing_audit_write_leaves_no_artifact_note_or_request(hq, owner_sql):
+    seed(hq)
+    _, key = task_session(hq)
+    for action, send, table in (("artifact.put", lambda: put_art(hq, "mizan", key), "artifacts"),
+                                ("note.put", lambda: put_note(hq, "mizan", key), "notes"),
+                                ("grant_request.create", lambda: gr(hq, "mizan", key), "grant_requests")):
+        owner_sql.execute(f"ALTER TABLE hq.audit_events ADD CONSTRAINT zz_block CHECK (action <> '{action}') NOT VALID")
+        try:
+            r = send()                                                                              # the audit insert fails -> everything rolls back
+            assert (r.status_code, code(r)) == (409, "constraint_violation")
+            assert count(owner_sql, table) == 0, action
+        finally:
+            owner_sql.execute("ALTER TABLE hq.audit_events DROP CONSTRAINT zz_block")
+        assert send().status_code == 200 and count(owner_sql, table) == 1                          # and once the audit works, so does the write
+        assert len(audit_rows(owner_sql, action)) == 1
+
+
+def test_definers_called_directly_write_their_own_audit_event(hq, hq_db, owner_sql):
+    seed(hq)
+    t, key = task_session(hq)
+    d = hq_db.runtime_dsn
+    k, nid = call(d, "mizan", NOTE_SQL, ("alpha", t["task_id"], "direct", "body", sha("body"), "direct-note-01"))
+    assert k == "ok"
+    k, aid = call(d, "mizan", ART_SQL, ("alpha", t["task_id"], "d.txt", "text/plain", "abc", sha("abc"), "direct-art-001"))
+    assert k == "ok"
+    rows_ = {r[0]: r for r in owner_sql.execute("SELECT action, params_digest, detail, agent_id, tenant_id, gateway FROM hq.audit_events"
+                                                  " WHERE action IN ('note.put', 'artifact.put')").fetchall()}
+    assert rows_["note.put"][1:2] == (sha("body"),) and rows_["note.put"][3:] == ("mizan", "alpha", "TD-A") and "body" not in str(rows_["note.put"][2])
+    assert rows_["artifact.put"][1] == sha("abc") and rows_["artifact.put"][2]["filename"] == "d.txt" and "abc" not in str(rows_["artifact.put"][2]["bytes"])
+    # an idempotent replay through the definer writes no second event
+    assert call(d, "mizan", NOTE_SQL, ("alpha", t["task_id"], "direct", "body", sha("body"), "direct-note-01")) == ("ok", nid)
+    assert len(audit_rows(owner_sql, "note.put")) == 1
+    # out-of-scope inputs straight at the definer: another task / tenant / unbound agent / wrong digest / oversize
+    other, _ = task_session(hq, "mimar")
+    assert call(d, "mizan", NOTE_SQL, ("alpha", other["task_id"], "x", "y", sha("y"), "direct-note-02"))[0] == "err"           # mimar's task
+    assert call(d, "mizan", NOTE_SQL, ("beta", t["task_id"], "x", "y", sha("y"), "direct-note-03"))[0] == "err"               # wrong tenant
+    assert call(d, "mizan", NOTE_SQL, ("alpha", t["task_id"], "x", "y", "0" * 64, "direct-note-04")) == ("err", "HQ422")      # digest mismatch
+    assert call(d, "mizan", NOTE_SQL, ("alpha", t["task_id"], "x", "y" * 16385, sha("y" * 16385), "direct-note-05")) == ("err", "HQ413")
+    assert call(d, "miyar", NOTE_SQL, ("alpha", t["task_id"], "x", "y", sha("y"), "direct-note-06"))[0] == "err"              # an overseer, not bound
+    assert call(d, "main", NOTE_SQL, ("alpha", t["task_id"], "x", "y", sha("y"), "direct-note-07"))[0] == "err"
+    assert count(owner_sql, "notes") == 1
+
+
+def test_a_failing_approval_leaves_no_effective_grant(hq, owner_sql):
+    """Review M: decide_request is ONE transaction: grant + request update + audit."""
+    seed(hq)
+    _, key = task_session(hq)
+    rid = ok(gr(hq, "mizan", key))["request"]["request_id"]
+    owner_sql.execute("ALTER TABLE hq.grant_requests ADD CONSTRAINT zz_block CHECK (status <> 'approved') NOT VALID")
+    try:
+        r = hq.owner(f"{P}/grants/requests/decide", {"request_id": rid, "decision": "approve"})
+        assert r.status_code == 409 and code(r) == "constraint_violation"
+        assert count(owner_sql, "grants") == 0 and owner_sql.execute("SELECT status FROM hq.grant_requests").fetchone()[0] == "pending"
+        assert audit_rows(owner_sql, "grant_request.decide") == [] and audit_rows(owner_sql, "grant.issue") == []
+    finally:
+        owner_sql.execute("ALTER TABLE hq.grant_requests DROP CONSTRAINT zz_block")
+    ok(hq.owner(f"{P}/grants/requests/decide", {"request_id": rid, "decision": "approve"}))
+    assert count(owner_sql, "grants") == 1
+
+
+# ── refusals are attributed to the BOUND tenant (review M) ───────────────────────────────────────────────────────────────
+def test_refusals_never_carry_a_tenant_the_caller_typed(hq, owner_sql):
+    seed(hq)
+    _, key = task_session(hq)
+    ok(hq.owner(f"{P}/tenants", {"tenant_id": "victim-co", "display_name": "Victim"}))
+    bodies = set()
+    for typed in ("victim-co", "no-such-tenant", "beta"):
+        for path in ("/notes/list", "/artifacts/list", "/artifacts/get", "/grants/requests/list"):
+            body = {"session_key": key, "tenant_id": typed, **({"filename": "x.md"} if path == "/artifacts/get" else {})}
+            r = hq.agent("mizan", f"{P}{path}", body, auto_session=False)
+            assert r.status_code in (403, 409), (path, typed)
+            bodies.add((path, r.content if typed != "beta" else None))
+    for path in ("/notes/list", "/artifacts/list", "/artifacts/get", "/grants/requests/list"):               # byte-identical: real and invented names
+        got = {b for p_, b in bodies if p_ == path and b is not None}
+        assert len(got) == 1, path
+    tenants = {r[0] for r in owner_sql.execute("SELECT DISTINCT tenant_id FROM hq.audit_events WHERE action LIKE 'refused.%'").fetchall()}
+    assert tenants <= {"alpha", None}                                                                      # never victim-co / beta / a made-up id
+    # the same through the shared scope resolver of the pre-existing routes
+    r = hq.agent("mizan", f"{P}/tasks/get", {"session_key": key, "tenant_id": "victim-co"}, auto_session=False)
+    assert code(r) == "tenant_not_bound"
+    assert {r[0] for r in owner_sql.execute("SELECT DISTINCT tenant_id FROM hq.audit_events WHERE action LIKE 'refused.%'").fetchall()} <= {"alpha", None}
+
+
+# ── quotas and concurrency (review M / L) ────────────────────────────────────────────────────────────────────────────────
+def test_note_quota_counts_only_the_served_window_and_never_locks_the_tenant_out(hq, owner_sql):
+    seed(hq)
+    t, key = task_session(hq)
+    owner_sql.execute("UPDATE hq.limits SET value = 3 WHERE name = 'notes_per_tenant_gateway_max'")
+    owner_sql.execute("SET session_replication_role = replica")
+    for i in range(5):                                                                                       # five OLD notes (> 90 days): outside the window
+        owner_sql.execute("INSERT INTO hq.notes (tenant_id, task_id, agent_id, gateway, title, content, size_bytes, sha256, idempotency_key, created_at)"
+                          " VALUES ('alpha', %s, 'mizan', 'TD-A', 'old', 'old', 3, %s, %s, now() - interval '120 days')",
+                          (t["task_id"], sha("old"), f"old-note-{i:04d}"))
+    owner_sql.execute("SET session_replication_role = origin")
+    for i in range(3):
+        ok(put_note(hq, "mizan", key, content=f"fresh {i}"))
+    r = put_note(hq, "mizan", key, content="one too many")
+    assert (r.status_code, code(r)) == (413, "quota_exhausted")
+    owner_sql.execute("SET session_replication_role = replica")                                              # the window moves: the old ones never counted,
+    owner_sql.execute("UPDATE hq.notes SET created_at = now() - interval '100 days' WHERE content = 'fresh 0'")   # ... and an aged-out one frees a slot
+    owner_sql.execute("SET session_replication_role = origin")
+    ok(put_note(hq, "mizan", key, content="served again"))
+
+
+def test_one_agent_cannot_use_up_the_tenant_note_quota(hq, owner_sql):
+    seed(hq)
+    _, k1 = task_session(hq, "mizan")
+    _, k2 = task_session(hq, "mimar")
+    owner_sql.execute("UPDATE hq.limits SET value = 2 WHERE name = 'notes_per_agent_tenant_max'")
+    ok(put_note(hq, "mizan", k1, content="a1"))
+    ok(put_note(hq, "mizan", k1, content="a2"))
+    assert code(put_note(hq, "mizan", k1, content="a3")) == "quota_exhausted"
+    ok(put_note(hq, "mimar", k2, content="b1"))                                                              # the other agent still can
+
+
+def test_note_quota_is_exact_under_concurrent_agents(hq, hq_db, owner_sql):
+    seed(hq)
+    t1, _ = task_session(hq, "mizan")
+    t2, _ = task_session(hq, "mimar")
+    owner_sql.execute("UPDATE hq.limits SET value = 3 WHERE name = 'notes_per_tenant_gateway_max'")
+    jobs = [("mizan", t1["task_id"], i) for i in range(5)] + [("mimar", t2["task_id"], i) for i in range(5)]
+    with ThreadPoolExecutor(10) as ex:
+        res = list(ex.map(lambda j: call(hq_db.runtime_dsn, j[0], NOTE_SQL, ("alpha", j[1], "t", f"c{j[0]}{j[2]}", sha(f"c{j[0]}{j[2]}"),
+                                                                              f"conc-{j[0]}-{j[2]:04d}")), jobs))
+    assert [k for k, _ in res].count("ok") == 3 and {v for k, v in res if k == "err"} == {"HQ413"}
+    assert count(owner_sql, "notes") == 3
+
+
+def test_task_artifact_bytes_quota_is_exact_under_concurrency(hq, hq_db, owner_sql):
+    seed(hq)
+    t, _ = task_session(hq)
+    owner_sql.execute("UPDATE hq.limits SET value = 600000 WHERE name = 'artifact_task_bytes_max'")
+    owner_sql.execute("UPDATE hq.limits SET value = 1000 WHERE name = 'artifact_puts_per_agent_per_hour'")
+    bodies = [chr(97 + i) * 262144 for i in range(6)]
+    with ThreadPoolExecutor(6) as ex:
+        res = list(ex.map(lambda i: call(hq_db.runtime_dsn, "mizan", ART_SQL, ("alpha", t["task_id"], f"f{i}.txt", "text/plain", bodies[i], sha(bodies[i]),
+                                                                              f"conc-art-{i:04d}")), range(6)))
+    assert [k for k, _ in res].count("ok") == 2 and {v for k, v in res if k == "err"} == {"HQ413"}              # 2 x 262144 <= 600000 < 3 x
+    assert owner_sql.execute("SELECT sum(size_bytes) FROM hq.artifacts").fetchone()[0] == 524288
+
+
+def test_a_write_in_flight_holds_the_binding_so_an_unbind_waits(hq, hq_db, owner_sql):
+    """Review L (TOCTOU on the binding): the write definers lock the binding / task rows FOR SHARE until commit."""
+    seed(hq)
+    t, key = task_session(hq)
+    bid = ok(hq.agent("mizan", f"{P}/sessions/binding", {"agent_id": "mizan", "session_key": key}, auto_session=False))["binding_id"]
+    done: dict[str, float] = {}
+
+    def unbinder():
+        with as_principal(hq_db.runtime_dsn, OWNER) as c:
+            c.execute("SELECT hq.unbind_session(%s)", (bid,))
+        done["unbound"] = time.monotonic()
+
+    from app.hq.db import hq_transaction
+    a = psycopg.connect(hq_db.runtime_dsn, autocommit=True)
+    try:
+        with hq_transaction(a, agent_principal("mizan")):
+            a.execute(NOTE_SQL, ("alpha", t["task_id"], "inflight", "body", sha("body"), "inflight-0001")).fetchone()
+            th = threading.Thread(target=unbinder)
+            th.start()
+            time.sleep(0.8)
+            assert "unbound" not in done and th.is_alive()                                                    # blocked behind the write
+            done["write_committed"] = time.monotonic()
+        th.join(10)
+    finally:
+        a.close()
+    assert done["unbound"] > done["write_committed"] and count(owner_sql, "notes") == 1
+    assert call(hq_db.runtime_dsn, "mizan", NOTE_SQL, ("alpha", t["task_id"], "late", "b", sha("b"), "inflight-0002"))[0] == "err"   # now unbound
+
+
+def test_grant_requests_have_a_per_tenant_limit(hq, owner_sql):
+    seed(hq, access={("mizan", "alpha"): "write", ("mizan", "beta"): "write", ("main", "alpha"): "write", ("main", "beta"): "write"})
+    _, ka = task_session(hq, "mizan", "alpha")
+    _, kb = task_session(hq, "mizan", "beta")
+    owner_sql.execute("UPDATE hq.limits SET value = 2 WHERE name = 'grant_requests_per_agent_tenant_per_hour'")
+    ok(gr(hq, "mizan", ka, idem="tenant-lim-0001"))
+    ok(gr(hq, "mizan", ka, idem="tenant-lim-0002"))
+    assert code(gr(hq, "mizan", ka, idem="tenant-lim-0003")) == "grant_request_rate_limited"
+    ok(gr(hq, "mizan", kb, idem="tenant-lim-0004"))                                                          # one noisy tenant does not use up the others
