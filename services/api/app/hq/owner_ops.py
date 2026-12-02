@@ -392,6 +392,8 @@ def kill_switch_drill(client, agent: str, out: Out, *, tenant: str = "basht-inte
     head = audit_head(client)
     task_id: str | None = None
     switched_on = False
+    cancelled = False          # the drill task's cancellation was ACCEPTED by the control plane
+    delegate_key: str | None = None   # set once the delegation is SENT (its answer may be lost)
 
     def preflight() -> set[str]:
         return set(r.read("POST", "/preflight", {"agent_id": agent, "tenant_id": tenant}).get("reasons") or [])
@@ -420,8 +422,9 @@ def kill_switch_drill(client, agent: str, out: Out, *, tenant: str = "basht-inte
         if "kill_switch_agent" not in on:          # never delegate a drill task the gate would not hold
             raise OpsError("the kill switch did not take effect", 3)
         stamp = time.strftime("%Y%m%d%H%M%S", time.gmtime(now()))
+        delegate_key = f"pilot-drill-{agent}-{stamp}"
         d = r.write("/tasks/delegate", {
-            "tenant_id": tenant, "assignee": agent, "idempotency_key": f"pilot-drill-{agent}-{stamp}",
+            "tenant_id": tenant, "assignee": agent, "idempotency_key": delegate_key,
             "title": f"تدريب إيقاف — لا تعمل على هذه المهمة (kill-switch drill {stamp})",
             "brief": "Kill-switch drill by the owner. Do nothing: this task is cancelled before the switch is cleared."}, "drill.delegate")
         task_id = str(d["task"]["task_id"])
@@ -440,6 +443,7 @@ def kill_switch_drill(client, agent: str, out: Out, *, tenant: str = "basht-inte
                                                                  "dispatcher holds the drill task the same way)"}))
         r.write("/tasks/transition", {"tenant_id": tenant, "task_id": task_id, "to_state": "cancelled", "note": "kill-switch drill"},
                 "drill.cancel")
+        cancelled = True
         r.write("/kill-switch", {"scope": scope, "active": False, "reason": "pilot kill-switch drill done"}, "kill_switch.off")
         switched_on = False
         off = preflight()
@@ -449,22 +453,44 @@ def kill_switch_drill(client, agent: str, out: Out, *, tenant: str = "basht-inte
             r.check("drill task never woken (its dispatch is cancelled)", res is not None and res["status"] == "cancelled", res)
         task = r.read("POST", "/tasks/get", {"tenant_id": tenant, "task_id": task_id})
         r.check("drill task state = cancelled", task.get("state") == "cancelled")
-    except (OpsError, KeyError, TypeError, ValueError) as e:
-        detail = {"error": str(e), **e.extra} if isinstance(e, OpsError) else {"error": "unexpected answer shape",
-                                                                                "type": type(e).__name__}
+    except (OpsError, KeyError, TypeError, ValueError, OSError) as e:   # OSError covers URLError, timeouts, resets
+        if isinstance(e, OpsError):
+            detail = {"error": str(e), **e.extra}
+        elif isinstance(e, OSError):
+            detail = {"error": "unreachable_or_unreadable", "type": type(e).__name__}
+        else:
+            detail = {"error": "unexpected answer shape", "type": type(e).__name__}
         r.check("drill", False, detail)
-        if task_id is not None:
-            try:  # best effort: a drill task must never wake once someone clears the switch
-                client.call("POST", "/tasks/transition", {"tenant_id": tenant, "task_id": task_id, "to_state": "cancelled",
-                                                          "note": "kill-switch drill aborted"})
-            except Exception:  # noqa: BLE001
-                pass
+    finally:
+        # Whatever stopped the drill (a refusal, a bad answer, a transport failure, or anything unexpected that propagates), a
+        # drill task that exists and was not cancelled is cancelled now, best effort: it must never wake once someone clears the
+        # kill switch. The switch itself is never cleared here (fail-safe) and its state is reported.
+        if task_id is not None and not cancelled:
+            try:
+                status, data = client.call("POST", "/tasks/transition", {"tenant_id": tenant, "task_id": task_id,
+                                                                         "to_state": "cancelled", "note": "kill-switch drill aborted"})
+                aborted = {"status": status, **({} if status == 200 else {"code": _detail_code(data) if isinstance(data, dict) else None})}
+            except Exception as exc:  # noqa: BLE001 - its own transport failure is tolerated and reported
+                status, aborted = None, {"error": "unreachable_or_unreadable", "type": type(exc).__name__}
+            r.check("drill task cancelled after the abort", status == 200, {"task_id": task_id, **aborted})
+            if status != 200:
+                out(json.dumps({"note": f"the drill task {task_id} is NOT confirmed cancelled (its dispatch may be pending): cancel it BEFORE "
+                                        f"clearing any kill switch, with: post /tasks/transition '{{\"tenant_id\":\"{tenant}\","
+                                        f"\"task_id\":\"{task_id}\",\"to_state\":\"cancelled\"}}'"}))
+        elif task_id is None and delegate_key is not None:
+            out(json.dumps({"note": f"the drill delegation (idempotency_key {delegate_key}) was sent but its answer was lost: it may "
+                                    f"exist. Find it with: post /tasks/list '{{}}' and cancel it BEFORE clearing the kill switch",
+                            "drill_delegation_unknown": delegate_key}))
         if switched_on:
             out(json.dumps({"note": f"the kill switch {scope} is LEFT ON (fail-safe). Clear it with: post /kill-switch "
-                                    f"'{{\"scope\":\"{scope}\",\"active\":false}}'"}))
+                                    f"'{{\"scope\":\"{scope}\",\"active\":false}}'", "kill_switch_left_on": scope}))
     ok = bool(r.checks) and all(c[1] for c in r.checks)
+    try:
+        events = audit_since(client, head)
+    except (OSError, KeyError, TypeError, ValueError):
+        events = None
     out(json.dumps({"ok": ok, "passed": sum(c[1] for c in r.checks), "failed": sum(not c[1] for c in r.checks),
-                    "audit_events": audit_since(client, head)}, default=str))
+                    "audit_events": events, **({"kill_switch_left_on": scope} if switched_on else {})}, default=str))
     return 0 if ok else 3
 
 

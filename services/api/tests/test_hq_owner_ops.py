@@ -337,3 +337,89 @@ def test_import_checks_every_file_before_sending_the_first(monkeypatch, tmp_path
     (tmp_path / "big.json").write_bytes(b" " * (owner_call.MAX_BATCH_BYTES + 1))
     assert owner_call.main(["import-knowledge", str(tmp_path / "big.json")], send=lambda *a: sent.append(a), out=out.append) == 2
     assert sent == [] and "batch_too_large" in out[-1]
+
+
+# ── kill-switch drill: transport failures at every step (Codex P2 on 1d9e541) ─────────────────────────────────────────────
+def _flaky(hq, fail_at: int, *, persist: bool = False, deliver: bool = False):
+    """Call number `fail_at` (1-based) raises URLError; with `persist` every later call too (the network is gone); with `deliver`
+    the failing request first reaches the control plane (the answer is lost, as on a timeout)."""
+    import urllib.error
+
+    inner, n = _sender(hq), [0]
+
+    def send(method, url, headers, body):
+        n[0] += 1
+        if n[0] == fail_at or (persist and n[0] > fail_at):
+            if deliver and n[0] == fail_at:
+                inner(method, url, headers, body)
+            raise urllib.error.URLError("simulated transport failure")
+        return inner(method, url, headers, body)
+    return send, n
+
+
+def _drill_state(owner_sql):
+    switch = owner_sql.execute("SELECT active FROM hq.kill_switch WHERE scope = 'agent:ibdaa'").fetchone()
+    # a task that is not cancelled is "live" (its pending dispatch could wake it once the switch is cleared); the dispatch row of a
+    # cancelled task may stay `pending` until the next sweep, which then marks it cancelled without waking anyone
+    live = owner_sql.execute("SELECT count(*) FROM hq.tasks WHERE assignee = 'ibdaa' AND state <> 'cancelled'").fetchone()[0]
+    return (switch[0] if switch else False), live
+
+
+def _drill(hq, send):
+    out: list[str] = []
+    rc = owner_call.main(["kill-switch-drill", "ibdaa"], send=send, out=out.append)
+    return rc, [json.loads(x) for x in out]
+
+
+def test_kill_switch_drill_counts_its_calls(hq, monkeypatch, tmp_path):
+    _env(monkeypatch)
+    assert _run(hq, ["pilot-bootstrap", _plan(tmp_path)])[0] == 0
+    send, n = _flaky(hq, 10_000)
+    assert _drill(hq, send)[0] == 0
+    assert n[0] == 14            # audit head, 2 preflights, switch on, delegate, list, sweep, cancel, switch off, preflight, list,
+    #                              sweep, get, audit list: the parametrisation below fails each one
+
+
+@pytest.mark.parametrize("fail_at", range(1, 15))
+def test_kill_switch_drill_never_abandons_a_live_drill_task_on_one_transport_failure(hq, monkeypatch, owner_sql, tmp_path, fail_at):
+    _env(monkeypatch)
+    assert _run(hq, ["pilot-bootstrap", _plan(tmp_path)])[0] == 0
+    send, _ = _flaky(hq, fail_at)
+    rc, out = _drill(hq, send)
+    switch_on, live = _drill_state(owner_sql)
+    assert live == 0, (fail_at, out)                       # the drill task is cancelled (or was never created)
+    if fail_at == 14:                                      # only the closing audit read failed: the drill itself passed
+        assert rc == 0 and out[-1]["audit_events"] is None
+        return
+    assert rc == 3 and out[-1]["ok"] is False, (fail_at, out)
+    # the switch is cleared only by the drill's own successful step; otherwise it is LEFT ON and that is reported
+    assert switch_on == ("kill_switch_left_on" in out[-1]), (fail_at, out)
+    if switch_on:
+        assert any("LEFT ON" in x.get("note", "") for x in out)
+
+
+@pytest.mark.parametrize("fail_at", [6, 7, 8])
+def test_kill_switch_drill_reports_when_the_network_is_gone(hq, monkeypatch, owner_sql, tmp_path, fail_at):
+    """From the first post-delegation call on, nothing gets through: the cancel attempt fails too, so the task is still live, but
+    the kill switch stays on (it cannot wake) and the output says exactly what to cancel before clearing it."""
+    _env(monkeypatch)
+    assert _run(hq, ["pilot-bootstrap", _plan(tmp_path)])[0] == 0
+    send, _ = _flaky(hq, fail_at, persist=True)
+    rc, out = _drill(hq, send)
+    switch_on, live = _drill_state(owner_sql)
+    assert rc == 3 and switch_on is True and live == 1 and out[-1]["kill_switch_left_on"] == "agent:ibdaa"
+    checks = {x["check"]: x for x in out if "check" in x}
+    assert checks["drill task cancelled after the abort"]["result"] == "FAIL"
+    assert checks["drill task cancelled after the abort"]["detail"]["error"] == "unreachable_or_unreadable"
+    assert any("NOT confirmed cancelled" in x.get("note", "") for x in out)
+
+
+def test_kill_switch_drill_reports_a_delegation_whose_answer_was_lost(hq, monkeypatch, owner_sql, tmp_path):
+    _env(monkeypatch)
+    assert _run(hq, ["pilot-bootstrap", _plan(tmp_path)])[0] == 0
+    send, _ = _flaky(hq, 5, deliver=True)                  # the delegation is created, its answer never arrives
+    rc, out = _drill(hq, send)
+    switch_on, live = _drill_state(owner_sql)
+    assert rc == 3 and switch_on is True and live == 1     # held by the switch, which is never cleared in this case
+    assert any(x.get("drill_delegation_unknown", "").startswith("pilot-drill-ibdaa-") for x in out)
+    assert out[-1]["kill_switch_left_on"] == "agent:ibdaa"
