@@ -231,6 +231,12 @@ describe("files/list · files/delete · files/<id>", () => {
       { id: "nope", name: "x", kind: "pdf", size: 1, created_at: NOW },
       { id: FID2, name: "جدول.xlsx", kind: "xlsx", size: 99, direction: "out", thread: null, created_at: NOW - 5, available: false, path: "/data/secret" },
     ], next: "c1" });
+    // Codex P2: the chosen sort is relayed (the API sorts the whole library); an unknown one is refused, "new" is the default and not sent
+    await post("files/list", { sort: "size", limit: 10 });
+    expect(calls.at(-1)).toMatchObject({ path: "/internal/v1/basht/files/list", body: { sort: "size", limit: 10 } });
+    await post("files/list", { sort: "new" });
+    expect((calls.at(-1) as { body: Record<string, unknown> }).body.sort).toBeUndefined();
+    expect((await post("files/list", { sort: "random" })).status).toBe(400);
     const r = await post("files/list", { q: "  عقد  ", direction: "in", kind: "pdf", limit: 20, before: "c0" });
     expect(calls.at(-1)).toMatchObject({ path: "/internal/v1/basht/files/list", body: { q: "عقد", direction: "in", kind: "pdf", limit: 20, before: "c0" }, account: ACCOUNT });
     const j = await r.json();

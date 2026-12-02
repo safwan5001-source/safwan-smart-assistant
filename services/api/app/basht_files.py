@@ -981,6 +981,8 @@ class ListBody(BaseModel):
     q: str | None = Field(None, min_length=1, max_length=200)
     thread: str | None = Field(None, min_length=1, max_length=40)
     before: str | None = Field(None, max_length=200)
+    # the order of the whole library (not of one loaded page): newest (default), oldest, name (folded like the search), size (largest first)
+    sort: Literal["new", "old", "name", "size"] = "new"
     limit: int = Field(30, ge=1, le=LIST_LIMIT)
 
 
@@ -988,15 +990,18 @@ class IdBody(BaseModel):
     id: str = Field(min_length=1, max_length=40)
 
 
-def _cursor_out(f: FileRow) -> str:
-    raw = json.dumps({"t": f.created_at.isoformat(), "i": str(f.id)}, separators=(",", ":")).encode()
+def _cursor_out(f: FileRow, sort: str = "new") -> str:
+    raw = json.dumps({"t": f.created_at.isoformat(), "i": str(f.id), "s": sort}, separators=(",", ":")).encode()
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
 
 
-def _cursor_in(v: str) -> tuple[datetime, UUID]:
+def _cursor_in(v: str, sort: str = "new") -> tuple[datetime, UUID]:
+    """The keyset position after the last row of a page. A cursor belongs to the sort it was made under (a cursor of another order is refused)."""
     try:
         j = json.loads(base64.urlsafe_b64decode(v + "=" * (-len(v) % 4)))
         if not isinstance(j, dict) or not isinstance(j.get("t"), str) or not isinstance(j.get("i"), str):
+            raise ValueError
+        if j.get("s", "new") != sort:
             raise ValueError
         at = datetime.fromisoformat(j["t"])
         if at.tzinfo is None:
@@ -1004,6 +1009,15 @@ def _cursor_in(v: str) -> tuple[datetime, UUID]:
         return at, UUID(j["i"])
     except (ValueError, TypeError, binascii.Error):
         raise _no(400, "bad_request", reason="bad_cursor") from None
+
+
+# ORDER BY and the keyset condition of each sort (the rows after the cursor row, by id, so a name/size key never travels in the cursor)
+_SORTS = {
+    "new": ("f.created_at DESC, f.id DESC", "(f.created_at, f.id) < (%s, %s)"),
+    "old": ("f.created_at ASC, f.id ASC", "(f.created_at, f.id) > (%s, %s)"),
+    "size": ("f.size DESC, f.id DESC", "(f.size, f.id) < (SELECT s.size, s.id FROM basht_files s WHERE s.id = %s)"),
+    "name": (f"{NAME_NORM_SQL} ASC, f.id ASC", f"({NAME_NORM_SQL}, f.id) > (SELECT {NAME_NORM_SQL.replace('f.', 's.')}, s.id FROM basht_files s WHERE s.id = %s)"),
+}
 
 
 def _parse_id(v: str) -> UUID:
@@ -1017,7 +1031,7 @@ def list_files(body: ListBody, settings: Settings = Depends(get_settings), call:
     """The owner's library (database only: works while the engine is down), newest first, deleted files never listed. Filters:
     direction, kind or kinds (<= 8 of the closed list), thread (a tid of the owner's own), q (the name, with the Arabic variants of search). Keyset cursor `before`."""
     account = bt._account(call)  # noqa: SLF001
-    after = _cursor_in(body.before) if body.before else None
+    after = _cursor_in(body.before, body.sort) if body.before else None
     tid = bt.parse_tid(body.thread) if body.thread else None
     q = arabic_query.clean(body.q) if body.q else None
     if body.q is not None and not q:
@@ -1035,9 +1049,10 @@ def list_files(body: ListBody, settings: Settings = Depends(get_settings), call:
     if q:
         where.append(f"{NAME_NORM_SQL} ILIKE ANY(%s)")
         args.append(name_patterns(q) or ["%"])
+    order_by, after_sql = _SORTS[body.sort]
     if after:
-        where.append("(f.created_at, f.id) < (%s, %s)")
-        args += [after[0], after[1]]
+        where.append(after_sql)
+        args += [after[0], after[1]] if body.sort in ("new", "old") else [after[1]]
     with bt._db(settings) as conn, bt._scoped(conn, account):  # noqa: SLF001
         if tid is not None:
             t = bt.find_thread(conn, account, tid, settings)
@@ -1047,7 +1062,7 @@ def list_files(body: ListBody, settings: Settings = Depends(get_settings), call:
             args.append(t.id)
         rows = conn.execute(f"SELECT {_COLS}, t.legacy, t.hidden_at IS NULL FROM basht_files f LEFT JOIN basht_threads t "
                             "ON t.account_id = f.account_id AND t.id = f.thread_id "
-                            f"WHERE {' AND '.join(where)} ORDER BY f.created_at DESC, f.id DESC LIMIT %s", (*args, body.limit + 1)).fetchall()
+                            f"WHERE {' AND '.join(where)} ORDER BY {order_by} LIMIT %s", (*args, body.limit + 1)).fetchall()
         now = conn.execute("SELECT now()").fetchone()[0]
         used = conn.execute("SELECT COALESCE(sum(size), 0) FROM basht_files WHERE direction = 'in' AND created_at > now() - interval '24 hours'"
                             ).fetchone()[0] if after is None else None
@@ -1058,7 +1073,7 @@ def list_files(body: ListBody, settings: Settings = Depends(get_settings), call:
         f = _file(r)
         v = file_view(f, now, _tid(f, r[16], r[17]))
         items.append({k: v[k] for k in ("id", "name", "kind", "mime", "size", "direction", "thread", "createdAt", "available", "state", "extract")})
-    out: dict[str, Any] = {"items": items, "next": _cursor_out(_file(rows[-1])) if more and rows else None}
+    out: dict[str, Any] = {"items": items, "next": _cursor_out(_file(rows[-1]), body.sort) if more and rows else None}
     if used is not None:
         out["quota"] = {"used_bytes": int(used), "daily_bytes": DAILY_BYTES}
     _audit("list", status="ok", count=len(items))

@@ -13,10 +13,10 @@ async function post<T>(path: string, body: unknown, signal?: AbortSignal): Promi
   if (!res.ok) throw new FilesError(typeof (j as { error?: unknown })?.error === "string" ? (j as { error: string }).error : "unavailable", res.status);
   return j as T;
 }
-export type ListQuery = { q?: string; direction?: Direction; kind?: FileKind; kinds?: FileKind[]; before?: string | null; limit?: number };
+export type ListQuery = { q?: string; direction?: Direction; kind?: FileKind; kinds?: FileKind[]; before?: string | null; limit?: number; sort?: "new" | "old" | "name" | "size" };
 export async function listLibrary(query: ListQuery, signal?: AbortSignal): Promise<{ items: LibraryFile[]; next: string | null; quota?: UploadQuota }> {
   const body = { limit: query.limit ?? 30, ...(query.q ? { q: query.q } : {}), ...(query.direction ? { direction: query.direction } : {}), ...(query.kind ? { kind: query.kind } : {}), ...(query.kinds?.length ? { kinds: query.kinds } : {}),
-    ...(query.before ? { before: query.before } : {}) };
+    ...(query.sort && query.sort !== "new" ? { sort: query.sort } : {}), ...(query.before ? { before: query.before } : {}) };
   return parseLibraryPage(await post("list", body, signal));
 }
 export const deleteLibraryFile = async (id: string): Promise<void> => { await post("delete", { id }); };

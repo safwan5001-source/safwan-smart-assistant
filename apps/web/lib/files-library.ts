@@ -18,13 +18,10 @@ export const nameMatches = (name: string, q: string): boolean => {
   // each word also by its stems (الفاتورة -> فاتورة): the server expands the query the same way (Codex P2)
   return t.split(/\s+/).every((w) => termForms(w).some((f) => n.includes(f)));
 };
-export function viewLibrary(items: LibraryFile[], o: { group: GroupChip; q: string; sort: SortKey }): LibraryFile[] {
-  const out = items.filter((f) => (o.group === "all" || KIND_GROUP[f.kind] === o.group) && nameMatches(f.name, o.q));
-  const by: Record<SortKey, (a: LibraryFile, b: LibraryFile) => number> = {
-    new: (a, b) => b.createdAt - a.createdAt, old: (a, b) => a.createdAt - b.createdAt,
-    name: (a, b) => a.name.localeCompare(b.name, "ar"), size: (a, b) => b.size - a.size,
-  };
-  return [...out].sort(by[o.sort]);
+/** The rows of the library as shown: filtered by group and (while typing) by name. The ORDER is the server's (it sorts the whole library
+ *  and pages in that order); re-sorting the loaded page here would only reorder a part of it (Codex P2). */
+export function viewLibrary(items: LibraryFile[], o: { group: GroupChip; q: string }): LibraryFile[] {
+  return items.filter((f) => (o.group === "all" || KIND_GROUP[f.kind] === o.group) && nameMatches(f.name, o.q));
 }
 /** The meter against the library's soft limit: `warn` from 70%, `danger` from 85% (CONTRACT §5). */
 export function usageLevel(bytes: number, soft = LIBRARY_SOFT_BYTES): { pct: number; tone: "ok" | "warn" | "danger" } {

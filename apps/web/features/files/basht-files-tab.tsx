@@ -52,26 +52,26 @@ export default function BashtFilesTab({ usage, initialQuery }: { usage: FilesUsa
     moreCtl.current?.abort(); gen.current++; setMore(false);
     const c = new AbortController(); ctl.current = c;
     setLoad({ status: "loading" });
-    listLibrary({ q: asked || undefined, direction: dir === "all" ? undefined : dir, kind: kindParam(group), kinds: kindsParam(group) }, c.signal).then(
+    listLibrary({ q: asked || undefined, direction: dir === "all" ? undefined : dir, kind: kindParam(group), kinds: kindsParam(group), sort }, c.signal).then(
       (p) => { if (c.signal.aborted) return; setItems(p.items); setNext(p.next); if (p.quota) setQuota(p.quota); setLoad({ status: "ready" }); },
       (e: unknown) => { if (c.signal.aborted) return; setLoad({ status: "error", code: e instanceof FilesError ? e.code : "unavailable" }); });
     return () => c.abort();
-  }, [asked, dir, group, nonce]);
+  }, [asked, dir, group, sort, nonce]);
   const loadMore = useCallback(async () => {
     if (!next || more) return;
     setMore(true);
     const g = gen.current; const c = new AbortController(); moreCtl.current = c;
     try {
-      const p = await listLibrary({ q: asked || undefined, direction: dir === "all" ? undefined : dir, kind: kindParam(group), kinds: kindsParam(group), before: next }, c.signal);
+      const p = await listLibrary({ q: asked || undefined, direction: dir === "all" ? undefined : dir, kind: kindParam(group), kinds: kindsParam(group), sort, before: next }, c.signal);
       if (g !== gen.current || c.signal.aborted) return; // the filters changed meanwhile: this page belongs to another query
       setItems((old) => [...old, ...p.items.filter((x) => !old.some((o) => o.id === x.id))]); setNext(p.next);
     } catch { if (g === gen.current && !c.signal.aborted) toast("تعذّر تحميل المزيد.", "error"); } finally { if (g === gen.current) setMore(false); }
-  }, [next, more, asked, dir, group, toast]);
+  }, [next, more, asked, dir, group, sort, toast]);
 
   // the rows the server answered for THIS query are shown as they came (it expands the query: variants a local filter would drop);
   // while the owner is still typing, the rows already here are filtered locally for instant feedback
   const confirmed = load.status === "ready" && q.trim() === asked;
-  const shown = useMemo(() => viewLibrary(items, { group, q: confirmed ? "" : q, sort }), [items, group, q, sort, confirmed]);
+  const shown = useMemo(() => viewLibrary(items, { group, q: confirmed ? "" : q }), [items, group, q, confirmed]);
   const remove = async (f: LibraryFile) => {
     if (!(await confirm({ title: "حذف الملف من باشت؟", message: `سيُحذف «${f.name}» من الخادم نهائيًا. الرسائل التي أرسلته تبقى وتعرضه «غير متاح». نسخة «على جهازك» (إن حفظتها) لا تتأثر.`, confirmLabel: "حذف", tone: "danger" }))) return;
     setBusyId(f.id);

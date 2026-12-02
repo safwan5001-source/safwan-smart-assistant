@@ -389,12 +389,10 @@ describe("the «مع باشت» library view, the text preview", () => {
     expect(nameMatches("عقد.pdf", "فاتورة")).toBe(false);
     expect(nameMatches("x", "  ")).toBe(true);
   });
-  it("groups, sort, and which groups are asked of the server", () => {
+  it("groups filter the rows and keep the SERVER's order (the whole library is sorted by the API); and which groups are asked of the server", () => {
     const items = [f("ب.csv", "csv", 3, 10), f("أ.pdf", "pdf", 1, 30), f("ج.txt", "txt", 2, 20), f("د.xlsx", "xlsx", 4, 5)];
-    expect(viewLibrary(items, { group: "sheet", q: "", sort: "new" }).map((x) => x.name)).toEqual(["د.xlsx", "ب.csv"]);
-    expect(viewLibrary(items, { group: "all", q: "", sort: "old" }).map((x) => x.createdAt)).toEqual([1, 2, 3, 4]);
-    expect(viewLibrary(items, { group: "all", q: "", sort: "size" }).map((x) => x.size)).toEqual([30, 20, 10, 5]);
-    expect(viewLibrary(items, { group: "all", q: "", sort: "name" })[0].name).toBe("أ.pdf");
+    expect(viewLibrary(items, { group: "sheet", q: "" }).map((x) => x.name)).toEqual(["ب.csv", "د.xlsx"]);
+    expect(viewLibrary(items, { group: "all", q: "" }).map((x) => x.name)).toEqual(["ب.csv", "أ.pdf", "ج.txt", "د.xlsx"]);
     expect([kindParam("pdf"), kindParam("text"), kindParam("sheet"), kindParam("doc"), kindParam("slides"), kindParam("all")]).toEqual(["pdf", undefined, undefined, "docx", "pptx", undefined]);
   });
   it("usage meter: warn from 70%, danger from 85% of the 2 GB soft limit", () => {

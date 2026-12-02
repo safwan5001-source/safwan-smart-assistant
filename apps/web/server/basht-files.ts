@@ -259,6 +259,7 @@ export async function handleBashtFiles(req: Request, route: string, ctx: FilesCt
     if (d.q !== undefined) { const q = typeof d.q === "string" ? d.q.trim() : ""; if (q.length > 100) return err("bad_request", 400); if (q) body.q = q; }
     if (d.thread !== undefined) { if (typeof d.thread !== "string" || !TID.test(d.thread)) return err("bad_request", 400); body.thread = d.thread; }
     if (d.before !== undefined) { if (typeof d.before !== "string" || !LIST_CURSOR.test(d.before)) return err("bad_request", 400); body.before = d.before; }
+    if (d.sort !== undefined) { if (d.sort !== "new" && d.sort !== "old" && d.sort !== "name" && d.sort !== "size") return err("bad_request", 400); if (d.sort !== "new") body.sort = d.sort; }
     const limit = d.limit === undefined ? 30 : d.limit;
     if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > 50) return err("bad_request", 400);
     body.limit = limit;

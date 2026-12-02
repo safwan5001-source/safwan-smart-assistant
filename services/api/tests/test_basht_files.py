@@ -132,6 +132,11 @@ def test_a_body_that_is_not_what_was_signed_never_reaches_the_engine_whole(clien
     r = upload(client, PDF, sha=hashlib.sha256(PDF + b"other").hexdigest())  # the BFF signed other bytes (or they were changed on the way)
     # the signature itself is valid (it covers the declared hash): the mismatch is found at the end of the stream
     assert r.status_code == 400 and r.json()["detail"] == {"code": "bad_request", "reason": "digest_mismatch"}
+    # the fake engine records what it received in its own thread, which can finish a moment AFTER the API has answered: wait for it (bounded)
+    for _ in range(200):
+        if store.received:
+            break
+        time.sleep(0.01)
     assert store.received == [0]  # the only chunk was held back: the engine got nothing (and would discard a short body)
     assert pg_owner.execute("SELECT count(*) FROM basht_files").fetchone()[0] == 0
     # and a wrong signature is the plain 401 of every route
@@ -525,6 +530,35 @@ def test_search_types_messages_and_files_together_and_the_old_shape_without_type
     old = call(client, "/search", {"q": "مرحبا"}).json()
     assert old["results"] and all("type" not in x for x in old["results"])
     assert call(client, "/search", {"q": "x", "types": []}).status_code == 422
+
+
+def test_list_sorts_the_whole_library_and_pages_in_that_order(client, files_env, pg_owner):
+    """Codex P2: oldest / name / size order the WHOLE library (keyset pages), not just the newest page that was loaded."""
+    engine, store = files_env
+    names = ["جيم.txt", "ألف.txt", "باء.txt", "دال.txt", "Zed.txt"]
+    ids = [up(client, (b"x" * (10 * (i + 1))), n)["id"] for i, n in enumerate(names)]   # sizes 10..50, created in this order
+    L = lambda **b: call(client, "/internal/v1/basht/files/list", b).json()  # noqa: E731
+
+    def walk(sort):
+        got, before = [], None
+        for _ in range(6):
+            j = L(limit=2, sort=sort, **({"before": before} if before else {}))
+            got += [(x["id"], x["name"], x["size"]) for x in j["items"]]
+            before = j["next"]
+            if not before:
+                break
+        return got
+    assert [g[0] for g in walk("new")] == ids[::-1]
+    assert [g[0] for g in walk("old")] == ids
+    assert [g[2] for g in walk("size")] == [50, 40, 30, 20, 10]
+    by_name = [g[1] for g in walk("name")]
+    assert len(by_name) == 5 and len(set(by_name)) == 5, "every file exactly once"
+    assert by_name == [x["name"] for x in L(limit=50, sort="name")["items"]], "paging gives the order of one unpaged query (whatever the collation)"
+    # a cursor belongs to its sort
+    j = L(limit=2, sort="size")
+    r = call(client, "/internal/v1/basht/files/list", {"limit": 2, "sort": "old", "before": j["next"]})
+    assert r.status_code == 400 and r.json()["detail"]["reason"] == "bad_cursor"
+    assert call(client, "/internal/v1/basht/files/list", {"sort": "random"}).status_code == 422
 
 
 def test_list_filters_pages_and_never_shows_deleted(client, files_env, pg_owner):
