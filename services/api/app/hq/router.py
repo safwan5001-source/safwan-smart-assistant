@@ -1428,14 +1428,15 @@ def hq_oversight_read_grant_create(body: OversightReadGrantIn, _audited: None = 
         max_calls=body.max_calls, ttl_seconds=body.ttl_seconds, reason=body.reason))
 
 
-class OversightReadGrantListIn(_M):
+class OversightReadGrantListIn(_Bound):         # an overseer sends its session key (live audit-task binding); the owner does not
     grantee: Literal["miyar", "haseen"] | None = None
     active_only: bool = False
 
 
 @router.post("/oversight/read-grants/list")
 def hq_oversight_read_grant_list(body: OversightReadGrantListIn, _audited: None = Depends(_audit_td_a_attempt), p: Principal = Depends(_no_td_a)) -> dict:
-    return {"grants": _run(p, lambda c, pp: oversight_read_mod.list_grants(c, pp, grantee=body.grantee, active_only=body.active_only))}
+    return {"grants": _run(p, lambda c, pp: oversight_read_mod.list_grants(c, pp, grantee=body.grantee, active_only=body.active_only,
+                                                                                          session_key=body.session_key))}
 
 
 class OversightReadGrantRevokeIn(_M):
@@ -1448,7 +1449,7 @@ def hq_oversight_read_grant_revoke(body: OversightReadGrantRevokeIn, _audited: N
     return _run(p, lambda c, pp: oversight_read_mod.revoke_grant(c, pp, grant_id=body.grant_id, reason=body.reason))
 
 
-class OversightReadIn(_M):
+class OversightReadIn(_Bound):                  # session_key: the overseer's LIVE binding to an audit task (owner decision 2026-12-02)
     grant_id: UUID
     tenant_ids: list[TenantId] | None = Field(default=None, min_length=1, max_length=10)     # a subset of the grant's; omitted = all of them
     event_classes: list[EventClass] | None = Field(default=None, min_length=1, max_length=20)
@@ -1460,7 +1461,7 @@ class OversightReadIn(_M):
 @router.post("/audit/oversight-read")
 def hq_oversight_read(body: OversightReadIn, _audited: None = Depends(_audit_td_a_attempt), p: Principal = Depends(_no_td_a)) -> dict:
     # TD-A: refused by _no_td_a after _audit_td_a_attempt wrote the evidence; the owner (no gateway) is refused inside _run (audited)
-    return _run(p, lambda c, pp: oversight_read_mod.read(c, pp, grant_id=body.grant_id, tenant_ids=body.tenant_ids,
+    return _run(p, lambda c, pp: oversight_read_mod.read(c, pp, session_key=body.session_key, grant_id=body.grant_id, tenant_ids=body.tenant_ids,
                                                          event_classes=list(body.event_classes) if body.event_classes else None,
                                                          limit=body.limit, before_seq=body.before_seq, include_detail=body.include_detail))
 
@@ -1475,3 +1476,9 @@ class DlpRefusalListIn(_M):
 def hq_dlp_refusal_list(body: DlpRefusalListIn, p: Principal = Depends(require_hq_principal)) -> dict:
     """OWNER only: which scan refused what, for whom (the agents themselves only ever see `content_refused`)."""
     return {"refusals": _run(p, lambda c, pp: cp_tools_mod.list_dlp_refusals(c, pp, agent_id=body.agent_id, kind=body.kind, limit=body.limit))}
+
+
+@router.post("/grants/vocabulary/list")
+def hq_grant_vocabulary_list(p: Principal = Depends(require_hq_principal)) -> dict:
+    """The operations an agent may ask for, with `caps_enforced` / `enabled` (only enabled ones can be requested or approved)."""
+    return {"operations": _run(p, lambda c, pp: cp_tools_mod.list_vocabulary(c, pp))}

@@ -19,7 +19,11 @@
 --   DROP FUNCTION IF EXISTS hq.dlp_gate();
 --   DROP FUNCTION IF EXISTS hq.dlp_refusal_record(text, text, text);
 --   DROP FUNCTION IF EXISTS hq.dlp_reference();
+--   DROP FUNCTION IF EXISTS hq.operation_enabled(text);
 --   DROP FUNCTION IF EXISTS hq.operation_grantable(text);
+--   DROP FUNCTION IF EXISTS hq.task_scope_visible(text, uuid);
+--   DROP FUNCTION IF EXISTS hq.task_related(text, uuid, uuid);
+--   DROP FUNCTION IF EXISTS hq.task_chain(text, uuid);
 --   DROP FUNCTION IF EXISTS hq.lock_live_binding(text, uuid);
 --   DROP FUNCTION IF EXISTS hq.has_live_binding(text, uuid);
 --   DROP FUNCTION IF EXISTS hq.is_gateway_agent();
@@ -81,23 +85,27 @@ AS $$
             FROM pg_catalog.unnest(p_ops) AS o)
 $$;
 
--- ── the grant vocabulary (review L: it was enforced only in Python) ────────────────────────────────────────────────────
+-- ── the grant vocabulary (review L: it was enforced only in Python; owner decision 2026-12-02: nothing is activated on caps that
+-- nothing enforces) ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 -- The operations an agent may ASK for: the plugin's risk-table tools that need an owner grant (plugins/basht-hq/lib/risk.mjs,
--- entries with grant: true), as exact names or `prefix*` patterns. `default_caps` are the caps an approval carries unless the owner
--- states others (the risk table itself has no numbers: these are the control plane's defaults, owner-reviewed; the CP stores them on
--- the grant, the broker enforces spend / call limits). Changing the vocabulary is a migration (or owner SQL): the runtime role has
--- SELECT only.
+-- entries with grant: true), as exact names or `prefix*` patterns, with the `default_caps` an approval would carry.
+-- `caps_enforced` says whether ANY executor enforces those caps today. The protection of every operation below depends on its caps
+-- (spend, call counts) and no broker enforces them yet, so every row is seeded FALSE and NONE is grantable: hq.grant_request_create
+-- refuses the request ('operation caps not enforced') and the owner's decide route refuses to issue the grant. The rows stay so that an
+-- operation can be switched on, by a migration (or owner SQL; the runtime role has SELECT only), once its executor enforces the caps:
+--   UPDATE hq.grantable_operations SET caps_enforced = true WHERE pattern = '<pattern>';
 CREATE TABLE hq.grantable_operations (
-  pattern      text PRIMARY KEY CHECK (pattern ~ '^[a-z][a-z0-9_.:-]{0,78}\*?$'),
-  description  text NOT NULL CHECK (length(btrim(description)) BETWEEN 1 AND 200),
-  default_caps jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(default_caps) = 'object' AND pg_column_size(default_caps) <= 512)
+  pattern       text PRIMARY KEY CHECK (pattern ~ '^[a-z][a-z0-9_.:-]{0,78}\*?$'),
+  description   text NOT NULL CHECK (length(btrim(description)) BETWEEN 1 AND 200),
+  default_caps  jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(default_caps) = 'object' AND pg_column_size(default_caps) <= 512),
+  caps_enforced boolean NOT NULL DEFAULT false
 );
-INSERT INTO hq.grantable_operations (pattern, description, default_caps) VALUES
-  ('broker__daftra_propose*',     'Daftra proposals (financial documents) through the broker',   '{"max_uses": 10}'),
-  ('broker__github_branch_create', 'Create a GitHub branch through the broker',                    '{"max_uses": 5}'),
-  ('broker__github_commit_files',  'Commit files to a GitHub branch through the broker',           '{"max_uses": 20}'),
-  ('broker__github_pr_open',       'Open a GitHub pull request through the broker',                '{"max_uses": 3}'),
-  ('broker__media_*',              'Paid media generation through the broker (cost class)',        '{"max_uses": 10, "max_usd": 5}')
+INSERT INTO hq.grantable_operations (pattern, description, default_caps, caps_enforced) VALUES
+  ('broker__daftra_propose*',     'Daftra proposals (financial documents) through the broker',   '{"max_uses": 10}', false),
+  ('broker__github_branch_create', 'Create a GitHub branch through the broker',                    '{"max_uses": 5}', false),
+  ('broker__github_commit_files',  'Commit files to a GitHub branch through the broker',           '{"max_uses": 20}', false),
+  ('broker__github_pr_open',       'Open a GitHub pull request through the broker',                '{"max_uses": 3}', false),
+  ('broker__media_*',              'Paid media generation through the broker (cost class)',        '{"max_uses": 10, "max_usd": 5}', false)
 ON CONFLICT (pattern) DO NOTHING;
 
 CREATE FUNCTION hq.operation_grantable(p_op text) RETURNS boolean
@@ -107,6 +115,51 @@ AS $$
     SELECT 1 FROM hq.grantable_operations g
      WHERE g.pattern = p_op
         OR (pg_catalog.right(g.pattern, 1) = '*' AND pg_catalog.left(p_op, pg_catalog.length(g.pattern) - 1) = pg_catalog.left(g.pattern, pg_catalog.length(g.pattern) - 1)))
+$$;
+
+-- in the vocabulary AND enabled (the caps of its row are enforced by an executor): the only operations an agent may request / an
+-- approval may issue
+CREATE FUNCTION hq.operation_enabled(p_op text) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $$
+  SELECT p_op ~ '^[a-z][a-z0-9_.:-]{0,78}$' AND EXISTS (
+    SELECT 1 FROM hq.grantable_operations g
+     WHERE g.caps_enforced AND (g.pattern = p_op
+        OR (pg_catalog.right(g.pattern, 1) = '*' AND pg_catalog.left(p_op, pg_catalog.length(g.pattern) - 1) = pg_catalog.left(g.pattern, pg_catalog.length(g.pattern) - 1))))
+$$;
+
+-- ── task trees: who may read what (owner decision 2026-12-02) ─────────────────────────────────────────────────────────────
+-- Notes and artifacts are shared by TASK SCOPE, not by tenant: a row is readable by the task that wrote it and by the tasks of the same
+-- parent / child CHAIN (its ancestors and descendants, never siblings or other trees) while the reader holds a live session binding to
+-- such a task; and by the owner. Same trust domain only (an overseer's audit tree never mixes with TD-A work).
+CREATE FUNCTION hq.task_chain(p_tenant text, p_task uuid) RETURNS uuid[]
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $$
+  WITH RECURSIVE up(task_id, parent_task_id, depth) AS (
+    SELECT t.task_id, t.parent_task_id, 1 FROM hq.tasks t WHERE t.tenant_id = p_tenant AND t.task_id = p_task
+    UNION ALL
+    SELECT t.task_id, t.parent_task_id, u.depth + 1 FROM hq.tasks t JOIN up u ON t.task_id = u.parent_task_id
+     WHERE t.tenant_id = p_tenant AND u.depth < 8)
+  SELECT coalesce(pg_catalog.array_agg(up.task_id), '{}'::uuid[]) FROM up
+$$;
+
+CREATE FUNCTION hq.task_related(p_tenant text, p_a uuid, p_b uuid) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $$
+  SELECT p_a = p_b OR p_b = ANY (hq.task_chain(p_tenant, p_a)) OR p_a = ANY (hq.task_chain(p_tenant, p_b))
+$$;
+
+-- the caller holds a LIVE binding (same rule as has_live_binding) to a task that is related to p_task
+CREATE FUNCTION hq.task_scope_visible(p_tenant text, p_task uuid) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $$
+  SELECT hq.is_gateway_agent() AND EXISTS (
+    SELECT 1 FROM hq.session_bindings b JOIN hq.tasks t ON t.tenant_id = b.tenant_id AND t.task_id = b.task_id
+     WHERE b.agent_id = hq.current_agent() AND b.gateway = hq.current_gateway() AND b.tenant_id = p_tenant
+       AND b.superseded_at IS NULL AND b.revoked_at IS NULL AND b.expires_at > pg_catalog.now()
+       AND t.state NOT IN ('done', 'failed', 'cancelled') AND t.assignee = b.agent_id
+       AND hq.agent_can_access(b.tenant_id, 'read')
+       AND hq.task_related(p_tenant, b.task_id, p_task))
 $$;
 
 -- What the DLP check needs to see ACROSS tenants (all tenant ids / names, the owner's identifier markers and canaries), because the
@@ -334,6 +387,9 @@ BEGIN
     IF NOT hq.operation_grantable(v_op) THEN
       RAISE EXCEPTION 'operation not grantable' USING ERRCODE = 'HQ422';
     END IF;
+    IF NOT hq.operation_enabled(v_op) THEN
+      RAISE EXCEPTION 'operation caps not enforced' USING ERRCODE = 'HQ422';        -- in the vocabulary, but nothing enforces its caps yet
+    END IF;
   END LOOP;
   PERFORM hq.grant_requests_sweep();
   SELECT * INTO v_row FROM hq.grant_requests r WHERE r.tenant_id = p_tenant AND r.agent_id = v_agent AND r.idempotency_key = p_key;
@@ -471,16 +527,15 @@ END
 $$;
 
 ALTER TABLE hq.artifacts ENABLE ROW LEVEL SECURITY;
--- the owner, and the agent the task is assigned to (never main, never another agent of the tenant)
+-- the owner, and agents whose live bound task is the writing task or in its parent / child chain, in the writer's trust domain
+-- (never main, never another task of the tenant, never another tree)
 CREATE POLICY artifacts_read ON hq.artifacts FOR SELECT TO safwan_app
-  USING (hq.is_owner() OR (hq.is_gateway_agent() AND hq.agent_can_access(tenant_id, 'read')
-                           AND EXISTS (SELECT 1 FROM hq.tasks t WHERE t.tenant_id = artifacts.tenant_id AND t.task_id = artifacts.task_id
-                                                                  AND t.assignee = hq.current_agent())));
+  USING (hq.is_owner() OR (hq.is_gateway_agent() AND gateway = hq.current_gateway() AND hq.task_scope_visible(tenant_id, task_id)));
 GRANT SELECT ON hq.artifacts TO safwan_app;            -- inserts only through hq.artifact_put; never UPDATE / DELETE
 
 -- ── hq__note_put: append-only working notes of a tenant ──────────────────────────────────────────────────────────────────
--- Scoped to the tenant (and the task they were written in), readable by agents with a LIVE binding in that tenant AND in the SAME
--- trust domain as the writer (an overseer's notes are never shown to TD-A agents, and TD-A notes are never shown to the overseers:
+-- Scoped to the TASK they were written in and its parent / child chain (not the whole tenant), readable by agents with a LIVE binding to
+-- such a task AND in the SAME trust domain as the writer (an overseer's notes are never shown to TD-A agents, and TD-A notes are never shown to the overseers:
 -- no side channel into or out of the independent oversight), and by the owner. Notes are NOT knowledge: there is no path from
 -- here to hq.knowledge_records except an agent proposing a record itself (owner approval).
 CREATE TABLE hq.notes (
@@ -568,7 +623,7 @@ $$;
 
 ALTER TABLE hq.notes ENABLE ROW LEVEL SECURITY;
 CREATE POLICY notes_read ON hq.notes FOR SELECT TO safwan_app
-  USING (hq.is_owner() OR (hq.is_gateway_agent() AND gateway = hq.current_gateway() AND hq.has_live_binding(tenant_id, NULL)));
+  USING (hq.is_owner() OR (hq.is_gateway_agent() AND gateway = hq.current_gateway() AND hq.task_scope_visible(tenant_id, task_id)));
 GRANT SELECT ON hq.notes TO safwan_app;                -- inserts only through hq.note_put; never UPDATE / DELETE
 
 ALTER TABLE hq.dlp_refusals ENABLE ROW LEVEL SECURITY;
@@ -580,11 +635,13 @@ GRANT SELECT ON hq.grantable_operations TO safwan_app;
 
 -- ── privileges ───────────────────────────────────────────────────────────────────────────────────────────────────────────
 REVOKE ALL ON FUNCTION hq.is_gateway_agent(), hq.has_live_binding(text, uuid), hq.lock_live_binding(text, uuid), hq.ops_valid(text[]),
-  hq.operation_grantable(text), hq.dlp_reference(), hq.dlp_gate(), hq.dlp_refusal_record(text, text, text),
+  hq.operation_grantable(text), hq.operation_enabled(text), hq.task_chain(text, uuid), hq.task_related(text, uuid, uuid), hq.task_scope_visible(text, uuid),
+  hq.dlp_reference(), hq.dlp_gate(), hq.dlp_refusal_record(text, text, text),
   hq.grant_requests_guard(), hq.grant_requests_sweep(),
   hq.grant_request_create(text, uuid, text[], text, integer, text, text),
   hq.artifact_put(text, uuid, text, text, text, text, text), hq.note_put(text, uuid, text, text, text, text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION hq.is_gateway_agent(), hq.has_live_binding(text, uuid), hq.lock_live_binding(text, uuid), hq.ops_valid(text[]),
-  hq.operation_grantable(text), hq.dlp_reference(), hq.dlp_gate(), hq.dlp_refusal_record(text, text, text), hq.grant_requests_sweep(),
+  hq.operation_grantable(text), hq.operation_enabled(text), hq.task_chain(text, uuid), hq.task_related(text, uuid, uuid), hq.task_scope_visible(text, uuid),
+  hq.dlp_reference(), hq.dlp_gate(), hq.dlp_refusal_record(text, text, text), hq.grant_requests_sweep(),
   hq.grant_request_create(text, uuid, text[], text, integer, text, text),
   hq.artifact_put(text, uuid, text, text, text, text, text), hq.note_put(text, uuid, text, text, text, text) TO safwan_app;

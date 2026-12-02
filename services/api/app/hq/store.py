@@ -220,6 +220,7 @@ def list_tenants(conn: psycopg.Connection) -> list[dict]:
 
 # ── tasks ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
 _TASK_COLS = ("tenant_id, task_id, project_id, title, kind, assignee, created_by, parent_task_id, idempotency_key, state,"
+              " owner_gate, origin_tenant_id, origin_task_id,"
               " effect_status, delegation_depth, due_at, created_at, updated_at")
 
 
@@ -231,7 +232,9 @@ def _event(conn: psycopg.Connection, p: Principal, tenant: str, task: UUID | str
 
 def create_task(conn: psycopg.Connection, p: Principal, *, tenant: str, title: str, idempotency_key: str,
                 assignee: str | None = None, parent_task_id: UUID | None = None, project_id: UUID | None = None,
-                due_at: datetime | None = None, kind: str = "work") -> dict:
+                due_at: datetime | None = None, kind: str = "work", cross_tenant_origin: tuple[str, UUID] | None = None) -> dict:
+    """`cross_tenant_origin` = (tenant, task) of the context a delegation comes FROM when it belongs to ANOTHER tenant (migrations_hq/0016):
+    the task is then always created `proposed` with owner_gate = 'cross_tenant' and only the owner can accept it."""
     if p.is_broker or p.is_dispatcher:
         raise HQError(403, "broker_route_forbidden" if p.is_broker else "dispatcher_route_forbidden", tenant=tenant)
     if p.is_overseer:
@@ -252,16 +255,19 @@ def create_task(conn: psycopg.Connection, p: Principal, *, tenant: str, title: s
     if assignee is not None and conn.execute("SELECT 1 FROM hq.agents WHERE agent_id = %s", (assignee,)).fetchone() is None:
         raise HQError(422, "unknown_assignee", tenant=tenant)
     coordinator = p.is_owner or (p.gateway == "TD-A" and p.agent_id == "main")
-    state = ("assigned" if assignee else "queued") if coordinator else "proposed"
+    state = ("assigned" if assignee else "queued") if coordinator and cross_tenant_origin is None else "proposed"
     if parent_task_id is not None and _one(conn, "SELECT 1 AS x FROM hq.tasks WHERE tenant_id = %s AND task_id = %s"
                                                " AND hq.agent_can_access(tenant_id, 'read')", (tenant, parent_task_id)) is None:
         raise HQError(404, "parent_not_found", tenant=tenant)
     try:
         with conn.transaction():
             row = _one(conn, f"INSERT INTO hq.tasks (tenant_id, title, assignee, created_by, parent_task_id, idempotency_key, state,"
-                             f" project_id, due_at, kind) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+                             f" project_id, due_at, kind, owner_gate, origin_tenant_id, origin_task_id)"
+                             f" VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
                              f" ON CONFLICT (tenant_id, idempotency_key) DO NOTHING RETURNING {_TASK_COLS}",
-                       (tenant, title, assignee, p.short_ref, parent_task_id, idempotency_key, state, project_id, due_at, kind))
+                       (tenant, title, assignee, p.short_ref, parent_task_id, idempotency_key, state, project_id, due_at, kind,
+                        "cross_tenant" if cross_tenant_origin else None, cross_tenant_origin[0] if cross_tenant_origin else None,
+                        cross_tenant_origin[1] if cross_tenant_origin else None))
     except psycopg.errors.CheckViolation as exc:
         if "delegation depth" in str(exc):
             raise HQError(422, "delegation_depth_exceeded", tenant=tenant) from None
@@ -278,7 +284,8 @@ def create_task(conn: psycopg.Connection, p: Principal, *, tenant: str, title: s
         return {"created": False, "task": existing}
     _event(conn, p, tenant, row["task_id"], "created", {"state": state})
     audit(conn, p, "task.create", "ok", tenant=tenant, task=row["task_id"],
-          detail={"state": state, "depth": row["delegation_depth"], "kind": kind})
+          detail={"state": state, "depth": row["delegation_depth"], "kind": kind,
+                  **({"cross_tenant_origin": {"tenant": cross_tenant_origin[0], "task": str(cross_tenant_origin[1])}} if cross_tenant_origin else {})})
     return {"created": True, "task": row}
 
 
@@ -309,6 +316,9 @@ def transition_task(conn: psycopg.Connection, p: Principal, *, tenant: str, task
     if task is None:
         raise HQError(404, "task_not_found", tenant=tenant)
     coordinator = p.is_owner or (p.gateway == "TD-A" and p.agent_id == "main")
+    if task["owner_gate"] and task["state"] == "proposed" and not p.is_owner:
+        # migrations_hq/0016: a cross-tenant delegation leaves `proposed` only by an OWNER decision (the database trigger says the same)
+        raise HQError(403, "cross_tenant_task_needs_owner_acceptance", tenant=tenant, task=task_id)
     if task["kind"] == AUDIT_TASK_KIND and not p.is_owner:
         # Phase 4: BASHT assigned it, but only the assigned overseer moves it (independence of the judgment); main cannot cancel,
         # close, block or reassign it. migrations_hq/0011 tasks_audit_independence_guard enforces the same in the database.
