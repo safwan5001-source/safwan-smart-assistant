@@ -88,6 +88,7 @@ export function ApprovalCard({ a, now, onDone, compact = false, focused = false 
       </div>
       {guard && <Notice tone="danger">{RESUME_GUARD_TEXT}</Notice>}
       {a.summary && !(critical && a.summary === a.title) && !(guard && a.summary === RESUME_GUARD_TITLE) && <code className="approval-cmd" dir="ltr">{a.summary}</code>}
+      {a.detail && <code className="approval-cmd" dir="ltr" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }} data-approval-detail>{a.detail}</code>}
       {a.warning && <Notice tone="warn">{a.warning}</Notice>}
       <span className="task-meta">
         <Badge tone={critical ? "danger" : "warn"}>{critical ? "حرج" : KIND_LABEL[a.kind]}</Badge>

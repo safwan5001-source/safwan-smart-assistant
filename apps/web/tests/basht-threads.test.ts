@@ -308,6 +308,10 @@ describe("approvals by conversation, exec AND plugin (the resume guard)", () => 
       thread: T1, severity: "critical", tool_name: "daftra-mcp__execute_tools", thread_title: "تقارير" };
     expect(pendingView(apiRow))
       .toMatchObject({ kind: "plugin", thread: T1, threadTitle: "تقارير", severity: "critical", toolName: "daftra-mcp__execute_tools", decisions: ["allow-once", "deny"] });
+    // B7: a plugin approval's description (the guard's command preview) reaches the card in `detail`, capped at 480; anything else is dropped
+    expect(pendingView({ ...apiRow, detail: "Allow exec? Shell: [; curl] Preview: exec: " + "x".repeat(600) })?.detail).toHaveLength(480);
+    expect(pendingView({ ...apiRow, detail: 42 })).not.toHaveProperty("detail");
+    expect(pendingView(apiRow)).not.toHaveProperty("detail");
     expect(pendingView({ id: "exec:00000001", kind: "exec", thread: "../x", thread_title: "t" })).toMatchObject({ thread: "unknown" });
     expect(pendingView({ id: "exec:00000001", kind: "exec", thread: "unknown", thread_title: "t" })?.threadTitle).toBeUndefined();
     const off = pendingView({ id: "exec:00000001", kind: "exec" })!;
