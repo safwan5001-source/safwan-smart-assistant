@@ -46,7 +46,7 @@ a request or a note. The only seeds are rate-limit / quota rows in `hq.limits` a
 | 0016 | `hq.tasks.owner_gate` / `origin_tenant_id` / `origin_task_id` + guard trigger: cross-tenant delegations are `proposed` and owner-accepted only (section 12 C); limit row `delegations_without_parent_per_main_per_hour` (renamed by 0017) | | |
 | 0017 | `hq.task_dispatches.wake_nonce` (random, per dispatch; not readable by the runtime role, nor is `session_key`: column privileges), `hq.dispatch_key_of` / `hq.dispatch_session_key` (dispatcher / owner only), trigger `session_bindings_dispatcher_guard` (a dispatcher binding needs the dispatch's own key and a task that is not `proposed`), the `woken` guard on the nonce key, `hq.operation_caps_unenforced` + trigger `grants_caps_gate` on `hq.grants`, limit row renamed `main_task_creations_per_hour` (section 13) | | |
 | 0015 | `hq.oversight_can_see()` loses its `all_tenants` branch; table `hq.oversight_scopes` and `POST /oversight/scope` are dropped | | |
-| 0018 | (1) `hq.tasks.origin` (`main_top_level` / `main_top_level_tree`, computed, immutable), `hq.top_level_caps` (per tenant or `*`: `open_max`, `per_hour`; seeded `*` 10 / 5), `hq.top_level_caps_of`, `hq.set_top_level_caps` (owner only), `hq.main_creation_held` (internal), triggers `tasks_main_creation_guard` (BEFORE INSERT / UPDATE) and `tasks_main_creation_digest` (AFTER INSERT) on `hq.tasks`, `hq.task_chain_proposed` (owner / dispatcher); (2) `share_task_id` on `hq.notes` / `hq.artifacts` (FK to the task, append-only), `hq.share_target_valid`, `hq.task_scope_visible(tenant, task, share)`, policies `notes_read` / `artifacts_read` replaced, new signatures `hq.note_put(..., p_share)` / `hq.artifact_put(..., p_share)` (the 0013 signatures lose EXECUTE) (section 14) | `hq.top_level_caps`: `hq.set_top_level_caps` only (runtime role: SELECT) | caps: the owner; main (`*` and tenants it may read) |
+| 0018 | (1) `hq.tasks.origin` (`main_top_level` / `main_top_level_tree`, computed, immutable), `hq.top_level_caps` (per tenant or `*`: `open_max`, `per_hour`; seeded `*` 10 / 5), `hq.top_level_caps_of`, `hq.set_top_level_caps` (owner only), `hq.main_creation_held` (internal), triggers `tasks_main_creation_guard` (BEFORE INSERT / UPDATE) and `tasks_main_creation_digest` (AFTER INSERT) on `hq.tasks`, `hq.task_chain_blocker` (owner / dispatcher); (2) `share_task_id` on `hq.notes` / `hq.artifacts` (FK to the task, append-only), `hq.share_target_valid`, `hq.task_scope_visible(tenant, task, share)`, policies `notes_read` / `artifacts_read` replaced, new signatures `hq.note_put(..., p_share)` / `hq.artifact_put(..., p_share)` (the 0013 signatures lose EXECUTE) (section 14) | `hq.top_level_caps`: `hq.set_top_level_caps` only (runtime role: SELECT) | caps: the owner; main (`*` and tenants it may read) |
 
 Migration notes: own sequence in `migrations_hq` (0013..0018; 0013/0014 were reworked IN PLACE for the review, the round-3 owner decisions and again in round 4 (section 13) because they were never applied anywhere outside the lab: see the reset note at the top), same style as 0001..0012 (plain CREATE, version-tracked, hardened
 definers, `REVOKE ... FROM PUBLIC` then explicit `GRANT EXECUTE`). Rollback: the runner offers only the whole-track drop
@@ -332,11 +332,20 @@ immutable-origin guard exists (user triggers off for that one UPDATE): main's pa
 of a main-rooted task or a child main created under anything but an owner-created task outside a main-rooted tree becomes
 `main_top_level_tree`. Main's earlier tasks therefore count against the open and hourly caps from the first insert after the upgrade.
 
-**A parent must be live** (every principal, API and database): a `parent_task_id` (and the origin task of a cross-tenant proposal) that is
-`proposed`, `done`, `failed` or `cancelled` is refused with 409 `parent_not_live` (SQL: HQ409 `parent task not live`). An unaccepted
-proposal or a finished task is no anchor for new work (review H1 / M4). An exact replay of an existing key is answered with the existing
-task, never refused by this. The dispatcher additionally skips (leaves pending) any task whose parent chain holds a `proposed` task
-(`hq.task_chain_proposed`, owner / dispatcher only).
+**Live parents** (API and database; second review round C3 / C4 / C5): a `parent_task_id` (and the origin task of a cross-tenant
+proposal) that is `proposed` is refused for EVERY principal; one that is `done`, `failed` or `cancelled` is refused for MAIN's `work` only
+(409 `parent_not_live`; SQL: HQ409 `parent task not live`). An unaccepted proposal is no anchor for anybody; a finished task is no anchor
+for main's work (review H1 / M4). The owner's follow-ups under a finished task and the overseers' evidence / remediation requests under a
+failed one stay allowed. Main's `audit_request` under a finished owner task is allowed but main-rooted (the anchor is not live), so the
+caps apply. The trigger locks the parent (and the origin task) `FOR SHARE`, so an owner's cancel that is in flight is waited for and then
+seen (the FK alone takes KEY SHARE, which does not conflict with it); the API's earlier check only gives the clean code, the database is
+authoritative. For the origin task of a cross-tenant proposal the caller must be able to read its tenant and the task must exist; a
+missing, unreadable, proposed or finished origin task gets the same refusal (no oracle on another tenant). An exact replay of an existing
+key is answered with the existing task, never refused by this. The dispatcher (`hq.task_chain_blocker`, owner / dispatcher only) leaves
+pending any task with a `proposed` ancestor (belt and braces), and BLOCKS for good (dispatch status `blocked`, reason `parent_not_live`,
+audited `task.dispatch` / `blocked`) the pending dispatch of a task MAIN created whose ancestor has finished: the owner ending the anchor
+stops main's work under it before it is woken. (The task row itself is left as it is: the dispatcher has no task write; the owner cancels
+it if wanted. The owner's own work under a finished task is woken normally.)
 
 **Controls**, checked by the API (`store.main_creation_gate`, after the idempotency lookup) AND, except DLP, by the database (BEFORE INSERT
 trigger `hq.tasks_main_creation_guard`, which binds every INSERT through any route or raw SQL as the runtime role, under the same advisory
@@ -355,7 +364,11 @@ lock as the API):
 Order (API): replay, parent live, (e), (b), then for a main-rooted task (a), (c), (d), and (f) last. The database checks the same order
 without (f). **Integrity of the counted rows** (review H2 / H3), database only, every principal: `created_by` must be the inserting principal
 (`owner` / `agent:<id>`; otherwise insufficient_privilege `created_by must be the inserting principal`), and `created_at` / `updated_at`
-are set to the database clock on insert (a backdated value is overwritten). **An exact replay** (same tenant + idempotency key) is never
+are set to the database clock at the insert (`clock_timestamp()`, also used for every one-hour window: neither a backdated value nor the
+start time of a long transaction can move a row out of the window). **READ COMMITTED only** (second round C1): every owner / agent
+insert into `hq.tasks` under REPEATABLE READ or SERIALIZABLE is refused (`task creation requires READ COMMITTED`, SQLSTATE 25000):
+there the guard's counts, holds and parent states would be read from the snapshot taken before main's advisory lock (six parallel
+inserts all passed a cap of 2; a kill switch turned on after the snapshot was not seen). The API always runs READ COMMITTED. **An exact replay** (same tenant + idempotency key) is never
 counted or refused: the API returns the existing task (`created: false`), the trigger lets `ON CONFLICT` answer. Caps live in
 `hq.top_level_caps` (`scope` = a tenant id or `*`; a tenant's own row wins; seeded `*` = 10 open, 5 per hour; NO row at all = 0, fail
 closed). Only the owner (every row) and main (`*` and tenants it may read) can read it; `hq.top_level_caps_of` is SECURITY INVOKER (the
@@ -364,9 +377,12 @@ caller's read policy applies). The owner sets it through `POST /tasks/top-level-
 tenant, or for `*`. `hq.main_creation_held` and the two trigger functions are not executable by the runtime role (review L6: the helper
 was an oracle on other tenants' kill switches and holds).
 
-**Owner visibility (no new channel).** Every main-rooted task main creates writes exactly ONE audit event `task.main_top_level` (actor
-`agent:main`, outcome `created`; detail: origin, parent, assignee, kind, `via` = `tasks` / `delegate` (set by the API, informational) or
-`sql` (any other insert), `open` / `open_max`, `last_hour` / `per_hour` counted after the insert, `notify_owner: true`), written by the
+**Owner visibility (no new channel).** EVERY task main creates writes exactly ONE audit event (actor `agent:main`, outcome `created`):
+`task.main_top_level` for a main-rooted task, `task.main_created` for the others (a cross-tenant proposal, work under a live owner-created
+task; second round C6). Detail: origin, `rooted`, parent, `owner_gate`, assignee, kind, `via`, `open` / `open_max`, `last_hour` /
+`per_hour` (the tenant's main-rooted counts after the insert), `main_last_hour` / `main_per_hour` (the global counter), `notify_owner:
+true`. `via` is INFORMATIONAL ONLY: the API sets the transaction setting `hq.create_via` to `tasks` / `delegate`, any other insert says
+`sql`, and a raw-SQL caller can set the setting itself, so it proves nothing (C7). The event is written by the
 database's AFTER INSERT trigger `hq.tasks_main_creation_digest` in the same transaction, so a raw-SQL insert produces it too (review M5) and
 the API does not write its own. It sits next to the API's `task.create` / `task.delegate` (`top_level: true`) events: the same
 `notify_owner` flag the owner's digest already shows for cross-tenant delegations, grant requests and leak alerts.
@@ -380,9 +396,16 @@ reproducible robustly in PL/pgSQL), field sizes, and the cross-tenant routing of
 the API can therefore store un-scanned free text in a task title (and, as before round 5, in a `hq.task_dispatches` brief: main's
 runtime-role principal may insert one for a task of a tenant it may draft); it cannot exceed any cap, hide the creation from the owner's digest, or create while held.
 
+**Work under an owner's anchor (decided, C6).** Main's tasks under a LIVE task the owner created are not main-rooted: `draft` access is
+enough and the per-tenant open / hourly caps do NOT apply. They stay governed by the global hourly counter (20), holds / kill switches
+(main, tenant, the anchor itself), DLP, the live-anchor rule (the owner ending the anchor blocks their wake-ups) and the owner's digest
+(`task.main_created` for each). The owner created the anchor, so the work under it is the owner's context; the per-tenant caps govern what
+main starts on its own. Residual: within a live owner anchor main can add up to 20 tasks per hour (no standing cap), each visible in the
+digest.
+
 **What this is and is not.** The hourly counters bound the rate, the open cap bounds the standing amount of work main can put in a tenant
 without the owner, write access confines it to tenants the owner trusted main with, holds and kill switches stop it at once, DLP keeps other
-tenants' data out of the text (API), and every main-rooted task reaches the owner's digest. A compromised main can still create up to the
+tenants' data out of the text (API), and every task main creates reaches the owner's digest. A compromised main can still create up to the
 caps in tenants it can write to, and up to the global counter under live owner-created parents; it cannot exceed them by any route (API,
 anchor, proposal anchor, finished owner task, forged creator, backdated row, replay, raw SQL as the runtime role). Not done: an owner
 approval for every top-level task (the decision explicitly allows them without a gate); DLP in the database (see above).
@@ -391,7 +414,10 @@ replay at the cap via API and raw SQL, caps 0 revoke and owner-only caps, write 
 of every check and the immutable `origin`; round-5 review regressions: children of an unaccepted proposal and of finished owner tasks
 refused, the dispatcher never wakes a task under a proposed parent, forged `created_by`, backdated `created_at`, holds and DLP under an
 owner's parent, a hold on the parent task, one digest event per row for API and raw SQL, cancelled tasks still count in the hourly cap,
-no helper oracle for other agents).
+no helper oracle for other agents; second round: REPEATABLE READ / SERIALIZABLE refused (6 parallel RR inserts), `created_at` is the
+insert time, a concurrent cancel of the parent is waited for and seen, owners' follow-ups and overseers' requests under finished tasks,
+main's audit request under a finished owner task is capped, no origin-task oracle, `task.main_created` and blocked wake-ups under an ended
+owner anchor, the 0018 rollback block restores the 0017 schema exactly (pg_dump), the upgrade backfill).
 
 ### B. Notes and artifacts: isolated by default, shared only explicitly (replaces open decision 3)
 
