@@ -357,6 +357,70 @@ def test_cancelling_frees_the_open_cap_but_never_the_hourly_cap(hq, owner_sql):
     assert rc(dlg(hq, "beta", "rawaj")) == (429, "top_level_rate_limited")
 
 
+def test_an_upgrade_backfills_origin_for_existing_tasks(tmp_path):
+    """Codex (PR #78) new-8: 0018 on a database that already holds tasks must flag main's earlier parentless tasks and the work under them
+    (otherwise they escape the caps and their children stay unflagged), before the immutable-origin guard exists."""
+    import shutil
+
+    from app.db.migrate import migrate
+    from app.hq.migrate import HQ_MIGRATIONS_DIR, migrate_hq
+    from tests import pg_support
+
+    old = tmp_path / "upto_0017"
+    old.mkdir()
+    for f in HQ_MIGRATIONS_DIR.glob("*.sql"):
+        if f.name[:4] <= "0017":
+            shutil.copy(f, old / f.name)
+    gen = pg_support.fresh_database(pg_support.admin_url())
+    dsn = next(gen)
+    try:
+        with psycopg.connect(dsn, autocommit=True) as c:
+            migrate(c)
+            assert migrate_hq(c, old)[-1] == "0017"
+            c.execute("INSERT INTO hq.tenants (tenant_id, display_name) VALUES ('alpha', 'Alpha'), ('beta', 'Beta')")
+            c.execute("INSERT INTO hq.agent_tenant_access (agent_id, tenant_id, access) VALUES ('main', 'beta', 'write'), ('main', 'alpha', 'write')")
+            ids = {}
+
+            def t(name, by, tenant="beta", parent=None, state="assigned", gate=None):
+                ids[name] = c.execute(
+                    "INSERT INTO hq.tasks (tenant_id, title, created_by, idempotency_key, state, parent_task_id, owner_gate, origin_tenant_id,"
+                    " origin_task_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING task_id",
+                    (tenant, name, by, f"seed-{name}-0001", state, ids.get(parent), "cross_tenant" if gate else None,
+                     "alpha" if gate else None, ids.get(gate))).fetchone()[0]
+
+            t("a_alpha", "owner", tenant="alpha")
+            t("main_top", "agent:main")                                  # -> main_top_level
+            t("main_kid", "agent:main", parent="main_top")              # -> tree
+            t("agent_kid", "agent:rawaj", parent="main_top")            # -> tree (inherited; not counted)
+            t("owner_top", "owner")                                      # -> NULL
+            t("main_under_owner", "agent:main", parent="owner_top")     # -> NULL
+            t("proposal", "agent:main", state="proposed", gate="a_alpha")  # -> NULL (owner-gated)
+            t("main_under_proposal", "agent:main", parent="proposal")   # the pre-fix hole -> tree
+            t("main_done", "agent:main", state="done")                   # -> main_top_level (counts in the hour, not open)
+            assert migrate_hq(c) == ["0018"]
+            got = dict(c.execute("SELECT title, origin FROM hq.tasks").fetchall())
+            assert got == {"a_alpha": None, "main_top": "main_top_level", "main_kid": "main_top_level_tree", "agent_kid": "main_top_level_tree",
+                           "owner_top": None, "main_under_owner": None, "proposal": None, "main_under_proposal": "main_top_level_tree",
+                           "main_done": "main_top_level"}
+            c.execute("INSERT INTO hq.top_level_caps (scope, open_max, per_hour) VALUES ('beta', 4, 5)")
+            ins = ("INSERT INTO hq.tasks (tenant_id, title, created_by, idempotency_key, state) VALUES"
+                   " ('beta', 'new', 'agent:main', %s, 'assigned')")
+            principal = ("SELECT set_config('hq.principal', 'agent', true), set_config('hq.agent_id', 'main', true),"
+                         " set_config('hq.gateway', 'TD-A', true)")
+            with c.transaction():                                         # open: main_top, main_kid, main_under_proposal = 3 of 4
+                c.execute(principal)
+                c.execute(ins, ("new-main-0001",))
+            with pytest.raises(psycopg.Error, match="open top-level cap"), c.transaction():
+                c.execute(principal)
+                c.execute(ins, ("new-main-0002",))
+            c.execute("UPDATE hq.top_level_caps SET open_max = 100 WHERE scope = 'beta'")
+            with pytest.raises(psycopg.Error, match="top-level rate limit"), c.transaction():  # last hour: 4 backfilled + 1 = 5 of 5
+                c.execute(principal)
+                c.execute(ins, ("new-main-0003",))
+    finally:
+        next(gen, None)
+
+
 def test_helper_functions_are_no_oracle_for_other_agents(hq, hq_db, owner_sql):
     """Review L6: hq.main_creation_held was executable by every agent and told them other tenants' kill switches / holds; the caps table
     was readable by every agent."""

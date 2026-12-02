@@ -52,6 +52,19 @@
 
 -- ══ (1) top-level tasks of main ══════════════════════════════════════════════════════════════════════════════════════════
 ALTER TABLE hq.tasks ADD COLUMN origin text CHECK (origin IS NULL OR origin IN ('main_top_level', 'main_top_level_tree'));
+
+-- upgrade of a database with tasks: backfill `origin` with the rule of the trigger below BEFORE the guard (origin immutable) exists, so
+-- main's earlier tasks count against the caps and work under them is flagged. Depth is at most 2 (0001): (1) main's parentless tasks that
+-- are not owner-gated proposals; (2) a child of a main-rooted task (any creator), or a child main created under any parent but a task the
+-- OWNER created outside a main-rooted tree. The UPDATE triggers (updated_at, oversight / audit guards) are bypassed for this one data fix.
+ALTER TABLE hq.tasks DISABLE TRIGGER USER;
+UPDATE hq.tasks SET origin = 'main_top_level'
+ WHERE created_by = 'agent:main' AND parent_task_id IS NULL AND owner_gate IS NULL;
+UPDATE hq.tasks c SET origin = 'main_top_level_tree'
+  FROM hq.tasks p
+ WHERE p.tenant_id = c.tenant_id AND p.task_id = c.parent_task_id
+   AND (p.origin IS NOT NULL OR (c.created_by = 'agent:main' AND NOT (p.created_by = 'owner' AND p.origin IS NULL)));
+ALTER TABLE hq.tasks ENABLE TRIGGER USER;
 CREATE INDEX tasks_by_creator_time ON hq.tasks (created_by, created_at);
 CREATE INDEX tasks_main_rooted ON hq.tasks (tenant_id, created_at) WHERE origin IS NOT NULL AND created_by = 'agent:main';
 

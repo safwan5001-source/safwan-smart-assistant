@@ -327,6 +327,11 @@ round-5 review, the proposal anchor (H1: a child of an unaccepted cross-tenant p
 afterwards (trigger, every role; no UPDATE grant). Work by other principals under a main-rooted parent inherits `main_top_level_tree`
 (not counted: the counters count `created_by = 'agent:main'` only).
 
+**Upgrade backfill** (Codex review of PR #78): on a database that already holds tasks, 0018 sets `origin` with the same rule BEFORE the
+immutable-origin guard exists (user triggers off for that one UPDATE): main's parentless non-proposal tasks become `main_top_level`, a child
+of a main-rooted task or a child main created under anything but an owner-created task outside a main-rooted tree becomes
+`main_top_level_tree`. Main's earlier tasks therefore count against the open and hourly caps from the first insert after the upgrade.
+
 **A parent must be live** (every principal, API and database): a `parent_task_id` (and the origin task of a cross-tenant proposal) that is
 `proposed`, `done`, `failed` or `cancelled` is refused with 409 `parent_not_live` (SQL: HQ409 `parent task not live`). An unaccepted
 proposal or a finished task is no anchor for new work (review H1 / M4). An exact replay of an existing key is answered with the existing
