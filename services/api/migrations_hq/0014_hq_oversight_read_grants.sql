@@ -8,10 +8,11 @@
 -- Additive, HQ track only: 0001..0013 are applied files and are never edited. Same hardening as before.
 --
 -- ROLLBACK-BEGIN  (manual forward-fix aid, owner role; `python -m app.hq.migrate rollback --confirm-drop-hq` drops the WHOLE track)
---   DROP FUNCTION IF EXISTS hq.oversight_read(uuid, text[], text[], integer, bigint, boolean);
+--   DROP FUNCTION IF EXISTS hq.oversight_read(uuid, text[], text[], integer, bigint, boolean, text, uuid);
 --   DROP INDEX IF EXISTS hq.audit_events_by_tenant_seq;
 --   DROP TABLE IF EXISTS hq.oversight_read_uses, hq.oversight_read_grants CASCADE;
 --   DROP FUNCTION IF EXISTS hq.oversight_read_grants_guard();
+--   DROP FUNCTION IF EXISTS hq.has_audit_binding();
 --   DROP FUNCTION IF EXISTS hq.tenant_ids_valid(text[]);
 --   DELETE FROM hq.limits WHERE name IN ('oversight_reads_per_grant_per_minute', 'oversight_reads_per_grant_per_hour',
 --     'oversight_reads_per_grantee_per_minute', 'oversight_reads_per_grantee_per_hour');
@@ -36,6 +37,18 @@ AS $$
      AND pg_catalog.array_position(p_tenants, NULL::text) IS NULL
      AND (SELECT pg_catalog.count(*) = pg_catalog.count(DISTINCT t) AND pg_catalog.bool_and(t ~ '^[a-z][a-z0-9-]{1,47}$')
             FROM pg_catalog.unnest(p_tenants) AS t)
+$$;
+
+-- the caller (an overseer) holds a live session binding to an AUDIT task (kind audit_request / evidence_request)
+CREATE FUNCTION hq.has_audit_binding() RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $$
+  SELECT hq.is_overseer() AND EXISTS (
+    SELECT 1 FROM hq.session_bindings b JOIN hq.tasks t ON t.tenant_id = b.tenant_id AND t.task_id = b.task_id
+     WHERE b.agent_id = hq.current_agent() AND b.gateway = hq.current_gateway()
+       AND b.superseded_at IS NULL AND b.revoked_at IS NULL AND b.expires_at > pg_catalog.now()
+       AND t.state NOT IN ('done', 'failed', 'cancelled') AND t.assignee = b.agent_id AND t.kind IN ('audit_request', 'evidence_request')
+       AND hq.agent_can_access(b.tenant_id, 'read'))
 $$;
 
 CREATE TABLE hq.oversight_read_grants (
@@ -109,7 +122,9 @@ CREATE TABLE hq.oversight_read_uses (
   event_classes text[] NOT NULL,
   rows_returned integer NOT NULL CHECK (rows_returned BETWEEN 0 AND 200),
   detail_returned boolean NOT NULL,
-  audit_seq     bigint NOT NULL
+  audit_seq     bigint NOT NULL,
+  task_tenant   text NOT NULL,          -- the audit task the read was made from (live session binding, owner decision 2026-12-02)
+  task_id       uuid NOT NULL
 );
 CREATE INDEX oversight_read_uses_by_grant ON hq.oversight_read_uses (grant_id, at);
 CREATE TRIGGER oversight_read_uses_append_only BEFORE UPDATE OR DELETE ON hq.oversight_read_uses FOR EACH ROW EXECUTE FUNCTION hq.append_only();
@@ -122,10 +137,11 @@ CREATE TRIGGER oversight_read_uses_no_truncate BEFORE TRUNCATE ON hq.oversight_r
 -- "everything"); the grant's total-rows and total-calls budgets and the per-grant and per-grantee rate limits are checked under
 -- advisory locks. Rows are read from the audit trail as the function owner (RLS is bypassed on purpose, the grant IS the
 -- authority), restricted to the grant's tenants, classes and data window; platform-wide events (tenant_id NULL) are never returned.
--- Fields are reduced; `detail` only when the grant allows it AND the caller asks for it. The use row and the audit events (one
+-- The caller must also hold a live session binding to an audit task (A, below). Fields are reduced; `detail` only when the grant allows it AND the caller asks for it. The use row and the audit events (one
 -- aggregate event plus ONE PER TENANT read, with tenant_id set, so each tenant's own trail shows the read) are written in the
 -- same transaction as the read.
-CREATE FUNCTION hq.oversight_read(p_grant uuid, p_tenants text[], p_classes text[], p_limit integer, p_before bigint, p_detail boolean)
+CREATE FUNCTION hq.oversight_read(p_grant uuid, p_tenants text[], p_classes text[], p_limit integer, p_before bigint, p_detail boolean,
+                                  p_task_tenant text, p_task uuid)
 RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 AS $$
@@ -145,6 +161,7 @@ DECLARE
   v_used_calls bigint;
   v_remaining  bigint;
   v_detail  boolean := coalesce(p_detail, false);
+  v_kind    text;
 BEGIN
   IF NOT hq.is_overseer() THEN
     RAISE EXCEPTION 'oversight read is for the oversight agents (TD-B) only' USING ERRCODE = 'insufficient_privilege';
@@ -152,6 +169,15 @@ BEGIN
   -- lock order: grantee, grant (advisory), then the grant row FOR SHARE; the audit chain lock is taken last (inside audit_append)
   PERFORM pg_catalog.pg_advisory_xact_lock(726202421, pg_catalog.hashtext(v_agent));
   PERFORM pg_catalog.pg_advisory_xact_lock(726202418, pg_catalog.hashtext(p_grant::text));
+  -- (A) a stolen overseer key alone reads nothing: the call must come from a LIVE session binding of this overseer to an AUDIT task
+  -- (kind audit_request / evidence_request), re-checked here and held FOR SHARE until commit; the task is recorded on every event
+  IF p_task_tenant IS NULL OR p_task IS NULL OR NOT hq.lock_live_binding(p_task_tenant, p_task) THEN
+    RAISE EXCEPTION 'no live audit-task session binding' USING ERRCODE = 'HQ401';
+  END IF;
+  SELECT t.kind INTO v_kind FROM hq.tasks t WHERE t.tenant_id = p_task_tenant AND t.task_id = p_task;
+  IF v_kind IS NULL OR v_kind NOT IN ('audit_request', 'evidence_request') THEN
+    RAISE EXCEPTION 'the bound task is not an audit task' USING ERRCODE = 'HQ401';
+  END IF;
   SELECT * INTO v_g FROM hq.oversight_read_grants g WHERE g.grant_id = p_grant FOR SHARE;
   IF NOT FOUND OR v_g.grantee <> v_agent THEN
     RAISE EXCEPTION 'no such oversight read grant' USING ERRCODE = 'HQ404';
@@ -220,22 +246,22 @@ BEGIN
     v_n := v_limit;
   END IF;
   v_next := CASE WHEN v_n > 0 THEN (v_rows -> (v_n - 1) ->> 'seq')::bigint END;
-  v_seq := hq.audit_append('agent:' || v_agent, 'TD-B', v_agent, NULL, NULL, 'oversight.read', NULL, NULL, 'ok', NULL,
-                           pg_catalog.jsonb_build_object('grant', v_g.grant_id, 'rows', v_n, 'tenants', v_tenants, 'classes', v_classes,
+  v_seq := hq.audit_append('agent:' || v_agent, 'TD-B', v_agent, NULL, p_task, 'oversight.read', NULL, NULL, 'ok', NULL,
+                           pg_catalog.jsonb_build_object('bound_task', p_task, 'bound_tenant', p_task_tenant, 'grant', v_g.grant_id, 'rows', v_n, 'tenants', v_tenants, 'classes', v_classes,
                                                          'detail', v_detail, 'before_seq', p_before));
   FOREACH v_t IN ARRAY v_tenants LOOP        -- each tenant's own trail shows that, and how much of it, was read
-    PERFORM hq.audit_append('agent:' || v_agent, 'TD-B', v_agent, v_t, NULL, 'oversight.read', NULL, NULL, 'ok', NULL,
-                            pg_catalog.jsonb_build_object('grant', v_g.grant_id, 'aggregate_seq', v_seq, 'classes', v_classes, 'detail', v_detail,
+    PERFORM hq.audit_append('agent:' || v_agent, 'TD-B', v_agent, v_t, p_task, 'oversight.read', NULL, NULL, 'ok', NULL,
+                            pg_catalog.jsonb_build_object('bound_task', p_task, 'bound_tenant', p_task_tenant, 'grant', v_g.grant_id, 'aggregate_seq', v_seq, 'classes', v_classes, 'detail', v_detail,
                                                           'rows', (SELECT pg_catalog.count(*) FROM pg_catalog.jsonb_array_elements(coalesce(v_rows, '[]'::jsonb)) AS r(value)
                                                                     WHERE r.value ->> 'tenant_id' = v_t)));
   END LOOP;
-  INSERT INTO hq.oversight_read_uses (grant_id, agent_id, tenant_ids, event_classes, rows_returned, detail_returned, audit_seq)
-  VALUES (v_g.grant_id, v_agent, v_tenants, v_classes, v_n, v_detail, v_seq);
+  INSERT INTO hq.oversight_read_uses (grant_id, agent_id, tenant_ids, event_classes, rows_returned, detail_returned, audit_seq, task_tenant, task_id)
+  VALUES (v_g.grant_id, v_agent, v_tenants, v_classes, v_n, v_detail, v_seq, p_task_tenant, p_task);
   RETURN pg_catalog.jsonb_build_object('grant_id', v_g.grant_id, 'events', coalesce(v_rows, '[]'::jsonb), 'returned', v_n, 'more', v_more,
                                        'next_before_seq', CASE WHEN v_more THEN v_next END, 'row_cap', v_limit,
                                        'tenants', v_tenants, 'classes', v_classes, 'detail', v_detail,
                                        'window_from', v_g.window_from, 'window_to', v_g.window_to, 'expires_at', v_g.expires_at,
-                                       'audit_seq', v_seq,
+                                       'audit_seq', v_seq, 'bound_task_id', p_task,
                                        'budget', pg_catalog.jsonb_build_object('calls_used', v_used_calls + 1, 'calls_max', v_g.max_calls,
                                                                                 'rows_used', v_used_rows + v_n, 'rows_max', v_g.max_total_rows));
 END
@@ -243,7 +269,7 @@ $$;
 
 ALTER TABLE hq.oversight_read_grants ENABLE ROW LEVEL SECURITY;
 CREATE POLICY oversight_read_grants_read ON hq.oversight_read_grants FOR SELECT TO safwan_app
-  USING (hq.is_owner() OR (hq.is_overseer() AND grantee = hq.current_agent()));
+  USING (hq.is_owner() OR (hq.is_overseer() AND grantee = hq.current_agent() AND hq.has_audit_binding()));
 CREATE POLICY oversight_read_grants_owner_insert ON hq.oversight_read_grants FOR INSERT TO safwan_app WITH CHECK (hq.is_owner());
 CREATE POLICY oversight_read_grants_owner_update ON hq.oversight_read_grants FOR UPDATE TO safwan_app
   USING (hq.is_owner()) WITH CHECK (hq.is_owner());
@@ -252,9 +278,9 @@ GRANT UPDATE (status, revoked_by, revoked_at, revoke_reason) ON hq.oversight_rea
 
 ALTER TABLE hq.oversight_read_uses ENABLE ROW LEVEL SECURITY;
 CREATE POLICY oversight_read_uses_read ON hq.oversight_read_uses FOR SELECT TO safwan_app
-  USING (hq.is_owner() OR (hq.is_overseer() AND agent_id = hq.current_agent()));
+  USING (hq.is_owner() OR (hq.is_overseer() AND agent_id = hq.current_agent() AND hq.has_audit_binding()));
 GRANT SELECT ON hq.oversight_read_uses TO safwan_app;   -- inserts only through hq.oversight_read
 
-REVOKE ALL ON FUNCTION hq.tenant_ids_valid(text[]), hq.oversight_read_grants_guard(),
-  hq.oversight_read(uuid, text[], text[], integer, bigint, boolean) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION hq.tenant_ids_valid(text[]), hq.oversight_read(uuid, text[], text[], integer, bigint, boolean) TO safwan_app;
+REVOKE ALL ON FUNCTION hq.tenant_ids_valid(text[]), hq.has_audit_binding(), hq.oversight_read_grants_guard(),
+  hq.oversight_read(uuid, text[], text[], integer, bigint, boolean, text, uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION hq.tenant_ids_valid(text[]), hq.has_audit_binding(), hq.oversight_read(uuid, text[], text[], integer, bigint, boolean, text, uuid) TO safwan_app;

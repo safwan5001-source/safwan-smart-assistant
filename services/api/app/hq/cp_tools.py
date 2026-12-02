@@ -98,6 +98,8 @@ def _sql_error(exc: psycopg.Error, *, tenant: str | None, task: UUID | None, wha
     if state == "HQ429":
         return _err(429, f"{what}_rate_limited", tenant=tenant, task=task)
     if state == "HQ422":
+        if "not enforced" in text:
+            return _err(422, "operation_caps_not_enforced", tenant=tenant, task=task)
         if "not grantable" in text:
             return _err(422, "operation_not_grantable", tenant=tenant, task=task)
         return _err(422, "content_digest_mismatch", tenant=tenant, task=task)
@@ -177,6 +179,8 @@ def request_grant(conn: psycopg.Connection, p: Principal, *, session_key: str | 
             raise _err(422, "operation_invalid", tenant=s.tenant, task=task)
         if not conn.execute("SELECT hq.operation_grantable(%s)", (o,)).fetchone()[0]:
             raise _err(422, "operation_not_grantable", tenant=s.tenant, task=task)
+        if not conn.execute("SELECT hq.operation_enabled(%s)", (o,)).fetchone()[0]:      # in the vocabulary, but nothing enforces its caps
+            raise _err(422, "operation_caps_not_enforced", tenant=s.tenant, task=task)
     if not 60 <= ttl_seconds <= GRANT_REQUEST_TTL_MAX:
         raise _err(422, "ttl_out_of_range", tenant=s.tenant, task=task)
     if dlp.hidden_characters(reason):
@@ -274,6 +278,9 @@ def decide_request(conn: psycopg.Connection, p: Principal, *, request_id: UUID, 
     ttl = req["ttl_seconds"] if ttl_seconds is None else ttl_seconds
     if not 60 <= ttl <= req["ttl_seconds"]:
         raise _err(422, "approved_ttl_out_of_range", tenant=tenant, task=task)
+    for o in ops:                                       # owner decision 2026-12-02: no capability on caps that nothing enforces
+        if not conn.execute("SELECT hq.operation_enabled(%s)", (o,)).fetchone()[0]:
+            raise _err(422, "operation_caps_not_enforced", tenant=tenant, task=task)
     grant_caps = effective_caps(conn, ops, caps)
     cur = _one(conn, "SELECT assignee, state FROM hq.tasks WHERE tenant_id = %s AND task_id = %s FOR SHARE", (tenant, task))
     if cur is None or cur["assignee"] != req["agent_id"] or cur["state"] in ("done", "failed", "cancelled"):
@@ -286,14 +293,6 @@ def decide_request(conn: psycopg.Connection, p: Principal, *, request_id: UUID, 
     audit(conn, p, "grant_request.decide", "approved", tenant=tenant, task=task,
           detail={"request": str(request_id), "agent": req["agent_id"], "grant": g["grant_id"], "operations": ops, "ttl": ttl, "caps": grant_caps})
     return {"request": row, "grant": g}
-
-
-def _check_named_scope(s, tenant: str | None, task_id: UUID | None) -> None:
-    """A tenant / task named by a BOUND agent must equal its binding (never a way to name another one)."""
-    if tenant is not None and tenant != s.tenant:
-        raise _err(409, "tenant_not_bound", tenant=s.tenant)
-    if task_id is not None and str(task_id).lower() != s.task_id:
-        raise _err(409, "task_not_bound", tenant=s.tenant)
 
 
 # ── hq__artifact_put ───────────────────────────────────────────────────────────────────────────────────────────────────
@@ -349,16 +348,23 @@ def put_artifact(conn: psycopg.Connection, p: Principal, *, session_key: str | N
 
 def get_artifact(conn: psycopg.Connection, p: Principal, *, session_key: str | None, tenant: str | None, task_id: UUID | None,
                  filename: str, version: int | None) -> dict:
+    """An agent reads the artifacts of its own bound task and of the tasks in its parent / child chain (hq.task_scope_visible); the
+    owner names tenant + task. A task outside that scope answers exactly like a task that does not exist: 404 artifact_not_found."""
     from .store import _one, resolve_scope
 
     if p.is_owner:
         s = resolve_scope(conn, p, session_key=session_key, tenant=tenant, task_id=task_id, need_tenant=True, need_task=True)
+        target = s.task_uuid
     else:
         s = _bound_scope(conn, p, session_key)
-        _check_named_scope(s, tenant, task_id)
+        if tenant is not None and tenant != s.tenant:
+            raise _err(409, "tenant_not_bound", tenant=s.tenant)
+        target = task_id if task_id is not None else s.task_uuid
     row = _one(conn, f"SELECT {_ARTIFACT_META}, content FROM hq.artifacts WHERE tenant_id = %(t)s AND task_id = %(k)s"
-                     " AND filename = %(f)s AND (%(v)s::integer IS NULL OR version = %(v)s) ORDER BY version DESC LIMIT 1",
-               {"t": s.tenant, "k": s.task_uuid, "f": filename, "v": version})
+                     " AND filename = %(f)s AND (%(v)s::integer IS NULL OR version = %(v)s)"
+                     " AND (hq.is_owner() OR (gateway = hq.current_gateway() AND hq.task_scope_visible(tenant_id, task_id)"
+                     "                        AND hq.task_related(tenant_id, %(bt)s, task_id)))"      # the PRESENTED session's task decides
+                     " ORDER BY version DESC LIMIT 1", {"t": s.tenant, "k": target, "f": filename, "v": version, "bt": s.task_uuid})
     if row is None:
         raise _err(404, "artifact_not_found", tenant=s.tenant, task=s.task_uuid)
     content = row.pop("content")
@@ -371,13 +377,19 @@ def list_artifacts(conn: psycopg.Connection, p: Principal, *, session_key: str |
 
     if p.is_owner:
         s = resolve_scope(conn, p, session_key=session_key, tenant=tenant, task_id=task_id, need_tenant=True, need_task=True)
+        target = s.task_uuid
     else:
         s = _bound_scope(conn, p, session_key)
-        _check_named_scope(s, tenant, task_id)
+        if tenant is not None and tenant != s.tenant:
+            raise _err(409, "tenant_not_bound", tenant=s.tenant)
+        target = task_id if task_id is not None else s.task_uuid
+    # a task outside the caller's scope lists exactly like a task without artifacts: an empty list, never a refusal that tells them apart
     return _all(conn, f"SELECT {_ARTIFACT_META} FROM hq.artifacts a WHERE a.tenant_id = %(t)s AND a.task_id = %(k)s"
+                      " AND (hq.is_owner() OR (a.gateway = hq.current_gateway() AND hq.task_scope_visible(a.tenant_id, a.task_id)"
+                      "                          AND hq.task_related(a.tenant_id, %(bt)s, a.task_id)))"
                       " AND (%(all)s OR a.version = (SELECT max(b.version) FROM hq.artifacts b WHERE b.tenant_id = a.tenant_id"
                       " AND b.task_id = a.task_id AND b.filename = a.filename)) ORDER BY a.filename, a.version DESC LIMIT 500",
-                {"t": s.tenant, "k": s.task_uuid, "all": all_versions})
+                {"t": s.tenant, "k": target, "all": all_versions, "bt": s.task_uuid})
 
 
 # ── hq__note_put ───────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -426,9 +438,10 @@ def list_notes(conn: psycopg.Connection, p: Principal, *, session_key: str | Non
         gateway, retention = p.gateway, True
     rows = _all(conn, f"SELECT {_NOTE_COLS}, content FROM hq.notes WHERE tenant_id = %(t)s AND (%(g)s::text IS NULL OR gateway = %(g)s)"
                       " AND (%(k)s::uuid IS NULL OR task_id = %(k)s) AND (%(b)s::bigint IS NULL OR note_id < %(b)s)"
+                      " AND (hq.is_owner() OR (hq.task_scope_visible(tenant_id, task_id) AND hq.task_related(tenant_id, %(bt)s, task_id)))"
                       " AND (NOT %(ret)s OR created_at > now() - make_interval(days => %(d)s))"
                       " ORDER BY note_id DESC LIMIT %(l)s",
-                {"t": s.tenant, "g": gateway, "k": task_filter, "b": before_id, "ret": retention, "d": NOTE_RETENTION_DAYS, "l": limit + 1})
+                {"t": s.tenant, "g": gateway, "k": task_filter, "b": before_id, "ret": retention, "d": NOTE_RETENTION_DAYS, "l": limit + 1, "bt": s.task_uuid})
     more = len(rows) > limit
     rows = rows[:limit]
     return {"notes": rows, "more": more, "next_before_id": rows[-1]["note_id"] if more and rows else None,
@@ -442,3 +455,12 @@ def list_dlp_refusals(conn: psycopg.Connection, p: Principal, *, agent_id: str |
     return _all(conn, "SELECT refusal_id, at, agent_id, gateway, tenant_id, route, kind FROM hq.dlp_refusals"
                       " WHERE (%(a)s::text IS NULL OR agent_id = %(a)s) AND (%(k)s::text IS NULL OR kind = %(k)s)"
                       " ORDER BY refusal_id DESC LIMIT %(l)s", {"a": agent_id, "k": kind, "l": limit})
+
+
+def list_vocabulary(conn: psycopg.Connection, p: Principal) -> list[dict]:
+    """The grant vocabulary with its state: `enabled` = the caps of the row are enforced by an executor (only those can be requested)."""
+    from .store import _all
+
+    if p.is_broker or p.is_dispatcher:
+        raise _err(403, "broker_route_forbidden" if p.is_broker else "dispatcher_route_forbidden")
+    return _all(conn, "SELECT pattern, description, default_caps, caps_enforced, caps_enforced AS enabled FROM hq.grantable_operations ORDER BY pattern")

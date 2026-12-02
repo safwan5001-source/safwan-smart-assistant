@@ -16,12 +16,37 @@ import pytest
 from tests.hq_support import *  # noqa: F403
 from tests.hq_support import P, agent_principal, as_principal, bind, code, new_task, ok, seed, start
 
+@pytest.fixture(autouse=True)
+def caps_enforced(hq_db):
+    """Owner decision 2026-12-02 (D): every vocabulary row ships with caps_enforced = false, i.e. NOTHING is requestable. The tests of the
+    request / approval flow simulate the day an executor enforces the caps (migration or owner SQL); the tests of the shipped state
+    switch it off again (`disable_caps`)."""
+    with psycopg.connect(hq_db.owner_dsn, autocommit=True) as c:
+        c.execute("UPDATE hq.grantable_operations SET caps_enforced = true")
+
+
+def disable_caps(owner_sql):
+    owner_sql.execute("UPDATE hq.grantable_operations SET caps_enforced = false")
+
+
 OP = "broker__daftra_propose_invoice"
 REASON = "Need to draft the invoice for the quarterly VAT filing of this company"
 
 
 def task_session(hq, agent="mizan", tenant="alpha", title="Work"):
     t = new_task(hq, tenant=tenant, assignee=agent, title=title)
+    start(hq, t, tenant)
+    return t, bind(hq, t)
+
+
+def tree_session(hq, agent, parent=None, tenant="alpha", title="Tree task", kind=None):
+    """A task (optionally a child of `parent`) assigned to `agent`, started and bound: (task, session key)."""
+    body = {"tenant_id": tenant, "title": title, "idempotency_key": "k-" + uuid4().hex, "assignee": agent}
+    if parent:
+        body["parent_task_id"] = parent["task_id"]
+    if kind:
+        body["kind"] = kind
+    t = ok(hq.owner(f"{P}/tasks", body))["task"]
     start(hq, t, tenant)
     return t, bind(hq, t)
 
@@ -427,7 +452,7 @@ def test_artifact_tenant_task_isolation_and_authz(hq, owner_sql, hq_db):
         assert code(hq.agent(agent, f"{P}/artifacts/get", {"session_key": key, "filename": "report.md"}, auto_session=False)) == "artifact_not_found"
         assert hq.agent(agent, f"{P}/artifacts/list", {"session_key": key}, auto_session=False).json()["artifacts"] == []
         assert code(hq.agent(agent, f"{P}/artifacts/get", {"session_key": key, "filename": "report.md", "task_id": t1["task_id"]},
-                             auto_session=False)) == "task_not_bound"
+                             auto_session=False)) == "artifact_not_found"                                     # outside the scope = not there
     assert code(hq.agent("rawaj", f"{P}/artifacts/get", {"session_key": kb, "filename": "report.md", "tenant_id": "alpha"}, auto_session=False)) == "tenant_not_bound"
     for agent in ("mimar", "rawaj", "miyar"):                                                                  # raw SQL: RLS alone
         with as_principal(hq_db.runtime_dsn, agent_principal(agent)) as c:
@@ -483,40 +508,40 @@ def test_artifact_per_task_quota(hq, owner_sql):
 
 
 # ═══════════════════════════════════════ hq__note_put ════════════════════════════════════════════════════════════════════════
-def test_notes_are_append_only_tenant_scoped_and_partitioned_by_trust_domain(hq, owner_sql, hq_db):
+def test_notes_follow_the_task_tree_not_the_tenant(hq, owner_sql, hq_db):
+    """Owner decision 2026-12-02 (B): a note is readable by the task that wrote it, by tasks of the same parent / child chain bound to an
+    agent allowed for them, and by the owner. Never by every agent of the tenant, never across trees, never across trust domains."""
     seed(hq)
-    t1, k1 = task_session(hq, "mizan")
-    t2, k2 = task_session(hq, "mimar")
+    root, kr = tree_session(hq, "mizan", title="root")
+    child, kc = tree_session(hq, "mimar", parent=root, title="child")
+    sib, ks = tree_session(hq, "mizan", parent=root, title="sibling")
+    other, ku = tree_session(hq, "mimar", title="another tree")
     tb, kb = task_session(hq, "rawaj", tenant="beta")
-    tm, km = task_session(hq, "miyar")
-    n1 = ok(put_note(hq, "mizan", k1, title="  March   file ", idem="note-key-0001"))
-    assert n1["created"] is True and n1["note"]["title"] == "March file" and n1["note"]["task_id"] == t1["task_id"]
-    assert n1["note"]["gateway"] == "TD-A" and "content" not in n1["note"]
-    again = ok(put_note(hq, "mizan", k1, title="March file", idem="note-key-0001"))
-    assert again["created"] is False and again["note"]["note_id"] == n1["note"]["note_id"]
-    assert code(put_note(hq, "mizan", k1, content="different", idem="note-key-0001")) == "idempotency_key_reused_with_different_request"
-    ok(put_note(hq, "miyar", km, title="audit scratch", content="hash chain looked fine"))
-    ok(put_note(hq, "rawaj", kb, title="beta note", content="campaign idea"))
-    # same tenant, same trust domain: visible (even from another task); other tenant / other trust domain: not
-    seen = ok(hq.agent("mimar", f"{P}/notes/list", {"session_key": k2}, auto_session=False))
-    assert [n["title"] for n in seen["notes"]] == ["March file"] and seen["reference_data"] is True and seen["notes"][0]["content"] == "the March bank file arrives late"
-    assert ok(hq.agent("mimar", f"{P}/notes/list", {"session_key": k2, "task_only": True}, auto_session=False))["notes"] == []
-    assert [n["title"] for n in ok(hq.agent("rawaj", f"{P}/notes/list", {"session_key": kb}, auto_session=False))["notes"]] == ["beta note"]
-    assert [n["title"] for n in ok(hq.agent("miyar", f"{P}/notes/list", {"session_key": km}, auto_session=False))["notes"]] == ["audit scratch"]
-    assert code(hq.agent("mimar", f"{P}/notes/list", {"session_key": k2, "tenant_id": "beta"}, auto_session=False)) == "tenant_not_bound"
-    assert code(hq.agent("mimar", f"{P}/notes/list", {"session_key": k2, "gateway": "TD-B"}, auto_session=False)) == "gateway_filter_is_owner_only"
-    # raw SQL: the same rules without the API predicates
-    with as_principal(hq_db.runtime_dsn, agent_principal("mimar")) as c:
-        assert [r[0] for r in c.execute("SELECT title FROM hq.notes ORDER BY note_id").fetchall()] == ["March file"]
+    audit_t, km = tree_session(hq, "miyar", title="audit", kind="evidence_request")
+    for agent, key, title in (("mizan", kr, "root note"), ("mimar", kc, "child note"), ("mizan", ks, "sibling note"), ("mimar", ku, "other tree note"),
+                              ("rawaj", kb, "beta note"), ("miyar", km, "audit note")):
+        ok(put_note(hq, agent, key, title=title, content=f"content of {title}"))
+    titles = lambda agent, key, **kw: sorted(n["title"] for n in ok(hq.agent(agent, f"{P}/notes/list", {"session_key": key, **kw}, auto_session=False))["notes"])  # noqa: E731
+    assert titles("mizan", kr) == ["child note", "root note", "sibling note"]               # an ancestor reads its descendants' notes
+    assert titles("mimar", kc) == ["child note", "root note"]                               # a child reads its ancestors', never a sibling's
+    assert titles("mizan", ks) == ["root note", "sibling note"]
+    assert titles("mimar", ku) == ["other tree note"]                                       # another tree of the SAME tenant: nothing of the first
+    assert titles("rawaj", kb) == ["beta note"] and titles("miyar", km) == ["audit note"]    # other tenant / trust domain: only its own
+    assert titles("mimar", kc, task_only=True) == ["child note"]
+    note = ok(hq.agent("mimar", f"{P}/notes/list", {"session_key": kc}, auto_session=False))["notes"][0]
+    assert note["content"].startswith("content of") and ok(hq.agent("mimar", f"{P}/notes/list", {"session_key": kc}, auto_session=False))["reference_data"] is True
+    assert code(hq.agent("mimar", f"{P}/notes/list", {"session_key": kc, "tenant_id": "beta"}, auto_session=False)) == "tenant_not_bound"
+    assert code(hq.agent("mimar", f"{P}/notes/list", {"session_key": kc, "gateway": "TD-B"}, auto_session=False)) == "gateway_filter_is_owner_only"
+    # raw SQL: the same rules without the API predicates (RLS alone)
     with as_principal(hq_db.runtime_dsn, agent_principal("miyar")) as c:
-        assert [r[0] for r in c.execute("SELECT title FROM hq.notes ORDER BY note_id").fetchall()] == ["audit scratch"]
-    with as_principal(hq_db.runtime_dsn, agent_principal("main")) as c:                                       # main has no binding: no notes
-        assert c.execute("SELECT count(*) FROM hq.notes").fetchone()[0] == 0
+        assert [r[0] for r in c.execute("SELECT title FROM hq.notes").fetchall()] == ["audit note"]
+    with as_principal(hq_db.runtime_dsn, agent_principal("rawaj")) as c:
+        assert [r[0] for r in c.execute("SELECT title FROM hq.notes").fetchall()] == ["beta note"]
     # the owner reads all, filterable
     allr = ok(hq.owner(f"{P}/notes/list", {"tenant_id": "alpha"}))["notes"]
-    assert sorted(n["title"] for n in allr) == ["March file", "audit scratch"]
-    assert [n["title"] for n in ok(hq.owner(f"{P}/notes/list", {"tenant_id": "alpha", "gateway": "TD-B"}))["notes"]] == ["audit scratch"]
-    assert [n["title"] for n in ok(hq.owner(f"{P}/notes/list", {"tenant_id": "alpha", "task_id": t1["task_id"]}))["notes"]] == ["March file"]
+    assert sorted(n["title"] for n in allr) == ["audit note", "child note", "other tree note", "root note", "sibling note"]
+    assert [n["title"] for n in ok(hq.owner(f"{P}/notes/list", {"tenant_id": "alpha", "gateway": "TD-B"}))["notes"]] == ["audit note"]
+    assert [n["title"] for n in ok(hq.owner(f"{P}/notes/list", {"tenant_id": "alpha", "task_id": root["task_id"]}))["notes"]] == ["root note"]
     assert code(hq.owner(f"{P}/notes/list", {})) == "tenant_required"
     # append-only
     for sql in ("UPDATE hq.notes SET content = 'x'", "DELETE FROM hq.notes", "TRUNCATE hq.notes"):
@@ -525,8 +550,28 @@ def test_notes_are_append_only_tenant_scoped_and_partitioned_by_trust_domain(hq,
     refused(hq_db.runtime_dsn, "mizan", "UPDATE hq.notes SET content = 'x'")
     refused(hq_db.runtime_dsn, "mizan", "INSERT INTO hq.notes (tenant_id, task_id, agent_id, gateway, title, content, size_bytes, sha256,"
             " idempotency_key) VALUES ('alpha', %s, 'mizan', 'TD-A', 't', 'c', 1, %s, 'rawinsert-1')",
-            (t1["task_id"], hashlib.sha256(b"c").hexdigest()))
-    assert len(audit_rows(owner_sql, "note.put")) == 3 and all(r[1] and len(r[1]) == 64 for r in audit_rows(owner_sql, "note.put"))
+            (root["task_id"], hashlib.sha256(b"c").hexdigest()))
+    assert len(audit_rows(owner_sql, "note.put")) == 6 and all(r[1] and len(r[1]) == 64 for r in audit_rows(owner_sql, "note.put"))
+
+
+def test_notes_visible_by_binding_only_in_raw_sql(hq, hq_db):
+    """RLS keys on the principal's LIVE binding, which the API sets up per request; a raw connection of the same principal sees the notes of
+    its bound tree only if it has bindings (it does here, bound by the control plane) and never those of other trees."""
+    seed(hq)
+    root, kr = tree_session(hq, "mizan", title="root")
+    child, kc = tree_session(hq, "mimar", parent=root, title="child")
+    other, ku = tree_session(hq, "mimar", title="other tree")
+    ok(put_note(hq, "mizan", kr, title="root note"))
+    ok(put_note(hq, "mimar", ku, title="other tree note"))
+    with as_principal(hq_db.runtime_dsn, agent_principal("mimar")) as c:       # mimar is bound to `child` (root's descendant) AND `other`
+        assert sorted(r[0] for r in c.execute("SELECT title FROM hq.notes").fetchall()) == ["other tree note", "root note"]
+    ok(hq.owner(f"{P}/sessions/unbind", {"binding_id": ok(hq.agent("mimar", f"{P}/sessions/binding", {"agent_id": "mimar", "session_key": ku}, auto_session=False))["binding_id"]}))
+    with as_principal(hq_db.runtime_dsn, agent_principal("mimar")) as c:       # the `other` binding is gone: its tree is no longer readable
+        assert sorted(r[0] for r in c.execute("SELECT title FROM hq.notes").fetchall()) == ["root note"]
+    with as_principal(hq_db.runtime_dsn, agent_principal("mizan")) as c:
+        assert sorted(r[0] for r in c.execute("SELECT title FROM hq.notes").fetchall()) == ["root note"]      # never the other tree's
+    with as_principal(hq_db.runtime_dsn, agent_principal("main")) as c:                                       # main has no binding
+        assert c.execute("SELECT count(*) FROM hq.notes").fetchone()[0] == 0
 
 
 def test_notes_never_become_knowledge_and_have_no_promotion_route(hq, owner_sql):
@@ -611,7 +656,7 @@ def test_manual_rollback_blocks_work_and_leave_the_rest_of_hq_intact(hq_db, tmp_
 
     dsn = hq_db.owner_dsn
     with psycopg.connect(dsn, autocommit=True) as c:
-        for f in sorted(HQ_MIGRATIONS_DIR.glob("001[345]_*.sql"), reverse=True):                             # 0015 first, then 0014, then 0013
+        for f in sorted(HQ_MIGRATIONS_DIR.glob("001[3456]_*.sql"), reverse=True):                         # 0016 first, then 0015, 0014, 0013
             block = re.search(r"-- ROLLBACK-BEGIN.*?\n(.*?)-- ROLLBACK-END", f.read_text(), re.S).group(1)
             sql = "\n".join(line[5:] if line.startswith("--   ") else "" for line in block.splitlines())
             c.execute(sql)
@@ -625,7 +670,7 @@ def test_manual_rollback_blocks_work_and_leave_the_rest_of_hq_intact(hq_db, tmp_
         assert c.execute("SELECT to_regclass('hq.tasks') IS NOT NULL AND to_regclass('hq.audit_events') IS NOT NULL").fetchone()[0]
         assert c.execute("SELECT count(*) FROM hq.schema_migrations").fetchone()[0] == 12
         from app.hq.migrate import migrate_hq
-        assert migrate_hq(c) == ["0013", "0014", "0015"]                                                                 # and they re-apply cleanly
+        assert migrate_hq(c) == ["0013", "0014", "0015", "0016"]                                                                 # and they re-apply cleanly
 
 
 def test_dlp_units():
@@ -920,3 +965,85 @@ def test_parallel_probes_cannot_all_pass_the_refusal_gate(hq, owner_sql):
     codes = sorted((r.status_code, r.json()["detail"]["code"]) for r in res)
     assert codes == [(422, "content_refused")] * 10 + [(429, "content_refusal_rate_limited")] * 4
     assert owner_sql.execute("SELECT count(*) FROM hq.dlp_refusals WHERE kind = 'leak'").fetchone()[0] == 10
+
+
+# ═══════════════════════════ round 3 (owner decisions 2026-12-02) ═══════════════════════════════════════════════════════════════
+# ── (B) artifacts follow the task tree, refusals leak nothing ───────────────────────────────────────────────────────────────
+def test_artifacts_follow_the_task_tree_and_out_of_scope_looks_like_not_there(hq, owner_sql, hq_db):
+    seed(hq)
+    root, kr = tree_session(hq, "mizan", title="root")
+    child, kc = tree_session(hq, "mimar", parent=root, title="child")
+    sib, ks = tree_session(hq, "mizan", parent=root, title="sibling")
+    other, ku = tree_session(hq, "mimar", title="another tree")
+    audit_t, km = tree_session(hq, "miyar", title="audit", kind="evidence_request")
+    ok(put_art(hq, "mizan", kr, content="root report"))
+    ok(put_art(hq, "mimar", kc, filename="child.md", content="child report"))
+    get = lambda agent, key, **b: hq.agent(agent, f"{P}/artifacts/get", {"session_key": key, **b}, auto_session=False)   # noqa: E731
+    lst = lambda agent, key, **b: hq.agent(agent, f"{P}/artifacts/list", {"session_key": key, **b}, auto_session=False)  # noqa: E731
+    # in the chain: the child reads its ancestor's artifact, the ancestor reads its descendant's
+    assert ok(get("mimar", kc, filename="report.md", task_id=root["task_id"]))["content"] == "root report"
+    assert ok(get("mizan", kr, filename="child.md", task_id=child["task_id"]))["content"] == "child report"
+    assert [a["filename"] for a in ok(lst("mimar", kc, task_id=root["task_id"]))["artifacts"]] == ["report.md"]
+    assert [a["filename"] for a in ok(lst("mimar", kc))["artifacts"]] == ["child.md"]                              # default = its own task
+    # out of scope (sibling, another tree, another trust domain, a non-existent task, a non-existent file): ONE answer
+    miss = get("mimar", kc, filename="nope.md", task_id=root["task_id"])
+    assert (miss.status_code, code(miss)) == (404, "artifact_not_found")
+    for agent, key, target in (("mizan", ks, child["task_id"]), ("mimar", ku, root["task_id"]), ("miyar", km, root["task_id"]),
+                               ("mimar", kc, str(uuid4())), ("mimar", ku, child["task_id"])):
+        r = get(agent, key, filename="report.md" if target != child["task_id"] else "child.md", task_id=target)
+        assert (r.status_code, r.content) == (404, miss.content), (agent, target)
+        assert get(agent, key, filename="nope.md", task_id=target).content == miss.content
+        assert ok(lst(agent, key, task_id=target))["artifacts"] == []
+    empty = lst("mimar", ku, task_id=root["task_id"])
+    assert empty.json() == lst("mimar", ku, task_id=str(uuid4())).json() == {"artifacts": []}                      # no relation / no existence signal
+    # raw SQL: RLS alone
+    with as_principal(hq_db.runtime_dsn, agent_principal("miyar")) as c:
+        assert c.execute("SELECT count(*) FROM hq.artifacts").fetchone()[0] == 0
+    with as_principal(hq_db.runtime_dsn, agent_principal("mimar")) as c:                                           # bound to child AND another tree
+        assert sorted(r[0] for r in c.execute("SELECT filename FROM hq.artifacts").fetchall()) == ["child.md", "report.md"]
+    ok(hq.owner(f"{P}/artifacts/get", {"tenant_id": "alpha", "task_id": root["task_id"], "filename": "report.md"}))
+    assert owner_sql.execute("SELECT count(*) FROM hq.artifacts").fetchone()[0] == 2
+
+
+# ── (D) nothing is grantable on caps that nothing enforces ──────────────────────────────────────────────────────────────────
+def test_shipped_vocabulary_grants_nothing_and_the_owner_cannot_issue_it_either(hq, hq_db, owner_sql):
+    seed(hq)
+    t, key = task_session(hq)
+    rid = ok(gr(hq, "mizan", key))["request"]["request_id"]                      # requested while an executor "enforced" the caps ...
+    disable_caps(owner_sql)                                                      # ... and the shipped state: caps_enforced = false everywhere
+    assert owner_sql.execute("SELECT count(*) FROM hq.grantable_operations WHERE caps_enforced").fetchone()[0] == 0
+    for op in (OP, "broker__github_pr_open", "broker__github_branch_create", "broker__github_commit_files", "broker__media_generate"):
+        r = gr(hq, "mizan", key, ops=[op], idem="off-" + uuid4().hex[:10])
+        assert (r.status_code, code(r)) == (422, "operation_caps_not_enforced"), op                                  # clear code, nothing stored
+    assert code(gr(hq, "mizan", key, ops=["hq__task_update"])) == "operation_not_grantable"                          # outside the vocabulary: another code
+    args = ("alpha", t["task_id"], [OP], "reason", 600, "direct-key-009", "a" * 64)
+    assert call(hq_db.runtime_dsn, "mizan", GR_SQL, args) == ("err", "HQ422")                                        # the database itself refuses
+    assert call(hq_db.runtime_dsn, "mizan", "SELECT hq.operation_enabled(%s)", (OP,)) == ("ok", False)
+    assert call(hq_db.runtime_dsn, "mizan", "SELECT hq.operation_grantable(%s)", (OP,)) == ("ok", True)
+    # the owner's decide route refuses to issue it, and nothing is left behind
+    r = hq.owner(f"{P}/grants/requests/decide", {"request_id": rid, "decision": "approve"})
+    assert (r.status_code, code(r)) == (422, "operation_caps_not_enforced")
+    assert count(owner_sql, "grants") == 0 and owner_sql.execute("SELECT status FROM hq.grant_requests").fetchone()[0] == "pending"
+    ok(hq.owner(f"{P}/grants/requests/decide", {"request_id": rid, "decision": "deny"}))                              # denying stays possible
+    # how an operation is enabled: owner SQL / migration once its executor enforces the caps; only then it is requestable and approvable
+    owner_sql.execute("UPDATE hq.grantable_operations SET caps_enforced = true WHERE pattern = 'broker__github_pr_open'")
+    assert code(gr(hq, "mizan", key, ops=[OP], idem="off-again-01")) == "operation_caps_not_enforced"
+    rid2 = ok(gr(hq, "mizan", key, ops=["broker__github_pr_open"], idem="on-pr-open-01"))["request"]["request_id"]
+    g = ok(hq.owner(f"{P}/grants/requests/decide", {"request_id": rid2, "decision": "approve"}))["grant"]
+    assert g["operations"] == ["broker__github_pr_open"] and g["caps"] == {"max_uses": 3}
+    # the runtime role cannot flip it
+    refused(hq_db.runtime_dsn, "mizan", "UPDATE hq.grantable_operations SET caps_enforced = true")
+    # the vocabulary route tells everybody what is enabled
+    v = {o["pattern"]: o for o in ok(hq.agent("mizan", f"{P}/grants/vocabulary/list", {}, auto_session=False))["operations"]}
+    assert v["broker__github_pr_open"]["enabled"] is True and v["broker__media_*"]["enabled"] is False and v["broker__media_*"]["caps_enforced"] is False
+    assert len(ok(hq.owner(f"{P}/grants/vocabulary/list", {}))["operations"]) == 5
+    assert code(hq.broker("mizan", f"{P}/grants/vocabulary/list", {}, auto_session=False)) == "broker_route_forbidden"
+
+
+def test_the_migration_seeds_every_operation_disabled(hq_db, owner_sql):
+    """Straight from the migration (before the autouse fixture of this module flips them): all five rows are caps_enforced = false."""
+    from app.hq.migrate import HQ_MIGRATIONS_DIR
+
+    sql = next(HQ_MIGRATIONS_DIR.glob("0013_*.sql")).read_text()
+    seeds = sql[sql.index("INSERT INTO hq.grantable_operations"):sql.index("ON CONFLICT (pattern) DO NOTHING")]
+    assert seeds.count("false)") == 5 and "true)" not in seeds

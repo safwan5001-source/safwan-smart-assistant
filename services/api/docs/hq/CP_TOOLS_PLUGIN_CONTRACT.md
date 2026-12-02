@@ -5,7 +5,43 @@ For the engine plugin (`plugins/basht-hq/lib/cp-tools.mjs`, client `vendor/hq-cp
 Every call is `POST /internal/v1/hq<path>` signed as the gateway principal exactly like the existing tools
 (`request('POST', path, body, { agent })`; the agent is the HOST's `toolContext.agentId`, never model text).
 
-## CHANGES FOR THE PLUGIN (round 2, independent review; read this first)
+## CHANGES FOR THE PLUGIN, ROUND 3 (owner decisions 2026-12-02; read this before round 2 below)
+
+1. **(A) Oversight reads need a LIVE audit-task session binding.** `POST /audit/oversight-read` and, for an overseer, `POST /oversight/read-grants/list`
+   now REQUIRE `session_key` (the HOST session key of the overseer's audit task: a task of kind `audit_request` or `evidence_request`
+   assigned to it, woken by the dispatcher). The earlier rule "must NOT send session_key" is reversed. Without it: `403 session_binding_required`;
+   an unknown / expired / foreign key: `404 session_not_bound`; a session of an ordinary (non-audit) task:
+   `403 oversight_read_needs_audit_task`. The reply of a read gains `bound_task_id`; every audit event of the read records that task. The audit
+   task may belong to ANY tenant the overseer can read (it need not be one of the grant's tenants). The tool must therefore send
+   `toolContext.sessionKey` and refuse locally (`NO_SESSION`) outside an audit-task session. A stolen overseer key alone reads nothing, not
+   even the list of its grants. `tenant_id` / `task_id` stay forbidden (422).
+2. **(B) Notes and artifacts follow the TASK TREE, not the tenant.** A note / artifact is visible to the task that wrote it and to the tasks
+   in the same parent / child chain (its ancestors and descendants; NOT siblings, NOT other trees), while the reader's session is bound to
+   such a task, within one trust domain (TD-A never sees TD-B's, overseers read only their own audit tree); and to the owner.
+   * `POST /notes/list` now returns only the notes of the presented session's task and its chain (it used to return the whole tenant);
+     `task_only: true` still narrows to the own task. No new field, but expect FEWER notes. A note written by a sibling task is not visible.
+   * `POST /artifacts/get` and `/artifacts/list` take an OPTIONAL `task_id`: a task in the caller's chain (e.g. the parent's) reads its
+     artifacts; default = the own task. Anything outside the scope behaves exactly like something that does not exist: `get` -> `404 artifact_not_found`
+     (byte-identical to a missing file), `list` -> `{"artifacts": []}`. The `409 task_not_bound` for a named task is gone (a typed
+     `tenant_id` other than the bound one is still `409 tenant_not_bound`).
+   * Tools that need to share work between agents must put it in a task chain (child tasks of one parent) instead of relying on the tenant.
+3. **(C) Cross-tenant delegation needs the owner.** `POST /tasks/delegate` (hq__task_delegate, main): when `parent_task_id` belongs to a
+   DIFFERENT tenant than `tenant_id`, the task is created `proposed` (not linked to that parent), the reply has `needs_owner_acceptance: true`,
+   `task.state: "proposed"`, `task.owner_gate: "cross_tenant"`, `task.origin_tenant_id` / `task.origin_task_id`, and nothing wakes it until the
+   OWNER accepts it. `POST /tasks/transition` of such a task by anyone but the owner: `403 cross_tenant_task_needs_owner_acceptance`.
+   New `429 delegation_rate_limited` (main's parentless and cross-tenant delegations: 20 per hour by default). `needs_owner_acceptance` and the
+   three new task fields (`owner_gate`, `origin_tenant_id`, `origin_task_id`; null normally) appear on EVERY task object of the CP. The tool
+   must tell BASHT "proposed, waiting for the owner" and not report the work as started. Same-tenant delegation, owner requests and parentless
+   delegations (audited with `top_level`) behave as before.
+4. **(D) No operation is requestable today.** Every row of the grant vocabulary has `caps_enforced = false` (no executor enforces its caps), so
+   `POST /grants/requests` for ANY of the five operations answers `422 operation_caps_not_enforced` (an operation outside the vocabulary is still
+   `422 operation_not_grantable`), and the owner's decide route refuses to issue one (`422 operation_caps_not_enforced`). New route
+   `POST /grants/vocabulary/list` (body `{}`, agents and owner) -> `{"operations": [{"pattern", "description", "default_caps", "caps_enforced", "enabled"}]}`:
+   `hq__grant_request` should read it and offer only `enabled` operations (today none: the tool will refuse). Operations are switched on by a
+   migration / owner SQL once their executor enforces the caps; the plugin needs no change then. Round 2's item 6 (caps on approval) applies
+   only after that.
+
+## CHANGES FOR THE PLUGIN, ROUND 2 (independent review)
 
 Everything below this section is already updated; this list is what differs from the first version of the contract.
 
@@ -74,7 +110,7 @@ Create: `POST /grants/requests`
   "ttl_seconds": 3600,
   "idempotency_key": "gr-<40 hex>" }
 ```
-`operations`: 1..8 CONCRETE tool names (no `*`), each one of: `broker__daftra_propose*` (any name with that prefix),
+`operations`: 1..8 CONCRETE tool names (no `*`), each one of the vocabulary patterns below AND `enabled` (round 3, D: today NONE is, see the changes): `broker__daftra_propose*` (any name with that prefix),
 `broker__github_branch_create`, `broker__github_commit_files`, `broker__github_pr_open`, `broker__media_*` (any name with that prefix).
 `ttl_seconds`: 60..86400 (default 3600), the requested validity counted from the owner's decision. `reason`: 1..1000 raw, normalised
 (NFKC, whitespace collapsed) to <= 500.
@@ -122,10 +158,10 @@ Errors: 403 `agents_only`, `main_has_no_task_session`, `session_binding_required
 429 `artifact_rate_limited` (60/h), `content_refusal_rate_limited`.
 
 Read back (the task's own assignee, bound session):
-`POST /artifacts/get` `{ "session_key": "...", "filename": "vat-q3-summary.md", "version": 2 (optional = latest) }`
+`POST /artifacts/get` `{ "session_key": "...", "task_id": "<uuid>" (optional), "filename": "vat-q3-summary.md", "version": 2 (optional = latest) }`
 -> `{ "artifact": { ...metadata... }, "content": "...", "reference_data": true, "notice": "..." }`; 404 `artifact_not_found`.
-`POST /artifacts/list` `{ "session_key": "...", "all_versions": false }` -> `{ "artifacts": [ {metadata} ] }` (newest version per file by default).
-Another task's artifacts, another agent's, another tenant's: not found. The owner reads with `tenant_id` + `task_id`.
+`POST /artifacts/list` `{ "session_key": "...", "task_id": "<uuid>" (optional), "all_versions": false }` -> `{ "artifacts": [ {metadata} ] }` (newest version per file by default).
+`task_id` (optional) names another task of the caller's parent / child chain. Anything outside that scope, another agent's, another tenant's, another tree's: not found (same answer as a missing file; `list`: empty). The owner reads with `tenant_id` + `task_id`.
 
 ## hq__note_put  (who: TD-A task agents; overseers in their own audit task)
 
@@ -136,8 +172,8 @@ Another task's artifacts, another agent's, another tenant's: not found. The owne
 ```
 `title` 1..120 chars after normalisation; `content` UTF-8, 1..16384 BYTES. 200 -> `{ "created": true|false, "note": { "note_id", "tenant_id",
 "task_id", "agent_id", "gateway", "title", "size_bytes", "sha256", "created_at" } }`. Notes are append-only (no edit / delete tool),
-belong to the tenant (task kept as provenance), are readable by agents bound to that tenant IN THE SAME TRUST DOMAIN (overseer notes
-are never shown to TD-A agents and the other way round) and by the owner, and **never** become knowledge: promotion is only
+belong to the task that wrote them, are readable by the tasks of the same parent / child chain bound to an agent in the SAME TRUST DOMAIN
+(never by every agent of the tenant, never across trees; overseer notes are never shown to TD-A agents and the other way round) and by the owner, and **never** become knowledge: promotion is only
 `hq__knowledge_propose` (owner approval).
 Errors as for artifacts plus 422 `title_length`; 413 `content_too_large` / `quota_exhausted` (5000 notes per tenant and trust domain and
 1000 per agent and tenant, counted over the 90-day served window only); 429 `note_rate_limited` (60/h).
@@ -148,26 +184,27 @@ newest first, newest 90 days only. Cap what you put into the model context (a pa
 
 ## hq__audit_read, oversight variant (who: miyar / haseen only)
 
-This is a different, grant-based path; it does not use the session binding and must NOT send `session_key`, `tenant_id` or `task_id`
-(422). The legacy bound-tenant path through `POST /audit/list` can stay for tasks without a grant.
+This is a different, grant-based path: the scope comes from the owner's grant, but the call must come from a LIVE session binding to an AUDIT task
+(round 3, A): send `session_key` on the read and on the grants list; never `tenant_id` / `task_id` (422). The legacy bound-tenant path
+through `POST /audit/list` can stay for tasks without a grant (strictly per tenant since 0015).
 
-1. Discover my grants: `POST /oversight/read-grants/list` `{ "active_only": true }` -> `{ "grants": [ { "grant_id", "grantee", "tenant_ids": [...],
+1. Discover my grants: `POST /oversight/read-grants/list` `{ "session_key": "...", "active_only": true }` -> `{ "grants": [ { "grant_id", "grantee", "tenant_ids": [...],
 "event_classes": [...], "allow_detail": bool, "window_from", "window_to", "max_rows", "reason", "valid_from", "expires_at", "status",
 "active": bool, "max_total_rows", "max_calls", "uses": int, "rows_used": int, "last_used_at" } ] }` (only the caller's own; TD-A: 403 `oversight_endpoint_forbidden`).
 2. Read: `POST /audit/oversight-read`
 ```json
-{ "grant_id": "<uuid>", "tenant_ids": ["acme"], "event_classes": ["task", "effect"], "limit": 50,
+{ "session_key": "hook:hq:abc123", "grant_id": "<uuid>", "tenant_ids": ["acme"], "event_classes": ["task", "effect"], "limit": 50,
   "before_seq": 12345, "include_detail": false }
 ```
-Only `grant_id` is required. `tenant_ids` / `event_classes` (optional, omitted = everything the grant covers) must be SUBSETS of the grant's;
+Only `grant_id` and `session_key` are required. `tenant_ids` / `event_classes` (optional, omitted = everything the grant covers) must be SUBSETS of the grant's;
 `tenant_ids` follows `^[a-z][a-z0-9-]{1,47}$` (no wildcard; never an empty list); `limit` 1..200 must not exceed the grant's `max_rows`
 (403 `limit_above_grant`; omitted = `max_rows`); `before_seq` pages (older than that seq); `include_detail` only if the grant has `allow_detail`.
 200 -> `{ "grant_id", "events": [ { "seq", "at", "tenant_id", "task_id", "agent_id", "action", "class", "outcome", "risk", "hash" } ] (+ "detail": {...}
 only with include_detail), "returned": n, "more": bool, "next_before_seq": <seq>|null, "row_cap", "tenants", "classes", "detail": bool,
-"window_from", "window_to", "expires_at", "audit_seq", "budget": { "calls_used", "calls_max", "rows_used", "rows_max" },
+"window_from", "window_to", "expires_at", "audit_seq", "bound_task_id", "budget": { "calls_used", "calls_max", "rows_used", "rows_max" },
 "reference_data": true, "notice": "..." }`. Newest first. Platform-wide events
 (no tenant) are never returned. Every call is itself audited (`oversight.read`) and counts toward 10/min and 200/h per grant.
-Errors: 403 `oversight_endpoint_forbidden` (not miyar/haseen), `oversight_read_grant_not_active` (expired, revoked, not yet valid),
+Errors: 403 `session_binding_required` / `oversight_read_needs_audit_task`, 404 `session_not_bound` (round 3, A), 403 `oversight_endpoint_forbidden` (not miyar/haseen), `oversight_read_grant_not_active` (expired, revoked, not yet valid),
 `oversight_read_budget_exhausted`, `tenant_not_in_grant`, `event_class_not_in_grant`, `detail_not_in_grant`, `limit_above_grant`; 404 `oversight_read_grant_not_found` (unknown or someone
 else's grant); 429 `oversight_read_rate_limited` (per grant 10/min 200/h, per grantee 20/min 400/h); 422 on shape (wildcard tenant, empty list, unknown class,
 `limit` out of range, extra field).

@@ -49,7 +49,7 @@ def delegate(conn: psycopg.Connection, p: Principal, *, tenant: str, title: str,
     """kind `work`: a specialist (never main / miyar / haseen when BASHT delegates). kind `audit_request` (Phase 4): BASHT's
     administrative authority to ASSIGN an audit / inspection to miyar or haseen; the overseer alone (or the owner) then moves it
     and writes its judgment as an append-only report (migrations_hq/0011 tasks_audit_independence_guard)."""
-    from .store import _one, audit, create_task
+    from .store import _all, _one, audit, create_task
 
     if not _coordinator(p):
         raise _err(403, "owner_or_coordinator_only", tenant=tenant)
@@ -60,8 +60,29 @@ def delegate(conn: psycopg.Connection, p: Principal, *, tenant: str, title: str,
             raise _err(422, "audit_request_goes_to_oversight", tenant=tenant)
     elif not p.is_owner and assignee in NOT_DELEGABLE_BY_MAIN:
         raise _err(403, "not_delegable_by_main", tenant=tenant)
+    # (C, owner decision 2026-12-02) BASHT has no session binding, so "the context it delegates from" is `parent_task_id`. A parent that
+    # belongs to ANOTHER tenant makes this a cross-tenant delegation: the task is created PROPOSED for the owner (migrations_hq/0016) and
+    # the dispatcher does not wake it until the owner accepts. Same-tenant parents, owner requests and parentless (top-level) delegations
+    # keep working; main's parentless / cross-tenant delegations are rate limited.
+    cross: tuple[str, UUID] | None = None
+    create_parent = parent_task_id
+    if not p.is_owner and parent_task_id is not None:
+        homes = sorted(r["tenant_id"] for r in _all(conn, "SELECT tenant_id FROM hq.tasks WHERE task_id = %s AND hq.agent_can_access(tenant_id, 'read')",
+                                                    (parent_task_id,)))
+        if not homes:
+            raise _err(404, "parent_not_found", tenant=tenant)
+        if tenant not in homes:
+            cross, create_parent = (homes[0], parent_task_id), None
+    if not p.is_owner and (parent_task_id is None or cross is not None):
+        conn.execute("SELECT pg_advisory_xact_lock(726202423)")
+        limit = (_one(conn, "SELECT value FROM hq.limits WHERE name = 'delegations_without_parent_per_main_per_hour'") or {"value": 20})["value"]
+        used = _one(conn, "SELECT count(*) AS n FROM hq.task_dispatches d JOIN hq.tasks t USING (tenant_id, task_id)"
+                          " WHERE d.requested_by = 'agent:main' AND d.created_at > now() - interval '1 hour'"
+                          " AND (t.parent_task_id IS NULL OR t.owner_gate IS NOT NULL)")["n"]
+        if used >= limit:
+            raise _err(429, "delegation_rate_limited", tenant=tenant)
     r = create_task(conn, p, tenant=tenant, title=title, idempotency_key=idempotency_key, assignee=assignee,
-                    parent_task_id=parent_task_id, kind=kind)
+                    parent_task_id=create_parent, kind=kind, cross_tenant_origin=cross)
     task = r["task"]
     conn.execute("INSERT INTO hq.task_dispatches (tenant_id, task_id, agent_id, brief, requested_by, kind) VALUES (%s, %s, %s, %s, %s, %s)"
                  " ON CONFLICT (tenant_id, task_id) DO NOTHING", (tenant, task["task_id"], assignee, brief.strip(), p.short_ref, kind))
@@ -70,8 +91,14 @@ def delegate(conn: psycopg.Connection, p: Principal, *, tenant: str, title: str,
     if d is not None and d.pop("brief") != brief.strip():
         raise _err(409, "idempotency_key_reused_with_different_request", tenant=tenant)     # P3-R M6: never silently drop a new brief
     if r["created"]:
-        audit(conn, p, "task.delegate", "pending", tenant=tenant, task=task["task_id"], detail={"assignee": assignee, "kind": kind})
-    return {"created": r["created"], "task": task, "dispatch": d}
+        audit(conn, p, "task.delegate", "proposed" if cross else "pending", tenant=tenant, task=task["task_id"],
+              detail={"assignee": assignee, "kind": kind, **({"top_level": True} if not p.is_owner and parent_task_id is None else {})})
+        if cross:
+            detail = {"origin_tenant": cross[0], "origin_task": str(cross[1]), "target_tenant": tenant, "assignee": assignee, "kind": kind,
+                      "notify_owner": True}
+            audit(conn, p, "task.delegate_cross_tenant", "proposed", tenant=tenant, task=task["task_id"], detail=detail)
+            audit(conn, p, "task.delegate_cross_tenant", "proposed_outbound", tenant=cross[0], task=cross[1], detail=detail)
+    return {"created": r["created"], "task": task, "dispatch": d, "needs_owner_acceptance": task["owner_gate"] is not None}
 
 
 def _hook_target(gateway: str) -> tuple[str | None, str | None]:
@@ -150,6 +177,9 @@ def dispatch_pending(conn: psycopg.Connection, p: Principal, *, limit: int = 20)
 
 def _dispatch_one(conn, p, r, mark, audit, bind_session, preflight_reasons, quota_mod) -> None:  # noqa: ANN001
     if True:  # (kept indented as one block: the gates in wake-up order)
+        if r["state"] == "proposed":                                    # a cross-tenant delegation waits for the OWNER (migrations_hq/0016)
+            mark("pending", "awaiting_owner_acceptance")
+            return
         if r["state"] not in ("assigned", "in_progress"):
             mark("cancelled", f"task_{r['state']}")
             return

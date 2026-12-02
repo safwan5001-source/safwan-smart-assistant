@@ -10,6 +10,9 @@ call, an expiry. Revocable at any time, never widened (a new scope is a new gran
   POST /audit/oversight-read           miyar / haseen only (TD-B): audit events of the grant's tenants and classes, field-reduced,
                                        capped, rate-limited; each call is itself audited (`oversight.read`: who, which grant, rows).
 TD-A principals (main included), the broker, the dispatcher and the owner are refused on the read route (the owner reads with /audit/list).
+(A, owner decision 2026-12-02) The overseer must ALSO hold a LIVE session binding to an AUDIT task (kind audit_request / evidence_request) and
+send its session key on the read and on the list of its own grants: a stolen overseer key alone reads nothing, and every event of the read
+records the bound task.
 POST /audit/list stays strictly per tenant (the old `all_tenants` switch was removed by migration 0015): this grant is the ONLY way an
 overseer reads another tenant's audit events.
 All the decisions of the read are taken in SQL (hq.oversight_read, SECURITY DEFINER), so a bug here cannot widen a grant.
@@ -93,11 +96,28 @@ def create_grant(conn: psycopg.Connection, p: Principal, *, grantee: str, tenant
     return row
 
 
-def list_grants(conn: psycopg.Connection, p: Principal, *, grantee: str | None, active_only: bool) -> list[dict]:
+def _audit_scope(conn: psycopg.Connection, p: Principal, session_key: str | None):
+    """(A) The live binding of the overseer to an audit task: tenant and task come from the binding, never from the request."""
+    from .store import resolve_scope
+
+    if session_key is None:
+        raise _err(403, "session_binding_required")
+    s = resolve_scope(conn, p, session_key=session_key, tenant=None, task_id=None, need_tenant=True, need_task=True)
+    kind = conn.execute("SELECT kind FROM hq.tasks WHERE tenant_id = %s AND task_id = %s", (s.tenant, s.task_uuid)).fetchone()
+    if kind is None or kind[0] not in ("audit_request", "evidence_request"):          # the PRESENTED session must be the audit task's
+        raise _err(403, "oversight_read_needs_audit_task", tenant=s.tenant, task=s.task_uuid)
+    return s
+
+
+def list_grants(conn: psycopg.Connection, p: Principal, *, grantee: str | None, active_only: bool, session_key: str | None = None) -> list[dict]:
     from .store import _all
 
     if not (p.is_owner or p.is_overseer):
         raise _err(403, "oversight_endpoint_forbidden")
+    if p.is_overseer:
+        _audit_scope(conn, p, session_key)
+    elif session_key is not None:
+        raise _err(422, "session_key_not_for_owner")
     if p.is_overseer and grantee not in (None, p.agent_id):
         raise _err(403, "oversight_grants_of_another_agent")
     who = grantee if p.is_owner else p.agent_id
@@ -126,18 +146,22 @@ def revoke_grant(conn: psycopg.Connection, p: Principal, *, grant_id: UUID, reas
     return row
 
 
-def read(conn: psycopg.Connection, p: Principal, *, grant_id: UUID, tenant_ids: list[str] | None, event_classes: list[str] | None,
+def read(conn: psycopg.Connection, p: Principal, *, session_key: str | None, grant_id: UUID, tenant_ids: list[str] | None, event_classes: list[str] | None,
          limit: int | None, before_seq: int | None, include_detail: bool) -> dict:
     if not p.is_overseer:      # TD-A (main included), the owner, any other principal: refused (and audited as refused.oversight_read)
         raise _err(403, "oversight_endpoint_forbidden")
+    s = _audit_scope(conn, p, session_key)
     try:
         with conn.transaction():
-            result = conn.execute("SELECT hq.oversight_read(%s, %s, %s, %s, %s, %s)",
+            result = conn.execute("SELECT hq.oversight_read(%s, %s, %s, %s, %s, %s, %s, %s)",
                                   (grant_id, sorted(set(tenant_ids)) if tenant_ids is not None else None,
                                    sorted(set(event_classes)) if event_classes is not None else None, limit, before_seq,
-                                   include_detail)).fetchone()[0]
+                                   include_detail, s.tenant, s.task_uuid)).fetchone()[0]
     except psycopg.Error as exc:
         state, text = getattr(exc, "sqlstate", None), str(exc)
+        if state == "HQ401":
+            raise _err(403, "oversight_read_needs_audit_task" if "not an audit task" in text else "session_binding_required",
+                       tenant=s.tenant, task=s.task_uuid) from None
         if state == "HQ404":
             raise _err(404, "oversight_read_grant_not_found") from None
         if state == "HQ403":
