@@ -1,0 +1,543 @@
+"""CP tools (HQ track 0013): hq__grant_request, hq__artifact_put, hq__note_put (docs/hq/CP_TOOLS_DESIGN.md).
+
+What is pinned here: tenant and task are derived from the live session binding and can never be named by a write body; a grant request
+is only a PENDING row until the owner decides (nothing effective before, denial / expiry audited); artifacts are immutable, versioned,
+hash-checked and readable only by the task's assignee and the owner; notes are append-only, tenant-scoped, partitioned by trust domain
+(TD-A never sees TD-B's and the other way round) and never become knowledge; DLP runs before anything is stored; every role that must
+be refused is refused (owner, main, overseers where they have no powers, broker, dispatcher, another tenant, an unbound session).
+"""
+import hashlib
+import json
+from uuid import uuid4
+
+import psycopg
+import pytest
+
+from tests.hq_support import *  # noqa: F403
+from tests.hq_support import P, agent_principal, as_principal, bind, code, new_task, ok, seed, start
+
+OP = "broker__daftra_propose_invoice"
+REASON = "Need to draft the invoice for the quarterly VAT filing of this company"
+
+
+def task_session(hq, agent="mizan", tenant="alpha", title="Work"):
+    t = new_task(hq, tenant=tenant, assignee=agent, title=title)
+    start(hq, t, tenant)
+    return t, bind(hq, t)
+
+
+def gr(hq, agent, key, ops=(OP,), reason=REASON, ttl=1800, idem=None, **kw):
+    return hq.agent(agent, f"{P}/grants/requests", {"session_key": key, "operations": list(ops), "reason": reason, "ttl_seconds": ttl,
+                                                    "idempotency_key": idem or "gr-" + uuid4().hex[:16], **kw}, auto_session=False)
+
+
+def put_art(hq, agent, key, filename="report.md", media="text/markdown", content="# Findings\nall good\n", idem=None, **kw):
+    return hq.agent(agent, f"{P}/artifacts/put", {"session_key": key, "filename": filename, "media_type": media, "content": content,
+                                                  "idempotency_key": idem or "ar-" + uuid4().hex[:16], **kw}, auto_session=False)
+
+
+def put_note(hq, agent, key, title="Reconciliation", content="the March bank file arrives late", idem=None, **kw):
+    return hq.agent(agent, f"{P}/notes/put", {"session_key": key, "title": title, "content": content,
+                                              "idempotency_key": idem or "nt-" + uuid4().hex[:16], **kw}, auto_session=False)
+
+
+def refused(dsn, agent, sql, params=None):
+    """Raw SQL as the runtime login acting as `agent`: it must be refused (each statement in its own transaction)."""
+    with as_principal(dsn, agent_principal(agent)) as c, pytest.raises(psycopg.errors.InsufficientPrivilege):
+        c.execute(sql, params)
+
+
+def audit_rows(owner_sql, action):
+    return owner_sql.execute("SELECT outcome, params_digest, detail, tenant_id, task_id, agent_id FROM hq.audit_events WHERE action = %s"
+                             " ORDER BY seq", (action,)).fetchall()
+
+
+def count(owner_sql, table):
+    return owner_sql.execute(f"SELECT count(*) FROM hq.{table}").fetchone()[0]
+
+
+# ═══════════════════════════════════════ hq__grant_request ═══════════════════════════════════════════════════════════════════
+def test_grant_request_is_pending_until_the_owner_approves_then_task_scoped(hq, owner_sql):
+    seed(hq)
+    task, key = task_session(hq)
+    other, _ = task_session(hq, title="Another task")
+    r = ok(gr(hq, "mizan", key))
+    assert r["created"] is True and r["request"]["status"] == "pending" and r["request"]["task_id"] == task["task_id"]
+    assert r["request"]["tenant_id"] == "alpha" and r["request"]["agent_id"] == "mizan" and r["request"]["operations"] == [OP]
+    # nothing is effective: no hq.grants row, no active grant for the op
+    assert count(owner_sql, "grants") == 0
+    chk = {"agent_id": "mizan", "operation": OP, "session_key": key}
+    assert ok(hq.agent("mizan", f"{P}/grants/check", chk, auto_session=False))["active"] is False
+    # the owner sees it and decides; approval can only narrow
+    pending = ok(hq.owner(f"{P}/grants/requests/list", {"status": "pending"}))["requests"]
+    assert [x["request_id"] for x in pending] == [r["request"]["request_id"]]
+    assert code(hq.owner(f"{P}/grants/requests/decide", {"request_id": r["request"]["request_id"], "decision": "approve",
+                                                         "operations": ["broker__media_generate"]})) == "approved_operations_not_subset"
+    assert code(hq.owner(f"{P}/grants/requests/decide", {"request_id": r["request"]["request_id"], "decision": "approve",
+                                                         "ttl_seconds": 3600})) == "approved_ttl_out_of_range"      # asked 1800
+    d = ok(hq.owner(f"{P}/grants/requests/decide", {"request_id": r["request"]["request_id"], "decision": "approve", "ttl_seconds": 600,
+                                                    "note": "ok for this task only"}))
+    assert d["request"]["status"] == "approved" and d["request"]["approved_ttl_seconds"] == 600 and d["grant"]["grantor"] == "owner"
+    assert d["grant"]["task_ids"] == [task["task_id"]] and d["grant"]["operations"] == [OP] and d["grant"]["grantee"] == "mizan"
+    assert ok(hq.agent("mizan", f"{P}/grants/check", chk, auto_session=False))["active"] is True
+    # task-scoped: not for any other task of the same agent
+    other_key = bind(hq, other)
+    assert ok(hq.agent("mizan", f"{P}/grants/check", {**chk, "session_key": other_key}, auto_session=False))["active"] is False
+    # the agent reads the status of its OWN request, with the owner's identity masked
+    mine = ok(hq.agent("mizan", f"{P}/grants/requests/list", {"session_key": key}, auto_session=False))["requests"]
+    assert [(x["status"], x["decided_by"]) for x in mine] == [("approved", "owner")]
+    assert [x[0] for x in audit_rows(owner_sql, "grant_request.create")] == ["pending"]
+    assert [x[0] for x in audit_rows(owner_sql, "grant_request.decide")] == ["approved"]
+    assert [x[0] for x in audit_rows(owner_sql, "grant.issue")] == ["ok"]
+
+
+def test_denial_and_double_decision(hq, owner_sql):
+    seed(hq)
+    _, key = task_session(hq)
+    rid = ok(gr(hq, "mizan", key))["request"]["request_id"]
+    d = ok(hq.owner(f"{P}/grants/requests/decide", {"request_id": rid, "decision": "deny", "note": "not now"}))
+    assert d["request"]["status"] == "denied" and d["grant"] is None and count(owner_sql, "grants") == 0
+    assert code(hq.owner(f"{P}/grants/requests/decide", {"request_id": rid, "decision": "approve"})) == "grant_request_not_pending"
+    assert hq.owner(f"{P}/grants/requests/decide", {"request_id": rid, "decision": "deny", "operations": [OP]}).status_code == 422
+    assert [x[0] for x in audit_rows(owner_sql, "grant_request.decide")] == ["denied"]
+    assert code(hq.owner(f"{P}/grants/requests/decide", {"request_id": str(uuid4()), "decision": "deny"})) == "grant_request_not_found"
+
+
+def test_expired_request_is_swept_audited_and_cannot_be_approved(hq, owner_sql):
+    seed(hq)
+    _, key = task_session(hq)
+    rid = ok(gr(hq, "mizan", key))["request"]["request_id"]
+    owner_sql.execute("SET session_replication_role = replica")        # only to move the clock (the guard would refuse the edit)
+    owner_sql.execute("UPDATE hq.grant_requests SET requested_at = now() - interval '3 hours', expires_at = now() - interval '1 hour'")
+    owner_sql.execute("SET session_replication_role = origin")
+    mine = ok(hq.agent("mizan", f"{P}/grants/requests/list", {"session_key": key}, auto_session=False))["requests"]
+    assert [x["status"] for x in mine] == ["expired"]
+    assert code(hq.owner(f"{P}/grants/requests/decide", {"request_id": rid, "decision": "approve"})) == "grant_request_expired"
+    ok(hq.owner(f"{P}/grants/requests/list", {}))                       # a second look never double-audits the expiry
+    rows = audit_rows(owner_sql, "grant_request.expire")
+    assert len(rows) == 1 and rows[0][0] == "expired" and rows[0][5] == "mizan" and count(owner_sql, "grants") == 0
+
+
+def test_grant_request_validation_and_dlp(hq):
+    seed(hq)
+    _, key = task_session(hq)
+    assert code(gr(hq, "mizan", key, ops=["hq__task_update"])) == "operation_not_grantable"             # outside the grant vocabulary
+    assert code(gr(hq, "mizan", key, ops=["broker__media_*"])) == "operation_invalid"                    # never a wildcard
+    assert code(gr(hq, "mizan", key, ops=["BROKER__X"])) == "operation_invalid"
+    assert gr(hq, "mizan", key, ops=[]).status_code == 422 and gr(hq, "mizan", key, ops=[OP] * 9).status_code == 422
+    assert gr(hq, "mizan", key, ttl=86401).status_code == 422 and gr(hq, "mizan", key, ttl=10).status_code == 422
+    assert gr(hq, "mizan", key, reason="").status_code == 422
+    assert gr(hq, "mizan", key, tenant_id="alpha").status_code == 422                                    # extra="forbid": no tenant field
+    assert gr(hq, "mizan", key, task_id=str(uuid4())).status_code == 422
+    assert gr(hq, "mizan", key, idem="short").status_code == 422
+    assert code(gr(hq, "mizan", key, reason="use key AKIAABCDEFGHIJKLMNOP for it")) == "dlp_secret_detected"
+    assert code(gr(hq, "mizan", key, reason="invoice‮gnp.exe")) == "hidden_characters_refused"
+    assert code(gr(hq, "mizan", key, reason="invoice for beta ltd")) == "dlp_leak_detected"              # another tenant's identifier
+    ok(gr(hq, "mizan", key, reason="  Draft   the invoice\n\tfor Q3  ", idem="norm-0001"))
+    r = ok(hq.agent("mizan", f"{P}/grants/requests/list", {"session_key": key}, auto_session=False))["requests"]
+    assert r[0]["reason"] == "Draft the invoice for Q3"                                                  # normalised
+
+
+def test_grant_request_idempotency_and_limits(hq, owner_sql):
+    seed(hq)
+    _, key = task_session(hq)
+    a = ok(gr(hq, "mizan", key, idem="idem-key-0001"))
+    b = ok(gr(hq, "mizan", key, idem="idem-key-0001"))
+    assert (a["created"], b["created"]) == (True, False) and a["request"]["request_id"] == b["request"]["request_id"]
+    assert count(owner_sql, "grant_requests") == 1 and len(audit_rows(owner_sql, "grant_request.create")) == 1
+    assert code(gr(hq, "mizan", key, idem="idem-key-0001", ttl=900)) == "idempotency_key_reused_with_different_request"
+    assert code(gr(hq, "mizan", key, idem="idem-key-0001", ops=["broker__github_pr_open"])) == "idempotency_key_reused_with_different_request"
+    for i in range(4):                                                                                    # 5 pending is the cap
+        ok(gr(hq, "mizan", key, idem=f"idem-fill-{i:04d}"))
+    assert code(gr(hq, "mizan", key, idem="idem-over-0001")) == "grant_request_rate_limited"
+    assert count(owner_sql, "grant_requests") == 5
+
+
+def test_grant_request_authz_matrix(hq):
+    seed(hq)
+    _, key = task_session(hq)
+    _, mkey = task_session(hq, agent="miyar")
+    assert code(hq.owner(f"{P}/grants/requests", {"operations": [OP], "reason": REASON, "idempotency_key": "own-key-0001"})) == "agents_only"
+    assert code(gr(hq, "main", key)) == "main_has_no_task_session"
+    assert code(gr(hq, "miyar", mkey)) == "oversight_has_no_execution_powers"                             # overseers have none
+    body = {"operations": [OP], "reason": REASON, "idempotency_key": "nokey-00001"}
+    assert code(hq.agent("mizan", f"{P}/grants/requests", body, auto_session=False)) == "session_binding_required"
+    assert code(gr(hq, "mimar", key)) == "session_not_bound"                                               # someone else's session key
+    assert code(hq.broker("mizan", f"{P}/grants/requests", {**body, "session_key": key}, auto_session=False)) == "broker_route_forbidden"
+    assert code(hq.dispatcher(f"{P}/grants/requests", {**body, "session_key": key})) == "dispatcher_route_forbidden"
+    assert hq.agent("mizan", f"{P}/grants/requests/decide", {"request_id": str(uuid4()), "decision": "approve"}, auto_session=False).status_code == 403
+    # an agent cannot read another agent's / scope's requests
+    assert code(hq.agent("mizan", f"{P}/grants/requests/list", {"session_key": key, "agent_id": "mimar"}, auto_session=False)) == \
+        "grant_requests_of_another_scope"
+    assert code(hq.agent("mizan", f"{P}/grants/requests/list", {"session_key": key, "tenant_id": "beta"}, auto_session=False)) in \
+        ("tenant_not_bound", "grant_requests_of_another_scope")
+
+
+def test_requests_are_private_to_their_agent_and_a_finished_task_cannot_be_approved(hq, owner_sql, hq_db):
+    seed(hq)
+    t1, k1 = task_session(hq, "mizan")
+    _, k2 = task_session(hq, "mimar")
+    ok(gr(hq, "mizan", k1))
+    assert ok(hq.agent("mimar", f"{P}/grants/requests/list", {"session_key": k2}, auto_session=False))["requests"] == []
+    with as_principal(hq_db.runtime_dsn, agent_principal("mimar")) as c:                                   # RLS alone, raw SQL
+        assert c.execute("SELECT count(*) FROM hq.grant_requests").fetchone()[0] == 0
+    refused(hq_db.runtime_dsn, "mimar", "INSERT INTO hq.grant_requests (tenant_id, task_id, agent_id, operations, reason, ttl_seconds,"
+            " idempotency_key, request_digest, expires_at) VALUES ('alpha', %s, 'mimar', ARRAY['x'], 'r', 60, 'abcdefgh', %s,"
+            " now() + interval '1 hour')", (t1["task_id"], "a" * 64))
+    with as_principal(hq_db.runtime_dsn, agent_principal("mizan")) as c:
+        assert c.execute("SELECT count(*) FROM hq.grant_requests").fetchone()[0] == 1
+        assert c.execute("UPDATE hq.grant_requests SET status = 'approved'").rowcount == 0                 # an agent never decides (RLS)
+    rid = ok(hq.owner(f"{P}/grants/requests/list", {}))["requests"][0]["request_id"]
+    ok(hq.owner(f"{P}/tasks/transition", {"tenant_id": "alpha", "task_id": t1["task_id"], "to_state": "done"}))
+    assert code(hq.owner(f"{P}/grants/requests/decide", {"request_id": rid, "decision": "approve"})) == "task_no_longer_assigned_to_agent"
+    assert count(owner_sql, "grants") == 0
+    ok(hq.owner(f"{P}/grants/requests/decide", {"request_id": rid, "decision": "deny"}))                    # denying is still possible
+    with pytest.raises(psycopg.errors.Error):                                                              # a decided request is final (even for the owner)
+        owner_sql.execute("UPDATE hq.grant_requests SET status = 'pending', decided_by = NULL, decided_at = NULL")
+
+
+def test_grant_request_session_binding_is_live(hq):
+    seed(hq)
+    t, key = task_session(hq)
+    bid = ok(hq.agent("mizan", f"{P}/sessions/binding", {"agent_id": "mizan", "session_key": key}, auto_session=False))["binding_id"]
+    ok(hq.owner(f"{P}/sessions/unbind", {"binding_id": bid}))
+    assert code(gr(hq, "mizan", key)) == "session_not_bound"
+
+
+# ═══════════════════════════════════════ hq__artifact_put ════════════════════════════════════════════════════════════════════
+def test_artifact_versions_hash_idempotency_and_readback(hq, owner_sql):
+    seed(hq)
+    t, key = task_session(hq)
+    c1 = "# Findings\nall good\n"
+    a = ok(put_art(hq, "mizan", key, content=c1, idem="art-key-00001"))
+    assert a["created"] is True and a["artifact"]["version"] == 1 and a["artifact"]["sha256"] == hashlib.sha256(c1.encode()).hexdigest()
+    assert a["artifact"]["task_id"] == t["task_id"] and a["artifact"]["tenant_id"] == "alpha" and a["artifact"]["size_bytes"] == len(c1)
+    assert "content" not in a["artifact"]
+    again = ok(put_art(hq, "mizan", key, content=c1, idem="art-key-00001"))
+    assert again["created"] is False and again["artifact"]["artifact_id"] == a["artifact"]["artifact_id"]
+    assert code(put_art(hq, "mizan", key, content="# other\n", idem="art-key-00001")) == "idempotency_key_reused_with_different_request"
+    assert code(put_art(hq, "mizan", key, content=c1, filename="other.md", idem="art-key-00001")) == "idempotency_key_reused_with_different_request"
+    v2 = ok(put_art(hq, "mizan", key, content="# Findings v2\n"))
+    assert v2["artifact"]["version"] == 2
+    ok(put_art(hq, "mizan", key, filename="data.csv", media="text/csv", content="a,b\n1,2\n"))
+    latest = ok(hq.agent("mizan", f"{P}/artifacts/get", {"session_key": key, "filename": "report.md"}, auto_session=False))
+    assert latest["artifact"]["version"] == 2 and latest["content"] == "# Findings v2\n" and latest["reference_data"] is True
+    first = ok(hq.agent("mizan", f"{P}/artifacts/get", {"session_key": key, "filename": "report.md", "version": 1}, auto_session=False))
+    assert first["content"] == c1
+    lst = ok(hq.agent("mizan", f"{P}/artifacts/list", {"session_key": key}, auto_session=False))["artifacts"]
+    assert [(x["filename"], x["version"]) for x in lst] == [("data.csv", 1), ("report.md", 2)]
+    allv = ok(hq.agent("mizan", f"{P}/artifacts/list", {"session_key": key, "all_versions": True}, auto_session=False))["artifacts"]
+    assert len(allv) == 3
+    # the owner reads any task's artifacts by naming tenant + task
+    own = ok(hq.owner(f"{P}/artifacts/get", {"tenant_id": "alpha", "task_id": t["task_id"], "filename": "report.md", "version": 1}))
+    assert own["content"] == c1
+    assert code(hq.agent("mizan", f"{P}/artifacts/get", {"session_key": key, "filename": "nope.md"}, auto_session=False)) == "artifact_not_found"
+    # audit: the hash only, never the content
+    rows = audit_rows(owner_sql, "artifact.put")
+    assert len(rows) == 3 and rows[0][1] == a["artifact"]["sha256"] and "Findings" not in json.dumps([r[2] for r in rows])
+    assert rows[0][2]["filename"] == "report.md" and rows[0][2]["version"] == 1
+
+
+def test_artifact_filename_media_type_and_content_validation(hq, owner_sql):
+    seed(hq)
+    _, key = task_session(hq)
+    for bad in ("../x.md", "a/b.md", "a\\b.md", "A.md", ".md", "x..md", "x.md.", "x y.md", "x.exe", "", "x" * 120 + ".md", "%2e%2e.md", "x\u0000.md"):
+        r = put_art(hq, "mizan", key, filename=bad)
+        assert r.status_code == 422, bad
+    assert code(put_art(hq, "mizan", key, filename="page.html", media="text/html")) == "media_type_not_allowed"
+    assert code(put_art(hq, "mizan", key, filename="x.svg", media="image/svg+xml")) == "media_type_not_allowed"
+    assert code(put_art(hq, "mizan", key, filename="x.json", media="text/plain")) == "filename_invalid"       # extension must match the type
+    assert code(put_art(hq, "mizan", key, filename="x.json", media="application/json", content="{not json")) == "artifact_invalid_json"
+    ok(put_art(hq, "mizan", key, filename="x.json", media="application/json", content='{"a": [1, 2]}'))
+    assert code(put_art(hq, "mizan", key, content="   \n")) == "content_empty"
+    assert put_art(hq, "mizan", key, content="").status_code == 422
+    assert code(put_art(hq, "mizan", key, content="a‮b")) == "hidden_characters_refused"
+    assert code(put_art(hq, "mizan", key, content="a\u0000b")) == "hidden_characters_refused"
+    assert code(put_art(hq, "mizan", key, content="a​b")) == "hidden_characters_refused"                 # zero-width space
+    ok(put_art(hq, "mizan", key, filename="ar.txt", media="text/plain", content="مرحبا‌بالعالم\ttab\nline\r\n"))   # ZWNJ + Arabic are fine
+    assert put_art(hq, "mizan", key, tenant_id="alpha").status_code == 422 and put_art(hq, "mizan", key, task_id=str(uuid4())).status_code == 422
+    assert put_art(hq, "mizan", key, version=3).status_code == 422 and put_art(hq, "mizan", key, sha256="a" * 64).status_code == 422
+
+
+def test_artifact_size_cap_is_in_bytes(hq, owner_sql):
+    seed(hq)
+    _, key = task_session(hq)
+    big = "x" * (256 * 1024)
+    assert ok(put_art(hq, "mizan", key, filename="big.txt", media="text/plain", content=big))["artifact"]["size_bytes"] == 256 * 1024
+    r = put_art(hq, "mizan", key, filename="big2.txt", media="text/plain", content=big + "x")
+    assert r.status_code == 413 and code(r) == "content_too_large"
+    r = put_art(hq, "mizan", key, filename="big3.txt", media="text/plain", content="ب" * (128 * 1024 + 1))   # 2 bytes each: over in bytes, not in characters
+    assert r.status_code == 413 and code(r) == "content_too_large"
+    assert count(owner_sql, "artifacts") == 1
+
+
+def test_artifact_dlp_nothing_is_stored_and_no_value_or_foreign_tenant_is_echoed(hq, owner_sql):
+    seed(hq)
+    _, key = task_session(hq)
+    ok(hq.owner(f"{P}/knowledge/leak-markers", {"kind": "canary", "value": "CANARY-7Q9X-ZEBRA"}))
+    cases = {
+        "dlp_secret_detected": ["-----BEGIN RSA PRIVATE KEY-----\nabc", "key AKIAABCDEFGHIJKLMNOP", "ghp_" + "a" * 36,
+                                "token: sk-ant-" + "b" * 30, "Authorization: Bearer " + "c" * 30, "postgres://user:hunter2xx@db.internal/x",
+                                "password = Sup3rSecretValue", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijk"],
+        "dlp_leak_detected": ["customer of beta ltd", "see CANARY-7Q9X-ZEBRA", "call 0551234567", "رقم الجوال +966 55 123 4567"],
+    }
+    for expected, texts in cases.items():
+        for t in texts:
+            r = put_art(hq, "mizan", key, content=t)
+            assert (r.status_code, code(r)) == (422, expected), t
+            assert t not in json.dumps(r.json())                                    # never the value
+            assert all(set(f) == {"field", "kind"} for f in r.json()["detail"]["findings"])   # never a (foreign) tenant id
+    r = put_art(hq, "mizan", key, content="customer of beta ltd")
+    assert r.json()["detail"]["findings"] == [{"field": "content", "kind": "tenant_identifier"}]
+    ok(put_art(hq, "mizan", key, content="The alpha office approved it."))                                      # its OWN tenant's name is fine
+    assert count(owner_sql, "artifacts") == 1
+    assert {r[0] for r in owner_sql.execute("SELECT action FROM hq.audit_events WHERE action LIKE 'refused.%'").fetchall()} >= {"refused.artifact_put"}
+
+
+def test_artifacts_are_read_only_after_insert_and_hash_checked_by_the_database(hq, owner_sql, hq_db):
+    seed(hq)
+    t, key = task_session(hq)
+    ok(put_art(hq, "mizan", key))
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        owner_sql.execute("UPDATE hq.artifacts SET content = 'x'")                                          # trigger, even for the superuser
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        owner_sql.execute("DELETE FROM hq.artifacts")
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        owner_sql.execute("TRUNCATE hq.artifacts")
+    with pytest.raises(psycopg.errors.CheckViolation):                                                       # sha256 is recomputed by the database
+        owner_sql.execute("INSERT INTO hq.artifacts (tenant_id, task_id, filename, version, media_type, size_bytes, sha256, content, agent_id,"
+                          " gateway, idempotency_key) VALUES ('alpha', %s, 'forged.txt', 1, 'text/plain', 3, %s, 'abc', 'mizan', 'TD-A', 'forged-key-1')",
+                          (t["task_id"], "0" * 64))
+    with as_principal(hq_db.runtime_dsn, agent_principal("mizan")) as c:
+        assert c.execute("SELECT count(*) FROM hq.artifacts").fetchone()[0] == 1
+    for sql in ("UPDATE hq.artifacts SET content = 'x'", "DELETE FROM hq.artifacts",
+                "INSERT INTO hq.artifacts (tenant_id, task_id, filename, version, media_type, size_bytes, sha256, content, agent_id, gateway,"
+                " idempotency_key) SELECT tenant_id, task_id, 'z.txt', 9, media_type, size_bytes, sha256, content, agent_id, gateway,"
+                " 'zzzzzzzz-9' FROM hq.artifacts"):
+        refused(hq_db.runtime_dsn, "mizan", sql)
+    # the definer function refuses a call whose binding is not live for THAT task (direct SQL, no API)
+    refused(hq_db.runtime_dsn, "mizan", "SELECT * FROM hq.artifact_put('alpha', %s, 'q.txt', 'text/plain', 'abc', %s, 'direct-key-1')",
+            (str(uuid4()), hashlib.sha256(b"abc").hexdigest()))
+
+
+def test_artifact_tenant_task_isolation_and_authz(hq, owner_sql, hq_db):
+    seed(hq)
+    t1, k1 = task_session(hq, "mizan")
+    t2, k2 = task_session(hq, "mimar")
+    tb, kb = task_session(hq, "rawaj", tenant="beta")
+    _, km = task_session(hq, "miyar")
+    ok(put_art(hq, "mizan", k1))
+    # another agent of the SAME tenant, another tenant's agent, an overseer: nothing (404, or 409 when they name the task)
+    for agent, key in (("mimar", k2), ("rawaj", kb), ("miyar", km)):
+        assert code(hq.agent(agent, f"{P}/artifacts/get", {"session_key": key, "filename": "report.md"}, auto_session=False)) == "artifact_not_found"
+        assert hq.agent(agent, f"{P}/artifacts/list", {"session_key": key}, auto_session=False).json()["artifacts"] == []
+        assert code(hq.agent(agent, f"{P}/artifacts/get", {"session_key": key, "filename": "report.md", "task_id": t1["task_id"]},
+                             auto_session=False)) == "task_not_bound"
+    assert code(hq.agent("rawaj", f"{P}/artifacts/get", {"session_key": kb, "filename": "report.md", "tenant_id": "alpha"}, auto_session=False)) == "tenant_not_bound"
+    for agent in ("mimar", "rawaj", "miyar"):                                                                  # raw SQL: RLS alone
+        with as_principal(hq_db.runtime_dsn, agent_principal(agent)) as c:
+            assert c.execute("SELECT count(*) FROM hq.artifacts").fetchone()[0] == 0
+    with as_principal(hq_db.runtime_dsn, agent_principal("main")) as c:
+        assert c.execute("SELECT count(*) FROM hq.artifacts").fetchone()[0] == 0
+    # roles
+    assert code(put_art(hq, "main", k1)) == "main_has_no_task_session"
+    assert code(hq.owner(f"{P}/artifacts/put", {"filename": "x.md", "media_type": "text/markdown", "content": "x", "idempotency_key": "own-key-0001"})) == "agents_only"
+    assert code(hq.broker("mizan", f"{P}/artifacts/get", {"session_key": k1, "filename": "report.md"}, auto_session=False)) == "broker_route_forbidden"
+    assert code(hq.dispatcher(f"{P}/artifacts/put", {"session_key": k1, "filename": "x.md", "media_type": "text/markdown", "content": "x",
+                                                     "idempotency_key": "dsp-key-0001"})) == "dispatcher_route_forbidden"
+    assert code(hq.agent("mizan", f"{P}/artifacts/put", {"filename": "x.md", "media_type": "text/markdown", "content": "x",
+                                                         "idempotency_key": "nos-key-0001"}, auto_session=False)) == "session_binding_required"
+    assert code(put_art(hq, "mimar", k1)) == "session_not_bound"                                                # mizan's key is not mimar's
+    assert code(hq.owner(f"{P}/artifacts/get", {"filename": "report.md"})) == "tenant_required"
+    # an overseer writes in its OWN audit task (TD-B), and only that task's assignee reads it back
+    tm = ok(hq.agent("miyar", f"{P}/sessions/binding", {"agent_id": "miyar", "session_key": km}, auto_session=False))
+    ok(put_art(hq, "miyar", km, filename="evidence.md", content="# audit evidence\n"))
+    assert ok(hq.agent("miyar", f"{P}/artifacts/get", {"session_key": km, "filename": "evidence.md"}, auto_session=False))["artifact"]["gateway"] == "TD-B"
+    assert code(hq.agent("mizan", f"{P}/artifacts/get", {"session_key": k1, "filename": "evidence.md"}, auto_session=False)) == "artifact_not_found"
+    assert tm["tenant_id"] == "alpha"
+
+
+def test_artifact_limits_and_unbound_session(hq, owner_sql):
+    seed(hq)
+    t, key = task_session(hq)
+    owner_sql.execute("UPDATE hq.limits SET value = 2 WHERE name = 'artifact_puts_per_agent_per_hour'")
+    ok(put_art(hq, "mizan", key, filename="a.txt", media="text/plain"))
+    ok(put_art(hq, "mizan", key, filename="b.txt", media="text/plain"))
+    r = put_art(hq, "mizan", key, filename="c.txt", media="text/plain")
+    assert (r.status_code, code(r)) == (429, "artifact_rate_limited")
+    again = put_art(hq, "mizan", key, filename="a.txt", media="text/plain", idem="art-replay-001")        # not a replay (new key): also limited
+    assert again.status_code == 429
+    owner_sql.execute("UPDATE hq.limits SET value = 1000 WHERE name = 'artifact_puts_per_agent_per_hour'")
+    bid = ok(hq.agent("mizan", f"{P}/sessions/binding", {"agent_id": "mizan", "session_key": key}, auto_session=False))["binding_id"]
+    ok(hq.owner(f"{P}/sessions/unbind", {"binding_id": bid}))
+    assert code(put_art(hq, "mizan", key, filename="d.txt", media="text/plain")) == "session_not_bound"
+    key2 = bind(hq, t)                                                                                       # re-bound: works again
+    ok(put_art(hq, "mizan", key2, filename="d.txt", media="text/plain"))
+    ok(hq.owner(f"{P}/tasks/transition", {"tenant_id": "alpha", "task_id": t["task_id"], "to_state": "done"}))   # a finished task: no more writes
+    assert code(put_art(hq, "mizan", key2, filename="e.txt", media="text/plain")) == "session_not_bound"
+
+
+def test_artifact_per_task_quota(hq, owner_sql):
+    seed(hq)
+    _, key = task_session(hq)
+    chunk = "y" * (256 * 1024)
+    for i in range(32):                                                                                       # 32 x 256 KiB = 8 MiB
+        ok(put_art(hq, "mizan", key, filename=f"f{i}.txt", media="text/plain", content=chunk))
+    r = put_art(hq, "mizan", key, filename="over.txt", media="text/plain", content="z")
+    assert (r.status_code, code(r)) == (413, "quota_exhausted")
+
+
+# ═══════════════════════════════════════ hq__note_put ════════════════════════════════════════════════════════════════════════
+def test_notes_are_append_only_tenant_scoped_and_partitioned_by_trust_domain(hq, owner_sql, hq_db):
+    seed(hq)
+    t1, k1 = task_session(hq, "mizan")
+    t2, k2 = task_session(hq, "mimar")
+    tb, kb = task_session(hq, "rawaj", tenant="beta")
+    tm, km = task_session(hq, "miyar")
+    n1 = ok(put_note(hq, "mizan", k1, title="  March   file ", idem="note-key-0001"))
+    assert n1["created"] is True and n1["note"]["title"] == "March file" and n1["note"]["task_id"] == t1["task_id"]
+    assert n1["note"]["gateway"] == "TD-A" and "content" not in n1["note"]
+    again = ok(put_note(hq, "mizan", k1, title="March file", idem="note-key-0001"))
+    assert again["created"] is False and again["note"]["note_id"] == n1["note"]["note_id"]
+    assert code(put_note(hq, "mizan", k1, content="different", idem="note-key-0001")) == "idempotency_key_reused_with_different_request"
+    ok(put_note(hq, "miyar", km, title="audit scratch", content="hash chain looked fine"))
+    ok(put_note(hq, "rawaj", kb, title="beta note", content="campaign idea"))
+    # same tenant, same trust domain: visible (even from another task); other tenant / other trust domain: not
+    seen = ok(hq.agent("mimar", f"{P}/notes/list", {"session_key": k2}, auto_session=False))
+    assert [n["title"] for n in seen["notes"]] == ["March file"] and seen["reference_data"] is True and seen["notes"][0]["content"] == "the March bank file arrives late"
+    assert ok(hq.agent("mimar", f"{P}/notes/list", {"session_key": k2, "task_only": True}, auto_session=False))["notes"] == []
+    assert [n["title"] for n in ok(hq.agent("rawaj", f"{P}/notes/list", {"session_key": kb}, auto_session=False))["notes"]] == ["beta note"]
+    assert [n["title"] for n in ok(hq.agent("miyar", f"{P}/notes/list", {"session_key": km}, auto_session=False))["notes"]] == ["audit scratch"]
+    assert code(hq.agent("mimar", f"{P}/notes/list", {"session_key": k2, "tenant_id": "beta"}, auto_session=False)) == "tenant_not_bound"
+    assert code(hq.agent("mimar", f"{P}/notes/list", {"session_key": k2, "gateway": "TD-B"}, auto_session=False)) == "gateway_filter_is_owner_only"
+    # raw SQL: the same rules without the API predicates
+    with as_principal(hq_db.runtime_dsn, agent_principal("mimar")) as c:
+        assert [r[0] for r in c.execute("SELECT title FROM hq.notes ORDER BY note_id").fetchall()] == ["March file"]
+    with as_principal(hq_db.runtime_dsn, agent_principal("miyar")) as c:
+        assert [r[0] for r in c.execute("SELECT title FROM hq.notes ORDER BY note_id").fetchall()] == ["audit scratch"]
+    with as_principal(hq_db.runtime_dsn, agent_principal("main")) as c:                                       # main has no binding: no notes
+        assert c.execute("SELECT count(*) FROM hq.notes").fetchone()[0] == 0
+    # the owner reads all, filterable
+    allr = ok(hq.owner(f"{P}/notes/list", {"tenant_id": "alpha"}))["notes"]
+    assert sorted(n["title"] for n in allr) == ["March file", "audit scratch"]
+    assert [n["title"] for n in ok(hq.owner(f"{P}/notes/list", {"tenant_id": "alpha", "gateway": "TD-B"}))["notes"]] == ["audit scratch"]
+    assert [n["title"] for n in ok(hq.owner(f"{P}/notes/list", {"tenant_id": "alpha", "task_id": t1["task_id"]}))["notes"]] == ["March file"]
+    assert code(hq.owner(f"{P}/notes/list", {})) == "tenant_required"
+    # append-only
+    for sql in ("UPDATE hq.notes SET content = 'x'", "DELETE FROM hq.notes", "TRUNCATE hq.notes"):
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            owner_sql.execute(sql)
+    refused(hq_db.runtime_dsn, "mizan", "UPDATE hq.notes SET content = 'x'")
+    refused(hq_db.runtime_dsn, "mizan", "INSERT INTO hq.notes (tenant_id, task_id, agent_id, gateway, title, content, size_bytes, sha256,"
+            " idempotency_key) VALUES ('alpha', %s, 'mizan', 'TD-A', 't', 'c', 1, %s, 'rawinsert-1')",
+            (t1["task_id"], hashlib.sha256(b"c").hexdigest()))
+    assert len(audit_rows(owner_sql, "note.put")) == 3 and all(r[1] and len(r[1]) == 64 for r in audit_rows(owner_sql, "note.put"))
+
+
+def test_notes_never_become_knowledge_and_have_no_promotion_route(hq, owner_sql):
+    seed(hq)
+    _, k = task_session(hq, "mizan")
+    before = count(owner_sql, "knowledge_records")
+    ok(put_note(hq, "mizan", k, content="a lesson about VAT rounding"))
+    assert count(owner_sql, "knowledge_records") == before
+    assert ok(hq.agent("mizan", f"{P}/knowledge/search", {"session_key": k, "query": "VAT rounding"}, auto_session=False))["records"] == []
+    for path in ("/notes/promote", "/notes/publish", "/notes/delete", "/notes/update"):
+        assert hq.owner(f"{P}{path}", {"note_id": 1}).status_code in (404, 405)
+    # the owner-approved route stays the only way: an agent PROPOSES (status proposed), the owner approves
+    prop = ok(hq.agent("mizan", f"{P}/knowledge/propose", {"session_key": k, "scope_kind": "tenant", "domain": "accounting", "title": "VAT rounding",
+                                                           "body": "round half up", "source": "task", "confidence": "medium",
+                                                           "sensitivity": "internal"}, auto_session=False))
+    assert prop["status"] == "proposed"
+
+
+def test_note_validation_dlp_limits_and_retention(hq, owner_sql):
+    seed(hq)
+    t, key = task_session(hq)
+    assert code(put_note(hq, "mizan", key, content="x" * (16 * 1024 + 1))) == "content_too_large"
+    assert put_note(hq, "mizan", key, content="x" * (16 * 1024 + 1)).status_code == 413
+    ok(put_note(hq, "mizan", key, content="x" * (16 * 1024), idem="note-max-0001"))
+    assert code(put_note(hq, "mizan", key, content="  \n")) == "content_empty"
+    assert put_note(hq, "mizan", key, title="").status_code == 422 and put_note(hq, "mizan", key, tenant_id="alpha").status_code == 422
+    assert code(put_note(hq, "mizan", key, title="a‮b")) == "hidden_characters_refused"
+    assert code(put_note(hq, "mizan", key, content="secret = abcdefghijklmnop")) == "dlp_secret_detected"
+    assert code(put_note(hq, "mizan", key, content="the customer is beta ltd")) == "dlp_leak_detected"
+    assert code(put_note(hq, "mizan", key, title="beta")) == "dlp_leak_detected"
+    assert code(put_note(hq, "main", key)) == "main_has_no_task_session"
+    assert code(hq.owner(f"{P}/notes/put", {"title": "t", "content": "c", "idempotency_key": "own-key-0001"})) == "agents_only"
+    assert code(hq.broker("mizan", f"{P}/notes/put", {"session_key": key, "title": "t", "content": "c", "idempotency_key": "brk-key-0001"},
+                          auto_session=False)) == "broker_route_forbidden"
+    assert count(owner_sql, "notes") == 1
+    owner_sql.execute("UPDATE hq.limits SET value = 1 WHERE name = 'note_puts_per_agent_per_hour'")
+    assert put_note(hq, "mizan", key).status_code == 429
+    owner_sql.execute("UPDATE hq.limits SET value = 60 WHERE name = 'note_puts_per_agent_per_hour'")
+    # retention: a 100-day-old note is no longer served to agents (the owner still sees it)
+    old = "an old lesson"
+    owner_sql.execute("SET session_replication_role = replica")
+    owner_sql.execute("INSERT INTO hq.notes (tenant_id, task_id, agent_id, gateway, title, content, size_bytes, sha256, idempotency_key, created_at)"
+                      " VALUES ('alpha', %s, 'mizan', 'TD-A', 'old', %s, %s, %s, 'old-note-0001', now() - interval '100 days')",
+                      (t["task_id"], old, len(old), hashlib.sha256(old.encode()).hexdigest()))
+    owner_sql.execute("SET session_replication_role = origin")
+    titles = [n["title"] for n in ok(hq.agent("mizan", f"{P}/notes/list", {"session_key": key}, auto_session=False))["notes"]]
+    assert "old" not in titles and "old" in [n["title"] for n in ok(hq.owner(f"{P}/notes/list", {"tenant_id": "alpha"}))["notes"]]
+
+
+def test_note_pagination(hq):
+    seed(hq)
+    _, key = task_session(hq)
+    for i in range(5):
+        ok(put_note(hq, "mizan", key, title=f"n{i}", content=f"c{i}"))
+    p1 = ok(hq.agent("mizan", f"{P}/notes/list", {"session_key": key, "limit": 2}, auto_session=False))
+    assert [n["title"] for n in p1["notes"]] == ["n4", "n3"] and p1["more"] is True
+    p2 = ok(hq.agent("mizan", f"{P}/notes/list", {"session_key": key, "limit": 2, "before_id": p1["next_before_id"]}, auto_session=False))
+    assert [n["title"] for n in p2["notes"]] == ["n2", "n1"]
+    assert hq.agent("mizan", f"{P}/notes/list", {"session_key": key, "limit": 51}, auto_session=False).status_code == 422
+
+
+# ═══════════════════════════════════════ switch, rollback, units ═════════════════════════════════════════════════════════════
+def test_flag_off_every_new_route_is_404(hq, monkeypatch):
+    monkeypatch.setenv("HQ_CONTROL_PLANE_ENABLED", "0")
+    for path in ("/grants/requests", "/grants/requests/list", "/grants/requests/decide", "/artifacts/put", "/artifacts/get", "/artifacts/list",
+                 "/notes/put", "/notes/list", "/oversight/read-grants", "/oversight/read-grants/list", "/oversight/read-grants/revoke",
+                 "/audit/oversight-read"):
+        assert hq.owner(f"{P}{path}", {}).status_code == 404, path
+
+
+def test_nothing_is_active_by_default(hq, owner_sql):
+    for table in ("grant_requests", "artifacts", "notes", "oversight_read_grants", "oversight_read_uses"):
+        assert count(owner_sql, table) == 0, table
+    assert count(owner_sql, "grants") == 0
+
+
+def test_manual_rollback_blocks_work_and_leave_the_rest_of_hq_intact(hq_db, tmp_path):
+    """The documented ROLLBACK-BEGIN/END blocks of 0013 / 0014 (forward-fix aids; the runner's own rollback drops the whole track)."""
+    import re
+
+    from app.hq.migrate import HQ_MIGRATIONS_DIR
+
+    dsn = hq_db.owner_dsn
+    with psycopg.connect(dsn, autocommit=True) as c:
+        for f in sorted(HQ_MIGRATIONS_DIR.glob("001[34]_*.sql"), reverse=True):                                 # 0014 first, then 0013
+            block = re.search(r"-- ROLLBACK-BEGIN.*?\n(.*?)-- ROLLBACK-END", f.read_text(), re.S).group(1)
+            sql = "\n".join(line[5:] if line.startswith("--   ") else "" for line in block.splitlines())
+            c.execute(sql)
+        left = [r[0] for r in c.execute("SELECT relname FROM pg_class WHERE relnamespace = 'hq'::regnamespace AND relname IN"
+                                        " ('grant_requests', 'artifacts', 'notes', 'oversight_read_grants', 'oversight_read_uses')")]
+        assert left == []
+        assert c.execute("SELECT count(*) FROM pg_proc WHERE pronamespace = 'hq'::regnamespace AND proname IN ('oversight_read', 'artifact_put',"
+                         " 'note_put', 'grant_request_create', 'has_live_binding', 'dlp_reference', 'ops_valid')").fetchone()[0] == 0
+        assert c.execute("SELECT to_regclass('hq.tasks') IS NOT NULL AND to_regclass('hq.audit_events') IS NOT NULL").fetchone()[0]
+        assert c.execute("SELECT count(*) FROM hq.schema_migrations").fetchone()[0] == 12
+        from app.hq.migrate import migrate_hq
+        assert migrate_hq(c) == ["0013", "0014"]                                                                 # and they re-apply cleanly
+
+
+def test_dlp_units():
+    from app.hq import dlp
+
+    assert dlp.hidden_characters("plain text\twith\nlines") == [] and dlp.hidden_characters("a​b") == ["U+200B"]
+    assert dlp.hidden_characters("نص‌عربي‍") == [] and dlp.hidden_characters("x y") == ["U+2028"]
+    assert dlp.hidden_characters("x﻿y") == ["U+FEFF"] and dlp.hidden_characters("x­x") == ["U+00AD"]
+    assert dlp.clean_line("  a \n\t b ") == "a b" and dlp.clean_line("ﬁle") == "file"
+    assert dlp.secret_findings("nothing to see: tasks and risk-assessment-of-the-whole-supply-chain-process") == []
+    assert dlp.secret_findings("ＡＫＩＡABCDEFGHIJKLMNOP") == ["aws_access_key"]                                      # NFKC folds full-width letters
+    assert dlp.secret_findings("token_count = 12345678901234") == []

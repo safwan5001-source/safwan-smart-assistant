@@ -20,7 +20,7 @@ import re
 import sys
 from datetime import datetime
 from decimal import Decimal
-from typing import Any, Callable, Literal
+from typing import Annotated, Any, Callable, Literal
 from uuid import UUID
 
 import psycopg
@@ -29,10 +29,12 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import business as biz
+from . import cp_tools as cp_tools_mod
 from . import egress as egress_mod
 from . import knowledge_import as kimport
 from . import quota as quota_mod
 from . import org as org_mod
+from . import oversight_read as oversight_read_mod
 from . import dispatch as dispatch_mod
 from . import visual_assets as visual_mod
 from . import store
@@ -1270,3 +1272,179 @@ class VisualGateIn(_Bound):
 @router.post("/visual-assets/gate")
 def hq_visual_asset_gate(body: VisualGateIn, p: Principal = Depends(require_hq_principal)) -> dict:
     return {"assets": _run(p, lambda c, pp: visual_mod.gate_set(c, pp, tenant=_scope(c, pp, body).tenant))}
+
+
+# ── CP tools (HQ tracks 0013 / 0014): grant requests, artifacts, notes, oversight read-only cross-tenant access ───────────────────
+# docs/hq/CP_TOOLS_DESIGN.md. The write routes below take NO tenant / task field: both come from the caller's live session binding.
+IDEMPOTENCY = r"^[A-Za-z0-9_.:-]{8,128}$"
+TenantId = Annotated[str, Field(pattern=TENANT)]
+EventClass = Literal["task", "grant", "grant_request", "approval", "effect", "egress", "knowledge", "session", "budget", "business",
+                     "broker", "refused", "oversight", "artifact", "note", "visual_asset"]
+
+
+class GrantRequestIn(_Bound):
+    operations: list[str] = Field(min_length=1, max_length=8)
+    reason: str = Field(min_length=1, max_length=1000)
+    ttl_seconds: int = Field(default=cp_tools_mod.GRANT_REQUEST_TTL_DEFAULT, ge=60, le=cp_tools_mod.GRANT_REQUEST_TTL_MAX)
+    idempotency_key: str = Field(pattern=IDEMPOTENCY)
+
+
+@router.post("/grants/requests")
+def hq_grant_request(body: GrantRequestIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: cp_tools_mod.request_grant(c, pp, session_key=body.session_key, operations=body.operations,
+                                                            reason=body.reason, ttl_seconds=body.ttl_seconds,
+                                                            idempotency_key=body.idempotency_key))
+
+
+class GrantRequestListIn(_Bound):
+    tenant_id: str | None = Field(default=None, pattern=TENANT)
+    status: Literal["pending", "approved", "denied", "expired"] | None = None
+    agent_id: str | None = Field(default=None, pattern=AGENT)
+    request_id: UUID | None = None
+    limit: int = Field(default=50, ge=1, le=100)
+
+
+@router.post("/grants/requests/list")
+def hq_grant_request_list(body: GrantRequestListIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return {"requests": _run(p, lambda c, pp: cp_tools_mod.list_requests(
+        c, pp, session_key=body.session_key, tenant=body.tenant_id, status=body.status, agent_id=body.agent_id,
+        request_id=body.request_id, limit=body.limit))}
+
+
+class GrantRequestDecideIn(_M):
+    request_id: UUID
+    decision: Literal["approve", "deny"]
+    operations: list[str] | None = Field(default=None, min_length=1, max_length=8)    # approve only: a SUBSET of what was asked
+    ttl_seconds: int | None = Field(default=None, ge=60, le=cp_tools_mod.GRANT_REQUEST_TTL_MAX)   # approve only: at most what was asked
+    note: str | None = Field(default=None, max_length=1000)
+
+
+@router.post("/grants/requests/decide")
+def hq_grant_request_decide(body: GrantRequestDecideIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    if body.decision == "deny" and (body.operations is not None or body.ttl_seconds is not None):
+        raise HTTPException(status_code=422, detail={"code": "deny_takes_no_grant_terms"})
+    return _run(p, lambda c, pp: cp_tools_mod.decide_request(c, pp, request_id=body.request_id, decision=body.decision,
+                                                             operations=body.operations, ttl_seconds=body.ttl_seconds, note=body.note))
+
+
+class ArtifactPutIn(_Bound):
+    filename: str = Field(min_length=1, max_length=120)
+    media_type: str = Field(min_length=1, max_length=60)
+    content: str = Field(min_length=1, max_length=1_000_000)     # the byte cap (256 KiB) is checked in cp_tools: 413 content_too_large
+    idempotency_key: str = Field(pattern=IDEMPOTENCY)
+
+
+@router.post("/artifacts/put")
+def hq_artifact_put(body: ArtifactPutIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: cp_tools_mod.put_artifact(c, pp, session_key=body.session_key, filename=body.filename,
+                                                           media_type=body.media_type, content=body.content,
+                                                           idempotency_key=body.idempotency_key))
+
+
+class ArtifactGetIn(_Bound):
+    tenant_id: str | None = Field(default=None, pattern=TENANT)      # owner: required; an agent: must equal its binding if sent
+    task_id: UUID | None = None
+    filename: str = Field(min_length=1, max_length=120)
+    version: int | None = Field(default=None, ge=1, le=100)
+
+
+@router.post("/artifacts/get")
+def hq_artifact_get(body: ArtifactGetIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: cp_tools_mod.get_artifact(c, pp, session_key=body.session_key, tenant=body.tenant_id,
+                                                           task_id=body.task_id, filename=body.filename, version=body.version))
+
+
+class ArtifactListIn(_Bound):
+    tenant_id: str | None = Field(default=None, pattern=TENANT)
+    task_id: UUID | None = None
+    all_versions: bool = False
+
+
+@router.post("/artifacts/list")
+def hq_artifact_list(body: ArtifactListIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return {"artifacts": _run(p, lambda c, pp: cp_tools_mod.list_artifacts(c, pp, session_key=body.session_key, tenant=body.tenant_id,
+                                                                           task_id=body.task_id, all_versions=body.all_versions))}
+
+
+class NotePutIn(_Bound):
+    title: str = Field(min_length=1, max_length=300)
+    content: str = Field(min_length=1, max_length=200_000)       # the byte cap (16 KiB) is checked in cp_tools: 413 content_too_large
+    idempotency_key: str = Field(pattern=IDEMPOTENCY)
+
+
+@router.post("/notes/put")
+def hq_note_put(body: NotePutIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: cp_tools_mod.put_note(c, pp, session_key=body.session_key, title=body.title, content=body.content,
+                                                       idempotency_key=body.idempotency_key))
+
+
+class NoteListIn(_Bound):
+    tenant_id: str | None = Field(default=None, pattern=TENANT)      # owner: required; an agent: must equal its binding if sent
+    task_id: UUID | None = None                                      # owner filter only
+    task_only: bool = False                                          # an agent: only the notes of the bound task
+    gateway: Literal["TD-A", "TD-B"] | None = None                   # owner filter only
+    before_id: int | None = Field(default=None, ge=1)
+    limit: int = Field(default=20, ge=1, le=50)
+
+
+@router.post("/notes/list")
+def hq_note_list(body: NoteListIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: cp_tools_mod.list_notes(c, pp, session_key=body.session_key, tenant=body.tenant_id, task_id=body.task_id,
+                                                         task_only=body.task_only, gateway=body.gateway, before_id=body.before_id,
+                                                         limit=body.limit))
+
+
+class OversightReadGrantIn(_M):
+    grantee: Literal["miyar", "haseen"]
+    tenant_ids: list[TenantId] = Field(min_length=1, max_length=10)
+    event_classes: list[EventClass] = Field(min_length=1, max_length=20)
+    allow_detail: bool = False
+    window_from: datetime
+    window_to: datetime
+    max_rows: int = Field(default=50, ge=1, le=oversight_read_mod.MAX_ROWS)
+    ttl_seconds: int = Field(ge=60, le=oversight_read_mod.GRANT_TTL_MAX)
+    reason: str = Field(min_length=1, max_length=1000)
+
+
+@router.post("/oversight/read-grants")
+def hq_oversight_read_grant_create(body: OversightReadGrantIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: oversight_read_mod.create_grant(
+        c, pp, grantee=body.grantee, tenant_ids=body.tenant_ids, event_classes=list(body.event_classes), allow_detail=body.allow_detail,
+        window_from=body.window_from, window_to=body.window_to, max_rows=body.max_rows, ttl_seconds=body.ttl_seconds, reason=body.reason))
+
+
+class OversightReadGrantListIn(_M):
+    grantee: Literal["miyar", "haseen"] | None = None
+    active_only: bool = False
+
+
+@router.post("/oversight/read-grants/list")
+def hq_oversight_read_grant_list(body: OversightReadGrantListIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return {"grants": _run(p, lambda c, pp: oversight_read_mod.list_grants(c, pp, grantee=body.grantee, active_only=body.active_only))}
+
+
+class OversightReadGrantRevokeIn(_M):
+    grant_id: UUID
+    reason: str = Field(min_length=1, max_length=1000)
+
+
+@router.post("/oversight/read-grants/revoke")
+def hq_oversight_read_grant_revoke(body: OversightReadGrantRevokeIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    return _run(p, lambda c, pp: oversight_read_mod.revoke_grant(c, pp, grant_id=body.grant_id, reason=body.reason))
+
+
+class OversightReadIn(_M):
+    grant_id: UUID
+    tenant_ids: list[TenantId] | None = Field(default=None, min_length=1, max_length=10)     # a subset of the grant's; omitted = all of them
+    event_classes: list[EventClass] | None = Field(default=None, min_length=1, max_length=20)
+    limit: int | None = Field(default=None, ge=1, le=oversight_read_mod.MAX_ROWS)           # never above the grant's own cap
+    before_seq: int | None = Field(default=None, ge=1, lt=2**62)                              # pagination: older than this seq
+    include_detail: bool = False                                                              # only when the grant allows `detail`
+
+
+@router.post("/audit/oversight-read")
+def hq_oversight_read(body: OversightReadIn, p: Principal = Depends(require_hq_principal)) -> dict:
+    # NOT behind _no_td_a on purpose: a TD-A / owner call is refused INSIDE _run, so the refusal is audited (refused.oversight_read)
+    return _run(p, lambda c, pp: oversight_read_mod.read(c, pp, grant_id=body.grant_id, tenant_ids=body.tenant_ids,
+                                                         event_classes=list(body.event_classes) if body.event_classes else None,
+                                                         limit=body.limit, before_seq=body.before_seq, include_detail=body.include_detail))
