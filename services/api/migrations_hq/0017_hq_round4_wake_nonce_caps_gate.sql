@@ -7,7 +7,9 @@
 --       dispatcher binds `hook:hq:<first 20 hex of the task id>-<32 hex nonce>` and nothing else (trigger on hq.session_bindings), and the
 --       `woken` guard requires exactly that key. The nonce and the woken session key are not readable by the runtime role (column
 --       privileges); the dispatcher obtains the key through hq.dispatch_session_key() only.
--- 0014 was revised in place in the same round (this branch is unmerged: databases that applied the earlier text must be reset).
+--   (C) The dispatcher never binds a task that is still `proposed` (owner-gated cross-tenant delegations and every other proposal).
+--   (C) main's task-creation limit: the 0016 limit row is renamed: it now counts EVERY task main creates or delegates (app/hq/store.py).
+-- 0013 / 0014 were revised in place in the same round (this branch is unmerged: databases that applied the earlier 0013 / 0014 must be reset).
 --
 -- ROLLBACK-BEGIN  (manual forward-fix aid, owner role; `python -m app.hq.migrate rollback --confirm-drop-hq` drops the WHOLE track)
 --   DROP TRIGGER IF EXISTS grants_caps_gate ON hq.grants;
@@ -53,6 +55,7 @@
 --   DROP FUNCTION IF EXISTS hq.dispatch_key_of(uuid, text);
 --   GRANT SELECT ON hq.task_dispatches TO safwan_app;
 --   ALTER TABLE hq.task_dispatches DROP COLUMN IF EXISTS wake_nonce;
+--   UPDATE hq.limits SET name = 'delegations_without_parent_per_main_per_hour' WHERE name = 'main_task_creations_per_hour';
 --   DELETE FROM hq.schema_migrations WHERE version = '0017';
 -- ROLLBACK-END
 
@@ -89,8 +92,8 @@ REVOKE SELECT ON hq.task_dispatches FROM safwan_app;
 GRANT SELECT (tenant_id, task_id, agent_id, brief, requested_by, status, reason, attempts, created_at, updated_at, kind)
   ON hq.task_dispatches TO safwan_app;
 
--- (A) a binding made by the dispatcher: only for a PENDING dispatch of exactly this agent / task, and only with the dispatch's own key.
--- Owner binds unchanged.
+-- (A) + (C) a binding made by the dispatcher: only for a PENDING dispatch of exactly this agent / task, only with the dispatch's own
+-- key, and never for a task that is still `proposed` (an owner-gated cross-tenant delegation waits for the owner). Owner binds unchanged.
 CREATE FUNCTION hq.session_bindings_dispatcher_guard() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 AS $$
@@ -100,6 +103,9 @@ BEGIN
                     WHERE d.tenant_id = NEW.tenant_id AND d.task_id = NEW.task_id AND d.agent_id = NEW.agent_id AND d.status = 'pending'
                       AND NEW.session_key = hq.dispatch_key_of(d.task_id, d.wake_nonce)) THEN
       RAISE EXCEPTION 'the dispatcher binds only the session key of a pending dispatch' USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    IF EXISTS (SELECT 1 FROM hq.tasks t WHERE t.tenant_id = NEW.tenant_id AND t.task_id = NEW.task_id AND t.state = 'proposed') THEN
+      RAISE EXCEPTION 'a proposed task is not bound before the owner accepts it' USING ERRCODE = 'insufficient_privilege';
     END IF;
   END IF;
   RETURN NEW;
@@ -183,6 +189,10 @@ BEGIN
 END
 $$;
 CREATE TRIGGER grants_caps_gate BEFORE INSERT OR UPDATE OF operations ON hq.grants FOR EACH ROW EXECUTE FUNCTION hq.grants_caps_gate();
+
+-- ── (C) main's task-creation limit: one counter for every task main creates (POST /tasks) or delegates, in any tenant ──────────
+UPDATE hq.limits SET name = 'main_task_creations_per_hour' WHERE name = 'delegations_without_parent_per_main_per_hour';
+INSERT INTO hq.limits (name, value) VALUES ('main_task_creations_per_hour', 20) ON CONFLICT (name) DO NOTHING;
 
 REVOKE ALL ON FUNCTION hq.dispatch_key_of(uuid, text), hq.dispatch_session_key(text, uuid), hq.session_bindings_dispatcher_guard(),
   hq.operation_caps_unenforced(text), hq.grants_caps_gate() FROM PUBLIC;

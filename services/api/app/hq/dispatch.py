@@ -63,7 +63,9 @@ def delegate(conn: psycopg.Connection, p: Principal, *, tenant: str, title: str,
     # (C, owner decision 2026-12-02) BASHT has no session binding, so "the context it delegates from" is `parent_task_id`. A parent that
     # belongs to ANOTHER tenant makes this a cross-tenant delegation: the task is created PROPOSED for the owner (migrations_hq/0016) and
     # the dispatcher does not wake it until the owner accepts. Same-tenant parents, owner requests and parentless (top-level) delegations
-    # keep working; main's parentless / cross-tenant delegations are rate limited.
+    # keep working. EVERY task main creates or delegates counts against one hourly limit (store.main_creation_gate, called by
+    # create_task AFTER the idempotency lookup, so an exact replay at the limit returns the existing task). The gate stops an
+    # honest-but-careless main; a compromised main can still delegate without a parent (owner decision 11), only the limit brakes it.
     cross: tuple[str, UUID] | None = None
     create_parent = parent_task_id
     if not p.is_owner and parent_task_id is not None:
@@ -73,19 +75,17 @@ def delegate(conn: psycopg.Connection, p: Principal, *, tenant: str, title: str,
             raise _err(404, "parent_not_found", tenant=tenant)
         if tenant not in homes:
             cross, create_parent = (homes[0], parent_task_id), None
-    if not p.is_owner and (parent_task_id is None or cross is not None):
-        conn.execute("SELECT pg_advisory_xact_lock(726202423)")
-        limit = (_one(conn, "SELECT value FROM hq.limits WHERE name = 'delegations_without_parent_per_main_per_hour'") or {"value": 20})["value"]
-        used = _one(conn, "SELECT count(*) AS n FROM hq.task_dispatches d JOIN hq.tasks t USING (tenant_id, task_id)"
-                          " WHERE d.requested_by = 'agent:main' AND d.created_at > now() - interval '1 hour'"
-                          " AND (t.parent_task_id IS NULL OR t.owner_gate IS NOT NULL)")["n"]
-        if used >= limit:
-            raise _err(429, "delegation_rate_limited", tenant=tenant)
+    if cross is not None and kind == "audit_request":
+        # an audit request is created `assigned` for the overseer (0011 tasks_insert); it is never an owner-gated proposal: refuse it
+        # explicitly instead of letting the insert policy answer a bare 403 (round 4). Delegate it from a parent in the target tenant,
+        # without a parent, or ask the owner.
+        raise _err(422, "cross_tenant_audit_request_not_allowed", tenant=tenant)
     r = create_task(conn, p, tenant=tenant, title=title, idempotency_key=idempotency_key, assignee=assignee,
                     parent_task_id=create_parent, kind=kind, cross_tenant_origin=cross)
     task = r["task"]
-    conn.execute("INSERT INTO hq.task_dispatches (tenant_id, task_id, agent_id, brief, requested_by, kind) VALUES (%s, %s, %s, %s, %s, %s)"
-                 " ON CONFLICT (tenant_id, task_id) DO NOTHING", (tenant, task["task_id"], assignee, brief.strip(), p.short_ref, kind))
+    conn.execute("INSERT INTO hq.task_dispatches (tenant_id, task_id, agent_id, brief, requested_by, kind, reason) VALUES (%s, %s, %s, %s, %s, %s, %s)"
+                 " ON CONFLICT (tenant_id, task_id) DO NOTHING", (tenant, task["task_id"], assignee, brief.strip(), p.short_ref, kind,
+                                                                  "awaiting_owner_acceptance" if task["owner_gate"] else None))
     d = _one(conn, "SELECT status, reason, attempts, brief FROM hq.task_dispatches WHERE tenant_id = %s AND task_id = %s",
              (tenant, task["task_id"]))
     if d is not None and d.pop("brief") != brief.strip():
@@ -150,9 +150,12 @@ def dispatch_pending(conn: psycopg.Connection, p: Principal, *, limit: int = 20)
 
     if not (p.is_owner or p.is_dispatcher):                            # Phase 4 M9: the dispatcher's own identity (owner kept
         require_owner(p)                                               # for a manual sweep from the app)
+    # (round 4) a `proposed` task (an owner-gated cross-tenant delegation) is not even looked at: it would be re-marked every sweep and fill
+    # the batch with no-ops. Its dispatch stays pending (reason awaiting_owner_acceptance from the delegation) and is picked up by the first
+    # sweep after the owner accepts it.
     rows = _all(conn, "SELECT d.tenant_id, d.task_id, d.agent_id, d.brief, d.attempts, d.kind, t.title, t.state, t.assignee, a.trust_domain, a.readiness"
                       " FROM hq.task_dispatches d JOIN hq.tasks t USING (tenant_id, task_id) JOIN hq.agents a ON a.agent_id = d.agent_id"
-                      " WHERE d.status = 'pending' ORDER BY d.updated_at LIMIT %s FOR UPDATE OF d SKIP LOCKED", (limit,))
+                      " WHERE d.status = 'pending' AND t.state <> 'proposed' ORDER BY d.updated_at LIMIT %s FOR UPDATE OF d SKIP LOCKED", (limit,))
     out = []
     for r in rows:
         key = (r["tenant_id"], r["task_id"])

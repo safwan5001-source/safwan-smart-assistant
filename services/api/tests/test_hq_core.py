@@ -62,7 +62,7 @@ def test_tasks_from_non_coordinators_are_proposed_and_only_owner_or_main_accept(
     t = new_task(hq, assignee="mimar", by="mizan")
     assert t["state"] == "proposed" and t["created_by"] == "agent:mizan"
     r = hq.agent("mimar", f"{P}/tasks/transition", {"tenant_id": "alpha", "task_id": t["task_id"], "to_state": "assigned"})
-    assert r.status_code == 403
+    assert (r.status_code, code(r)) == (404, "session_not_bound")      # round 4: a binding to a still-proposed task is not live
     moved = ok(hq.agent("main", f"{P}/tasks/transition", {"tenant_id": "alpha", "task_id": t["task_id"], "to_state": "assigned"}))
     assert moved["state"] == "assigned"
     assert new_task(hq, assignee="mizan", by="main")["state"] == "assigned"

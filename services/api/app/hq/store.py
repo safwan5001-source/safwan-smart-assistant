@@ -259,6 +259,8 @@ def create_task(conn: psycopg.Connection, p: Principal, *, tenant: str, title: s
     if parent_task_id is not None and _one(conn, "SELECT 1 AS x FROM hq.tasks WHERE tenant_id = %s AND task_id = %s"
                                                " AND hq.agent_can_access(tenant_id, 'read')", (tenant, parent_task_id)) is None:
         raise HQError(404, "parent_not_found", tenant=tenant)
+    if not p.is_owner and p.gateway == "TD-A" and p.agent_id == "main":
+        main_creation_gate(conn, tenant=tenant, idempotency_key=idempotency_key)
     try:
         with conn.transaction():
             row = _one(conn, f"INSERT INTO hq.tasks (tenant_id, title, assignee, created_by, parent_task_id, idempotency_key, state,"
@@ -287,6 +289,25 @@ def create_task(conn: psycopg.Connection, p: Principal, *, tenant: str, title: s
           detail={"state": state, "depth": row["delegation_depth"], "kind": kind,
                   **({"cross_tenant_origin": {"tenant": cross_tenant_origin[0], "task": str(cross_tenant_origin[1])}} if cross_tenant_origin else {})})
     return {"created": True, "task": row}
+
+
+MAIN_TASK_LIMIT = "main_task_creations_per_hour"     # migrations_hq/0017 (renamed from 0016's delegations_without_parent_...)
+MAIN_TASK_LIMIT_DEFAULT = 20
+
+
+def main_creation_gate(conn: psycopg.Connection, *, tenant: str, idempotency_key: str) -> None:
+    """(C, round 4) ONE hourly counter for every task `main` creates: POST /tasks and POST /tasks/delegate, any tenant, with or without
+    a parent (an `assigned` anchor task created with POST /tasks and then used as a same-tenant parent is counted like everything else).
+    An exact replay of an existing key is NOT counted and never refused here: the idempotency path answers it with the existing task.
+    Serialised by an advisory lock, so parallel calls cannot all pass. This is the only brake on parentless delegation (owner decision 11):
+    it stops an honest-but-careless main, not a compromised one."""
+    conn.execute("SELECT pg_advisory_xact_lock(726202423)")
+    if _one(conn, "SELECT 1 AS x FROM hq.tasks WHERE tenant_id = %s AND idempotency_key = %s", (tenant, idempotency_key)) is not None:
+        return
+    limit = (_one(conn, "SELECT value FROM hq.limits WHERE name = %s", (MAIN_TASK_LIMIT,)) or {"value": MAIN_TASK_LIMIT_DEFAULT})["value"]
+    used = _one(conn, "SELECT count(*) AS n FROM hq.tasks WHERE created_by = 'agent:main' AND created_at > now() - interval '1 hour'")["n"]
+    if used >= limit:
+        raise HQError(429, "delegation_rate_limited", tenant=tenant)
 
 
 def get_task(conn: psycopg.Connection, p: Principal, tenant: str, task_id: UUID) -> dict:
@@ -1103,7 +1124,7 @@ def unbind_session(conn: psycopg.Connection, p: Principal, *, binding_id: UUID) 
 _LIVE_BINDING = ("SELECT b.binding_id, b.agent_id, b.gateway, b.session_key, b.tenant_id, b.task_id, b.bound_at, b.expires_at"
                  " FROM hq.session_bindings b JOIN hq.tasks t ON t.tenant_id = b.tenant_id AND t.task_id = b.task_id"
                  " WHERE b.agent_id = %(a)s AND b.superseded_at IS NULL AND b.revoked_at IS NULL AND b.expires_at > now()"
-                 "   AND t.state NOT IN ('done', 'failed', 'cancelled') AND t.assignee = b.agent_id"
+                 "   AND t.state NOT IN ('proposed', 'done', 'failed', 'cancelled') AND t.assignee = b.agent_id"
                  "   AND (hq.is_owner() OR (b.agent_id = hq.current_agent() AND b.gateway = hq.current_gateway()"
                  "                          AND hq.agent_can_access(b.tenant_id, 'read')))")
 

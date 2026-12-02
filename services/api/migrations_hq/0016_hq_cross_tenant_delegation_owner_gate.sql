@@ -5,7 +5,8 @@
 -- the owner can assign it; nothing wakes it before (the dispatcher leaves its dispatch pending, `awaiting_owner_acceptance`).
 -- Delegations inside one tenant, owner-requested tasks and top-level delegations (no parent) are unchanged (the last are audited and
 -- rate-limited by the API: docs/hq/CP_TOOLS_DESIGN.md section 12).
--- Additive: columns on hq.tasks, one guard trigger. 0001..0015 are not edited.
+-- Additive: columns on hq.tasks, one guard trigger. 0001..0015 are not edited by it (0013 / 0014 were revised in place in round 4;
+-- the rate-limit row below is renamed by 0017).
 --
 -- ROLLBACK-BEGIN  (manual forward-fix aid, owner role)
 --   DROP TRIGGER IF EXISTS tasks_owner_gate_guard ON hq.tasks;

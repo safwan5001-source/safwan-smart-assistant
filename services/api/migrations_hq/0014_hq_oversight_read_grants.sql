@@ -51,7 +51,7 @@ AS $$
     SELECT 1 FROM hq.session_bindings b JOIN hq.tasks t ON t.tenant_id = b.tenant_id AND t.task_id = b.task_id
      WHERE b.agent_id = hq.current_agent() AND b.gateway = hq.current_gateway() AND b.tenant_id = ANY (p_tenants)
        AND b.superseded_at IS NULL AND b.revoked_at IS NULL AND b.expires_at > pg_catalog.now()
-       AND t.state NOT IN ('done', 'failed', 'cancelled') AND t.assignee = b.agent_id AND t.kind IN ('audit_request', 'evidence_request')
+       AND t.state NOT IN ('proposed', 'done', 'failed', 'cancelled') AND t.assignee = b.agent_id AND t.kind IN ('audit_request', 'evidence_request')
        AND hq.agent_can_access(b.tenant_id, 'read'))
 $$;
 
