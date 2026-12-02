@@ -1,6 +1,7 @@
 """Phase 3: organisational operation through the control plane — BASHT manages and delegates, specialists collaborate within their
 permissions, delegation chains are bounded (no loops), oversight stays independent (holds only the owner lifts), escalations reach
 the owner, and the owner / BASHT see every agent's live operational state on one board. Real API, real Postgres, no model."""
+import re
 import uuid
 
 from tests.hq_support import *  # noqa: F403
@@ -171,7 +172,8 @@ def test_r_dispatch_sweep_isolation_reassignment_replay_and_holds(hq, monkeypatc
     assert res[c["task_id"]]["status"] == "pending" and res[c["task_id"]]["reason"].startswith("error:")
     assert res[b["task_id"]]["status"] == "woken", res[b["task_id"]]["reason"]          # the others still woke (H3)
     sk = sent[-1]["sessionKey"]
-    assert sk == "hook:hq:" + b["task_id"].replace("-", "")[:20]
+    # round 4: hook:hq:<20 hex of the task id>-<32 hex random nonce> (not derivable from the task id), fixed per dispatch
+    assert re.fullmatch("hook:hq:" + b["task_id"].replace("-", "")[:20] + "-[0-9a-f]{32}", sk), sk
     # M7: a hold placed after the wake-up blocks the report
     ok(hq.agent("rawaj", f"{P}/tasks/transition", {"session_key": sk, "to_state": "in_progress"}, auto_session=False))
     ok(hq.agent("haseen", f"{P}/oversight/holds", {"scope_kind": "task", "tenant_id": "alpha", "task_id": b["task_id"],

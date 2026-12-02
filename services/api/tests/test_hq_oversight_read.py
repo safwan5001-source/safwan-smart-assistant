@@ -38,15 +38,20 @@ def grant(hq, **kw):
     return ok(mk(hq, **kw))["grant_id"]
 
 
+AUDIT_TENANT = {"miyar": "alpha", "haseen": "beta"}     # round 4: the audit task must be in one of the grant's tenants
+
+
 def audit_binding(hq, agent):
     """(A) the overseer's LIVE session binding to an AUDIT task (audit_request, assigned by the owner): (session key, tenant, task id).
-    Cached per client; created once per test (the `world` fixture does it for miyar and haseen)."""
+    miyar audits from an alpha task, haseen from a beta task. Cached per client; created once per test (the `world` fixture does it for
+    miyar and haseen). Bound by the owner with a random key; the dispatcher's production path is tested in round 4 below."""
     cache = hq.__dict__.setdefault("_audit_bindings", {})
     if agent not in cache:
-        t = ok(hq.owner(f"{P}/tasks/delegate", {"tenant_id": "alpha", "title": f"audit by {agent}", "assignee": agent, "brief": "audit the trail",
+        tenant = AUDIT_TENANT[agent]
+        t = ok(hq.owner(f"{P}/tasks/delegate", {"tenant_id": tenant, "title": f"audit by {agent}", "assignee": agent, "brief": "audit the trail",
                                                 "idempotency_key": "audit-" + uuid4().hex[:12], "kind": "audit_request"}))["task"]
-        ok(hq.owner(f"{P}/tasks/transition", {"tenant_id": "alpha", "task_id": t["task_id"], "to_state": "in_progress"}))
-        cache[agent] = (bind(hq, t), "alpha", t["task_id"])
+        ok(hq.owner(f"{P}/tasks/transition", {"tenant_id": tenant, "task_id": t["task_id"], "to_state": "in_progress"}))
+        cache[agent] = (bind(hq, t), tenant, t["task_id"])
     return cache[agent]
 
 
@@ -512,7 +517,6 @@ def test_a_stolen_overseer_key_alone_reads_nothing(world, owner_sql, hq_db):
     r = read(hq, "miyar", gid, session_key=None)                                                              # the key, no session
     assert (r.status_code, code(r)) == (403, "session_binding_required")
     assert code(hq.agent("miyar", f"{P}/oversight/read-grants/list", {})) == "session_binding_required"       # not even the grant list
-    assert code(read(hq, "miyar", gid, session_key="hook:hq:neverbound1")) == "session_not_bound"            # a guessed session key
     # another overseer's key, a task that is not an audit task, a finished audit task, an unbound audit task
     assert code(read(hq, "miyar", gid, session_key=audit_binding(hq, "haseen")[0])) == "session_not_bound"
     work = new_task(hq, tenant="alpha", assignee="miyar", title="work for the overseer")
@@ -572,11 +576,90 @@ def test_every_event_of_a_read_records_the_bound_audit_task(world, owner_sql):
     evs = rows(owner_sql, "SELECT tenant_id, task_id::text, detail FROM hq.audit_events WHERE action = 'oversight.read' ORDER BY seq")
     assert len(evs) == 3 and {t for _, t, _ in evs} == {task} and {d["bound_task"] for _, _, d in evs} == {task} and {d["bound_tenant"] for _, _, d in evs} == {tenant}
     assert rows(owner_sql, "SELECT task_id::text, task_tenant FROM hq.oversight_read_uses")[0] == (task, tenant)
-    # the audit task need not be in a granted tenant: miyar audits from a beta task, the grant names alpha
+    # a beta audit task reads a grant that covers beta (alpha + beta) ...
     bt = ok(hq.owner(f"{P}/tasks/delegate", {"tenant_id": "beta", "title": "audit beta", "assignee": "miyar", "brief": "b",
                                              "idempotency_key": "audit-beta-0001", "kind": "audit_request"}))["task"]
     ok(hq.owner(f"{P}/tasks/transition", {"tenant_id": "beta", "task_id": bt["task_id"], "to_state": "in_progress"}))
     bkey = bind(hq, bt)
+    assert {e["tenant_id"] for e in ok(read(hq, "miyar", gid, session_key=bkey))["events"]} <= {"alpha", "beta"}
+    assert rows(owner_sql, "SELECT count(*) FROM hq.audit_events WHERE action = 'oversight.read' AND task_id = %s", bt["task_id"])[0][0] == 3
+    # ... but (round 4) NOT a grant that names only alpha: a live audit task of one tenant does not open the grants of others
     g2 = grant(hq, tenants=("alpha",))
-    assert {e["tenant_id"] for e in ok(read(hq, "miyar", g2, session_key=bkey))["events"]} == {"alpha"}
-    assert rows(owner_sql, "SELECT count(*) FROM hq.audit_events WHERE action = 'oversight.read' AND task_id = %s", bt["task_id"])[0][0] == 2
+    r2 = read(hq, "miyar", g2, session_key=bkey)
+    assert (r2.status_code, code(r2)) == (403, "audit_task_not_in_grant_tenants")
+    assert [g["grant_id"] for g in ok(hq.agent("miyar", f"{P}/oversight/read-grants/list", {"session_key": bkey}))["grants"]] == [gid]
+
+
+# ═══════════════════════════ round 4 (independent review of round 3): the production dispatcher path ═══════════════════════════════
+@pytest.fixture
+def woken_audit(world, monkeypatch):
+    """BASHT assigns an audit to miyar (POST /tasks/delegate, kind audit_request) and the DISPATCHER wakes it: the session key is the one
+    the dispatcher sent to the TD-B gateway (what the overseer's host session really carries)."""
+    from app.hq import dispatch
+
+    hq = world
+    sent = []
+    monkeypatch.setattr(dispatch, "SENDER", lambda url, token, body: (sent.append(body) or (200, "")))
+    monkeypatch.setenv("HQ_HOOKS_URL_TDB", "http://127.0.0.1:9/hooks/agent")
+    monkeypatch.setenv("HQ_HOOKS_TOKEN_TDB", "lab-hooks-token-tdb-0123456789abcdef")
+    ok(hq.owner(f"{P}/agents/readiness", {"agent_id": "miyar", "readiness": "lab"}))
+    t = ok(hq.agent("main", f"{P}/tasks/delegate", {"tenant_id": "alpha", "title": "audit alpha", "assignee": "miyar", "brief": "audit the trail",
+                                                    "idempotency_key": "audit-dsp-" + uuid4().hex[:8], "kind": "audit_request"},
+                    auto_session=False))["task"]
+    res = {x["task_id"]: x for x in ok(hq.owner(f"{P}/tasks/dispatch", {}))["results"]}
+    assert res[t["task_id"]]["status"] == "woken", res
+    key = [b for b in sent if b["agentId"] == "miyar"][-1]["sessionKey"]
+    return hq, t, key
+
+
+def test_knowing_the_task_id_and_the_overseer_key_is_not_enough(woken_audit, hq_db, owner_sql):
+    """The round-3 dispatcher key was 'hook:hq:' + the first 20 hex of the task id: anyone holding the overseer's HMAC key and the task id
+    (audit events, BASHT's own delegation reply) could present it. Now the key carries the dispatch row's random nonce."""
+    hq, t, key = woken_audit
+    gid = grant(hq, tenants=("alpha", "beta"))
+    derived = "hook:hq:" + t["task_id"].replace("-", "")[:20]
+    assert key.startswith(derived + "-") and len(key) == len(derived) + 33
+    for guess in (derived, "agent:miyar:" + derived, derived + "-" + "0" * 32, key[:-1] + ("0" if key[-1] != "0" else "1")):
+        r = read(hq, "miyar", gid, session_key=guess)
+        assert (r.status_code, code(r)) == (404, "session_not_bound"), guess
+        assert code(hq.agent("miyar", f"{P}/oversight/read-grants/list", {"session_key": guess})) == "session_not_bound"
+    assert ok(read(hq, "miyar", gid, session_key=key))["bound_task_id"] == t["task_id"]                     # the woken session reads
+    assert ok(read(hq, "miyar", gid, session_key="agent:miyar:" + key))["bound_task_id"] == t["task_id"]    # (also in its stored form)
+    # the nonce / the woken key are not readable by the runtime role, whoever the principal (main delegated it, miyar is its assignee)
+    for who in ("main", "miyar"):
+        with as_principal(hq_db.runtime_dsn, agent_principal(who)) as c:
+            assert c.execute("SELECT status FROM hq.task_dispatches WHERE task_id = %s", (t["task_id"],)).fetchone()[0] == "woken"
+            for col in ("wake_nonce", "session_key"):
+                c.execute("SAVEPOINT s")
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    c.execute(f"SELECT {col} FROM hq.task_dispatches WHERE task_id = %s", (t["task_id"],))
+                c.execute("ROLLBACK TO s")
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                c.execute("SELECT hq.dispatch_session_key('alpha', %s)", (t["task_id"],))
+    # the database refuses the derivable key to the dispatcher itself (it can only bind the dispatch's own key)
+    from tests.hq_support import DISPATCHER
+    owner_sql.execute("SELECT set_config('hq.principal', 'owner', false)")
+    owner_sql.execute("UPDATE hq.task_dispatches SET status = 'pending' WHERE task_id = %s", (t["task_id"],))
+    owner_sql.execute("SELECT set_config('hq.principal', '', false)")
+    with as_principal(hq_db.runtime_dsn, DISPATCHER) as c:
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            c.execute("SELECT * FROM hq.bind_session('miyar', %s, 'alpha', %s, 3600)", (derived, t["task_id"]))
+
+
+def test_a_live_audit_task_opens_only_the_grants_of_its_tenant(world, hq_db):
+    """Round 4: 'any live audit task anywhere opens every grant' is false: the bound audit task must belong to one of the grant's tenants,
+    in the API, in the definer and in RLS."""
+    hq = world
+    _, tenant, task = audit_binding(hq, "haseen")                                                             # haseen audits from beta
+    g_alpha = grant(hq, grantee="haseen", tenants=("alpha",))
+    g_beta = grant(hq, grantee="haseen", tenants=("alpha", "beta"))
+    r = read(hq, "haseen", g_alpha)
+    assert (r.status_code, code(r)) == (403, "audit_task_not_in_grant_tenants")
+    assert ok(read(hq, "haseen", g_beta))["returned"] >= 0
+    listed = ok(hq.agent("haseen", f"{P}/oversight/read-grants/list", {"session_key": audit_binding(hq, "haseen")[0]}))["grants"]
+    assert [g["grant_id"] for g in listed] == [g_beta]
+    d = hq_db.runtime_dsn
+    assert call(d, "haseen", READ_SQL, (g_alpha, None, None, None, None, False, tenant, task)) == ("err", "HQ403")
+    assert call(d, "haseen", READ_SQL, (g_beta, None, None, None, None, False, tenant, task))[0] == "ok"
+    with as_principal(d, agent_principal("haseen")) as c:                                                     # RLS: only the beta-covering grant
+        assert [str(r[0]) for r in c.execute("SELECT grant_id FROM hq.oversight_read_grants").fetchall()] == [g_beta]

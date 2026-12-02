@@ -158,9 +158,10 @@ def dispatch_pending(conn: psycopg.Connection, p: Principal, *, limit: int = 20)
         key = (r["tenant_id"], r["task_id"])
 
         def mark(status: str, reason: str | None, session_key: str | None = None, attempt: bool = False) -> None:
-            conn.execute("UPDATE hq.task_dispatches SET status = %s, reason = %s, session_key = coalesce(%s, session_key),"
-                         " attempts = attempts + %s, updated_at = now() WHERE tenant_id = %s AND task_id = %s",
-                         (status, reason, session_key, 1 if attempt else 0, *key))
+            # session_key is not readable by the runtime role (migrations_hq/0017): set it only with the wake-up, never read it back
+            sets = "status = %s, reason = %s, attempts = attempts + %s, updated_at = now()" + (", session_key = %s" if session_key else "")
+            conn.execute(f"UPDATE hq.task_dispatches SET {sets} WHERE tenant_id = %s AND task_id = %s",
+                         (status, reason, 1 if attempt else 0, *((session_key,) if session_key else ()), *key))
             out.append({"tenant_id": key[0], "task_id": str(key[1]), "agent_id": r["agent_id"], "status": status, "reason": reason})
 
         n_before = len(out)
@@ -204,9 +205,11 @@ def _dispatch_one(conn, p, r, mark, audit, bind_session, preflight_reasons, quot
         if not url or not token:
             mark("pending", "hooks_not_configured")
             return
-        # deterministic per task: a re-wake (retry, or a sweep whose commit failed after the hook was sent) reuses the SAME bound
-        # persistent session instead of opening a second one (bind_session is idempotent for the same task)
-        session_key = f"hook:hq:{str(r['task_id']).replace('-', '')[:20]}"
+        # fixed per dispatch: a re-wake (retry, or a sweep whose commit failed after the hook was sent) reuses the SAME bound persistent
+        # session (bind_session is idempotent for the same task). Round 4 (A): `hook:hq:<20 hex of the task id>-<32 hex random nonce of
+        # the dispatch row>`: NOT derivable from the task id; only the dispatcher (and owner) can read it (migrations_hq/0017), and the
+        # database refuses a dispatcher binding with any other key.
+        session_key = conn.execute("SELECT hq.dispatch_session_key(%s, %s)", (r["tenant_id"], r["task_id"])).fetchone()[0]
         # P4 review M6: an audit may take longer than an hour: its binding lives 24 h (the SQL maximum)
         bind_session(conn, p, agent_id=r["agent_id"], session_key=session_key, tenant=r["tenant_id"], task_id=r["task_id"],
                      ttl_seconds=86400 if r.get("kind") == "audit_request" else None,
