@@ -1,8 +1,13 @@
 # CP tools: grant requests, artifacts, notes, oversight read-only access
 
-Status: implemented on branch `claude/cp-tools-artifacts-grants` (HQ migrations 0013..0016; revised after the independent review
-`BASHT_HQ_Lab/p5/reviews/cp_tools_review_opus.json`, all 13 findings addressed, section 11, and after the owner decisions of 2026-12-02,
-section 12: audit-task binding for oversight reads, task-tree scope, cross-tenant delegation gate, no capability on unenforced caps). Not deployed, nothing active by default.
+Status: implemented on branch `claude/cp-tools-artifacts-grants` (HQ migrations 0013..0017; revised after the independent review
+`BASHT_HQ_Lab/p5/reviews/cp_tools_review_opus.json`, all 13 findings addressed, section 11, after the owner decisions of 2026-12-02,
+section 12: audit-task binding for oversight reads, task-tree scope, cross-tenant delegation gate, no capability on unenforced caps, and after
+the independent security review of round 3, section 13). Not deployed, nothing active by default.
+
+**Reset note (lab / staging only):** 0013 and 0014 were revised IN PLACE in round 4 (this branch is unmerged and nothing of the HQ track is
+deployed). A database that applied the earlier text of 0013 / 0014 from this branch must be reset (drop the HQ track with
+`python -m app.hq.migrate rollback --confirm-drop-hq` and re-apply); it would otherwise keep the old functions while recording the versions as applied.
 Code: `app/hq/cp_tools.py`, `app/hq/oversight_read.py`, `app/hq/dlp.py`, routes at the end of `app/hq/router.py`.
 Wire formats for the plugin: `CP_TOOLS_PLUGIN_CONTRACT.md`. Tests: `tests/test_hq_cp_tools.py`, `tests/test_hq_oversight_read.py`.
 
@@ -27,7 +32,7 @@ a request or a note. The only seeds are rate-limit / quota rows in `hq.limits` a
 | table (migration) | purpose | writes | reads (RLS) |
 |---|---|---|---|
 | `hq.grant_requests` (0013) | pending / approved / denied / expired request: tenant, task, agent, operations[], reason, ttl, idempotency key + digest, 24 h expiry | `hq.grant_request_create` (TD-A task agent with live binding; also writes the audit event); owner decision = column UPDATE (guard trigger: only pending -> approved/denied by owner, pending -> expired after `expires_at` by the sweep); never deleted | owner; the requesting agent (own rows) |
-| `hq.grantable_operations` (0013) | the grant vocabulary: pattern (exact or `prefix*`), description, `default_caps`, `caps_enforced` (all false: section 12 D) | migration / owner SQL only (runtime role: SELECT) | everyone authenticated |
+| `hq.grantable_operations` (0013) | the grant vocabulary: pattern (exact or `prefix*`), description, `default_caps`, `caps_enforced` (all false: section 12 D). Since 0017 it also gates `hq.grants` itself: no grant row may name an operation that overlaps a row with `caps_enforced = false` (trigger `grants_caps_gate`) | migration / owner SQL only (runtime role: SELECT) | everyone authenticated |
 | `hq.artifacts` (0013) | immutable text artifacts: (tenant, task, filename, version), media type, size, sha256, content, writer, gateway | `hq.artifact_put` only (also writes the audit event); trigger + no grant: no UPDATE / DELETE / TRUNCATE | owner; the agent the task is assigned to |
 | `hq.notes` (0013) | append-only working notes: tenant, task (provenance), writer, gateway (trust domain), title, content, sha256 | `hq.note_put` only (also writes the audit event); append-only | owner; agents with a live binding in the tenant AND the same gateway as the writer |
 | `hq.dlp_refusals` (0013) | one row per content refusal: agent, route, kind (secret / leak / hidden), tenant | `hq.dlp_refusal_record` (written by the router in its own transaction); append-only | owner only |
@@ -35,15 +40,16 @@ a request or a note. The only seeds are rate-limit / quota rows in `hq.limits` a
 | `hq.oversight_read_uses` (0014) | one row per successful read: grant, agent, tenants, classes, rows, detail flag, audit seq, the bound audit task (`task_tenant`, `task_id`) | `hq.oversight_read` only; append-only | owner; the grantee |
 | helper functions | `is_gateway_agent`, `has_live_binding` (STABLE, for RLS), `lock_live_binding` (FOR SHARE, for the write definers), `operation_grantable`, `ops_valid`, `tenant_ids_valid`, `dlp_reference`, `dlp_gate`, `dlp_refusal_record` | | |
 | index (0014) | `audit_events_by_tenant_seq (tenant_id, seq DESC)` so a read scans only granted tenants | | |
-| 0016 | `hq.tasks.owner_gate` / `origin_tenant_id` / `origin_task_id` + guard trigger: cross-tenant delegations are `proposed` and owner-accepted only (section 12 C); limit row `delegations_without_parent_per_main_per_hour` | | |
+| 0016 | `hq.tasks.owner_gate` / `origin_tenant_id` / `origin_task_id` + guard trigger: cross-tenant delegations are `proposed` and owner-accepted only (section 12 C); limit row `delegations_without_parent_per_main_per_hour` (renamed by 0017) | | |
+| 0017 | `hq.task_dispatches.wake_nonce` (random, per dispatch; not readable by the runtime role, nor is `session_key`: column privileges), `hq.dispatch_key_of` / `hq.dispatch_session_key` (dispatcher / owner only), trigger `session_bindings_dispatcher_guard` (a dispatcher binding needs the dispatch's own key and a task that is not `proposed`), the `woken` guard on the nonce key, `hq.operation_caps_unenforced` + trigger `grants_caps_gate` on `hq.grants`, limit row renamed `main_task_creations_per_hour` (section 13) | | |
 | 0015 | `hq.oversight_can_see()` loses its `all_tenants` branch; table `hq.oversight_scopes` and `POST /oversight/scope` are dropped | | |
 
-Migration notes: own sequence in `migrations_hq` (0013..0016; 0013/0014 were reworked IN PLACE for the review and the round-3 owner decisions because they were never applied anywhere; from now on they are frozen), same style as 0001..0012 (plain CREATE, version-tracked, hardened
+Migration notes: own sequence in `migrations_hq` (0013..0017; 0013/0014 were reworked IN PLACE for the review, the round-3 owner decisions and again in round 4 (section 13) because they were never applied anywhere outside the lab: see the reset note at the top), same style as 0001..0012 (plain CREATE, version-tracked, hardened
 definers, `REVOKE ... FROM PUBLIC` then explicit `GRANT EXECUTE`). Rollback: the runner offers only the whole-track drop
 (`python -m app.hq.migrate rollback --confirm-drop-hq`, forward-fix policy). Each file also carries a `ROLLBACK-BEGIN/END` block
 (manual forward-fix aid for the owner role: drops its tables/functions/limits rows and its `schema_migrations` row; 0015's block restores the
-0003 `all_tenants` table, policies and function so 0014/0013 can be rolled back after it); the test
-`test_manual_rollback_blocks_work_and_leave_the_rest_of_hq_intact` runs the four blocks in reverse order (0016, 0015, 0014, 0013) and re-applies the migrations.
+0003 `all_tenants` table, policies and function so 0014/0013 can be rolled back after it); 0017's block restores 0012's `task_dispatches_update_guard` and the column-wide SELECT grant); the test
+`test_manual_rollback_blocks_work_and_leave_the_rest_of_hq_intact` runs the five blocks in reverse order (0017, 0016, 0015, 0014, 0013) and re-applies the migrations.
 
 ## 3. Routes
 
@@ -57,7 +63,7 @@ definers, `REVOKE ... FROM PUBLIC` then explicit `GRANT EXECUTE`). Rollback: the
 | `POST /notes/put` | bound agent (TD-A or overseer) | append a note |
 | `POST /notes/list` | bound agent (own task + its parent / child chain, same trust domain); owner (names tenant; optional `gateway`, `task_id`) | newest first, paged |
 | `POST /oversight/read-grants` | owner | issue a grant |
-| `POST /oversight/read-grants/list` | owner: all; an overseer: its own | grants + use counts |
+| `POST /oversight/read-grants/list` | owner: all; an overseer: its own grants that cover the tenant of its bound audit task (section 13) | grants + use counts |
 | `POST /oversight/read-grants/revoke` | owner | immediate, irreversible |
 | `POST /audit/oversight-read` | miyar / haseen only (TD-B), with an ACTIVE grant of their own AND a live binding to an audit task (section 12 A) | field-reduced audit events of the grant's tenants / classes |
 | `POST /grants/vocabulary/list` | every authenticated principal but broker / dispatcher | the vocabulary with `caps_enforced` / `enabled` (section 12 D) |
@@ -93,7 +99,7 @@ Where the matrix says "decide": hq.grant_requests UPDATE is also owner-only in R
 * Oversight read: no tenant comes from the request at all. The tenants are the grant's; a request may only NAME a subset (anything
   else is 403 `tenant_not_in_grant`, never silently narrowed). Tenant ids follow `^[a-z][a-z0-9-]{1,47}$`, so `*` / `%` / patterns are
   422, and the same rule is a CHECK on the grant row. There is no "all tenants" value anywhere. The CALL itself must come from a live session
-  binding of the overseer to an audit task (section 12 A); that task's tenant need not be one of the grant's.
+  binding of the overseer to an audit task (section 12 A); since round 4 that task's tenant MUST be one of the grant's tenants (section 13).
 
 ## 6. Limits, DLP, retention
 
@@ -158,7 +164,7 @@ Versioning is serialised per (task, filename) by an advisory lock plus a UNIQUE 
 | threat | mitigation | residual |
 |---|---|---|
 | model names another tenant / task | no such field; binding decides; `tenant_not_bound` / `task_not_bound`; tests incl. raw-SQL RLS; refusals are attributed to the BOUND tenant (an agent cannot write `refused.*` rows into another tenant's trail) | none known |
-| stolen / guessed session key of another agent | keys are looked up per (agent, key); another agent's key = 404 | session keys are deterministic per task (pre-existing, `hook:hq:<task>`) |
+| stolen / guessed session key of another agent | keys are looked up per (agent, key); another agent's key = 404; the dispatcher's keys carry a random per-dispatch nonce (0017), so knowing the task id does not give the key | owner-bound keys are whatever the owner chose |
 | agent self-approves a grant | decide is owner-only in API, RLS, trigger; request can only name vocabulary operations (checked in SQL too) | none |
 | agent widens an approved grant | approval = subset of operations, ttl <= requested, task-scoped (`task_ids=[task]`), default caps from the vocabulary; a normal owner grant | owner can still approve a risky op: the UI must show reason + operations + caps; caps are stored, enforcement is the broker's |
 | request spam / owner fatigue | 10/h per agent, 5/h per (agent, tenant), 5 pending, 24 h expiry; `notify_owner` audit flag | |
@@ -175,8 +181,8 @@ Versioning is serialised per (task, filename) by an advisory lock plus a UNIQUE 
 | existence oracle through a tenant the caller typed | list routes ignore the typed tenant for attribution and answer a foreign real tenant and an invented one byte-identically | |
 | audit chain flooding by refusals | pre-existing: every 403 writes an audit row | not addressed here |
 | a stolen overseer key used from outside an audit session | every read and the grants list need `session_key` of a LIVE audit-task binding (re-checked and locked in SQL), tested: no key, unknown key, other agent's key, ordinary task, finished task, unbound -> nothing | an attacker who also controls the overseer's wake-up session (the gateway host) is the overseer |
-| BASHT delegating across tenants on its own | a parent of another tenant makes the task `proposed` + owner-gated (0016, DB trigger); the dispatcher does not wake it | a parentless delegation to any tenant main can write to is still allowed (audited `top_level`, rate limited; owner decision, section 12 C) |
-| a capability on caps nothing enforces | `caps_enforced = false` on every vocabulary row: not requestable, not approvable | `POST /grants` by the owner and main's own grants (<= 24 h, TD-A agents) are pre-existing paths outside this vocabulary |
+| BASHT delegating across tenants on its own | a parent of another tenant makes the task `proposed` + owner-gated (0016, DB trigger); the dispatcher neither wakes nor binds it (0017 trigger), a binding to a proposed task is not live; every task main creates or delegates counts against one hourly limit | the gate stops an HONEST-BUT-CARELESS main, not a compromised one: a parentless delegation to any tenant main can write to is still allowed (audited `top_level`); the hourly limit is the only brake (owner decision 11) |
+| a capability on caps nothing enforces | `caps_enforced = false` on every vocabulary row: not requestable, not approvable, and since 0017 not grantable through `POST /grants` either (owner or main; DB trigger), and an older grant on such an operation is dead in `check_grant` / preflight | none: operations outside the vocabulary (plain tool allowances) stay grantable by design |
 | `hq.oversight_scopes.all_tenants` (0003) | REMOVED by 0015 (table, route, function branch) | none: owner decision 2026-12-02 |
 
 ## 10. Decisions the owner must confirm
@@ -185,14 +191,14 @@ Versioning is serialised per (task, filename) by an advisory lock plus a UNIQUE 
 2. Overseers may write artifacts and notes in their own audit tasks; their notes live in a TD-B partition invisible to TD-A agents, and TD-A notes are invisible to them.
 3. Notes / artifacts are shared along the PARENT / CHILD CHAIN (ancestors and descendants), not between siblings: confirm that two children of one parent must not see each other's notes (a parent can read both).
 4. Personal-identifier shapes (Saudi mobile, labelled national id) are refused in artifacts and notes by the shared detector (as `content_refused`); company identifiers (VAT, IBAN) are allowed in the tenant's own text.
-5. The audit task an overseer reads from may belong to any tenant it can read (it is not tied to the grant's tenants); the grant alone fixes WHAT may be read. The defaults (`max_total_rows` 1000, `max_calls` 50 when the owner omits them) bound the volume.
+5. ~~The audit task an overseer reads from may belong to any tenant it can read.~~ Changed in round 4 (section 13): the audit task must belong to one of the grant's tenants, so a live audit task of one tenant opens only the grants that cover it; the grant still fixes WHAT may be read. The defaults (`max_total_rows` 1000, `max_calls` 50 when the owner omits them) bound the volume.
 6. `include_detail` is opt-in per call and only if the grant allows it; the default grant should not.
 7. The grant vocabulary and its default caps (the numbers in section 6 are the CP's own proposal: the risk table has none) are owner-reviewed table content; changing them is a migration. Which broker enforces which cap, and when, decides when a row is switched on.
 8. Refusal throttle values (10/h, 25/day, alert at 3 leaks) and per-grantee read limits are defaults in `hq.limits`.
 9. Retention: notes served for 90 days (quotas count that window only), no purge path; artifacts kept indefinitely.
 10. `all_tenants` removal (done, 0015): the rollback block restores it, seeded OFF.
-11. Cross-tenant delegation (section 12 C): what counts as "cross-tenant" is defined by `parent_task_id`; a parentless delegation by BASHT to any tenant it can write to stays allowed (audited, 20 per hour). Confirm, or decide that main may not delegate without a parent at all.
-12. `POST /grants` (owner) and main's own short grants (<= 24 h) are not covered by the vocabulary / `caps_enforced` gate; confirm they stay as they are.
+11. Cross-tenant delegation (section 12 C): what counts as "cross-tenant" is defined by `parent_task_id`; a parentless delegation by BASHT to any tenant it can write to stays allowed (audited). Since round 4 EVERY task main creates or delegates (any tenant, with or without parent, `POST /tasks` included) counts against one limit, 20 per hour. This gate stops an honest-but-careless main, NOT a compromised one: the limit is the only brake on parentless delegation. Still OPEN: confirm, or decide that main may not delegate without a parent at all (not decided here).
+12. **REVERSED (round 4).** It said: `POST /grants` (owner) and main's own short grants are outside the vocabulary / `caps_enforced` gate. The owner's rule "no capability activated on stored-but-unenforced caps" wins: an operation that overlaps a vocabulary row with `caps_enforced = false` is not grantable at all, by the owner or by main, until its caps are enforced (0017 trigger `grants_caps_gate`, API 422 `operation_caps_not_enforced`), and `check_grant` / preflight treat such an operation as not granted even under an older grant. Operations outside the vocabulary (plain tool allowances) keep working through `POST /grants` as before.
 
 ## 11. Review findings (cp_tools_review_opus.json) and where each is fixed
 
@@ -222,7 +228,8 @@ refuses a session whose task is not of kind `audit_request` / `evidence_request`
 re-checks in SQL (`lock_live_binding`, `HQ401` otherwise: no binding, binding of another agent, wrong kind) and holds the binding and task
 rows `FOR SHARE` until commit. The bound task is stored in `hq.oversight_read_uses` (`task_tenant`, `task_id`) and on the aggregate and every
 per-tenant `oversight.read` event (`task_id` and `detail.bound_task`). RLS on the grants and uses tables for an overseer additionally
-requires `hq.has_audit_binding()`. A stolen overseer key alone therefore reads nothing and lists nothing. Tests:
+requires `hq.has_audit_binding(tenant_ids)`. A stolen overseer key alone therefore reads nothing and lists nothing. Round 4 (section 13):
+the dispatcher's key of the audit session is not derivable from the task id any more, and the bound audit task must belong to one of the grant's tenants. Tests:
 `test_a_stolen_overseer_key_alone_reads_nothing`, `test_the_binding_is_enforced_by_the_database_too`, `test_every_event_of_a_read_records_the_bound_audit_task`.
 
 ### B. Notes and artifacts follow the task tree
@@ -242,17 +249,25 @@ BASHT (`main`) has no session binding, so its "context" is the `parent_task_id` 
 * parent in the SAME tenant as `tenant_id`: unchanged (assigned, dispatched);
 * parent in ANOTHER tenant main can read (the parent is looked up by id among the tenants main can read): CROSS-TENANT. The task is created in the
   target tenant WITHOUT a parent link (the tenant-composite FK cannot span tenants), `state = 'proposed'`, `owner_gate = 'cross_tenant'`,
-  `origin_tenant_id` / `origin_task_id` set (CHECK: origin differs from the tenant). The dispatch row exists (brief kept) but the dispatcher leaves
-  it `pending` / `awaiting_owner_acceptance` and sends nothing. Only the OWNER can move it out of `proposed` or change its assignee (API:
+  `origin_tenant_id` / `origin_task_id` set (CHECK: origin differs from the tenant). The dispatch row exists (brief kept, `pending`, reason `awaiting_owner_acceptance`) but the
+  dispatcher's sweep does not select it at all while the task is `proposed` (round 4: no re-marking, no starvation of the batch), the database
+  refuses a dispatcher binding to it, and an owner binding to a proposed task is not a live binding. Only the OWNER can move it out of `proposed` or change its assignee (API:
   403 `cross_tenant_task_needs_owner_acceptance`; trigger `hq.tasks_owner_gate_guard`; the gate columns are immutable). After the owner accepts,
   the next sweep wakes it normally;
 * audited: `task.delegate` (outcome `proposed`) and `task.delegate_cross_tenant` in BOTH tenants' trails (`proposed` in the target tenant,
   `proposed_outbound` in the origin tenant, detail with both tenants, parent, assignee, `notify_owner: true`);
 * parent that main cannot read or that does not exist: 404 `parent_not_found` (as before);
 * owner-requested tasks: unchanged (the owner decides anyway; a cross-tenant parent is still `parent_not_found`: no link across tenants);
-* **top-level delegation (no parent) stays allowed** for any tenant main can write to: audited (`task.delegate` with `top_level: true`) and rate
-  limited together with the cross-tenant ones (`delegations_without_parent_per_main_per_hour`, default 20, 429 `delegation_rate_limited`).
-  This is the gap an owner decision must close if wanted: main could delegate to any tenant WITHOUT naming a parent. Flagged as decision 11.
+* a cross-tenant `audit_request` (an audit is created `assigned`, never an owner-gated proposal): 422 `cross_tenant_audit_request_not_allowed`
+  before anything is written (round 4);
+* **top-level delegation (no parent) stays allowed** for any tenant main can write to: audited (`task.delegate` with `top_level: true`).
+  Round 4: EVERY task main creates or delegates, in any tenant, with or without a parent, and every `POST /tasks` of main, counts against ONE
+  hourly limit (`main_task_creations_per_hour`, default 20, 429 `delegation_rate_limited`), checked AFTER the idempotency lookup (an exact
+  replay at the limit returns the existing task). Before, main could create an `assigned` anchor task in the target tenant with `POST /tasks`
+  (unlimited) and delegate under it as a same-tenant parent: neither gated nor counted.
+  **What this gate is and is not:** it stops an honest-but-careless main from moving work across tenants by accident; it does NOT stop a
+  compromised main, which can always delegate without a parent to any tenant it can write to. The rate limit is the only brake on
+  parentless delegation. Whether main may delegate without a parent at all is open owner decision 11 (not decided here).
 Tests: `tests/test_hq_cross_tenant_delegation.py`.
 
 ### D. No capability on caps that nothing enforces
@@ -265,4 +280,24 @@ All five rows ship `false` (the plugin risk table gives these tools a `grant: tr
 so today NO operation can be requested or approved through this flow. To enable one once its executor enforces the caps:
 `UPDATE hq.grantable_operations SET caps_enforced = true WHERE pattern = '<pattern>'` as a migration (the runtime role cannot), after which
 requests, approvals and the caps stored on the grant work as in section 6 with no code change. `POST /grants/vocabulary/list` shows the state.
+Round 4 (decision 12 reversed): `POST /grants` (owner or main) cannot issue such an operation either (section 13), and `check_grant` /
+preflight answer not-granted (`operation_caps_not_enforced`) for a vocabulary operation that is not enabled, whatever grant exists.
 Tests: `test_shipped_vocabulary_grants_nothing_and_the_owner_cannot_issue_it_either`, `test_the_migration_seeds_every_operation_disabled`.
+
+## 13. Independent security review of round 3 (round 4 fixes)
+
+| # | finding | fix | tests |
+|---|---|---|---|
+| 1 HIGH | D bypassed by `POST /grants`: owner or main could grant a vocabulary operation with `caps_enforced = false` (any caps, e.g. `max_usd` 999999) and preflight answered allow | 0017: `hq.operation_caps_unenforced(op)` (exact names, `prefix*` patterns and wildcard grants such as `broker__*` that reach into a disabled row) + `BEFORE INSERT OR UPDATE OF operations` trigger `grants_caps_gate` on `hq.grants` (binds every role, the table owner included); `store.issue_grant` maps it to 422 `operation_caps_not_enforced`; `check_grant` requires `hq.operation_enabled` for vocabulary operations, so older grants go dead (preflight reason `operation_caps_not_enforced`). Decision 12 reversed (section 10). Operations outside the vocabulary are unaffected | `test_post_grants_cannot_issue_an_operation_whose_caps_are_not_enforced` (owner, main, direct SQL as main and as table owner), `test_a_grant_on_a_vocabulary_operation_is_dead_while_its_caps_are_not_enforced` |
+| 2 MEDIUM | A: the dispatcher's audit session key was `hook:hq:` + 20 hex of the task id (derivable), and any live audit task anywhere opened every grant | (a) every dispatch row has a random `wake_nonce` (122 bits); the dispatcher binds and records ONLY `hook:hq:<20 hex of the task id>-<32 hex nonce>` (trigger `session_bindings_dispatcher_guard`, `woken` guard); the nonce and the recorded key are not SELECTable by the runtime role (column privileges), the dispatcher gets the key from `hq.dispatch_session_key` (dispatcher / owner only). (b) Minimal design chosen: **the bound audit task's tenant must be one of the grant's tenants** (`hq.oversight_read` HQ403 -> 403 `audit_task_not_in_grant_tenants`; RLS `hq.has_audit_binding(tenant_ids)`; the overseer's grant list shows only grants covering the bound tenant). A per-grant explicit task binding was rejected as heavier (the owner would have to create the audit task before the grant) for little gain over the tenant rule | `test_knowing_the_task_id_and_the_overseer_key_is_not_enough` (real dispatcher path: derivable key, stored form, wrong nonce -> 404; the woken key reads; main / miyar cannot SELECT the nonce or key; the dispatcher cannot bind the derivable key), `test_a_live_audit_task_opens_only_the_grants_of_its_tenant` (API, definer, RLS), `test_second_review_dispatcher_cannot_forge_woken_or_cancel_a_live_dispatch` |
+| 3 MEDIUM | C avoidable via an `assigned` anchor task (`POST /tasks`, unlimited) used as a same-tenant parent | one hourly counter for every task main creates or delegates (`store.main_creation_gate`, called by `create_task` for main after the idempotency lookup); limit row renamed `main_task_creations_per_hour`. Section 12 C states plainly that the gate stops an honest-but-careless main, not a compromised one | `test_every_task_main_creates_or_delegates_is_rate_limited`, `test_an_anchor_task_does_not_avoid_the_limit`, `test_an_exact_replay_at_the_limit_returns_the_existing_task` |
+| 4 LOW-MEDIUM | `hq.bind_session` bound `proposed` tasks; `has_live_binding` / `lock_live_binding` treated them as live | 0017 trigger: a dispatcher binding of a `proposed` task is refused; `has_live_binding`, `lock_live_binding`, `task_scope_visible`, `has_audit_binding` (0013 / 0014, in place) and the API's `_LIVE_BINDING` exclude `proposed`. Owner binds stay possible but are not live until the owner accepts the task. Nothing legitimate relied on it (the whole HQ suite passes) | `test_a_proposed_task_is_never_bound_by_the_dispatcher_nor_live` |
+| 5 LOW | cross-tenant `audit_request` by main: bare 403 `forbidden` | 422 `cross_tenant_audit_request_not_allowed` before the insert | `test_a_cross_tenant_audit_request_is_refused_explicitly` |
+| 6 LOW | `hq.task_chain` / `hq.task_related` (definers) answered for any tenant | both return empty / false unless `hq.agent_can_access(p_tenant, 'read')` (true for the owner); still SECURITY DEFINER (the RLS and API callers keep working) | `test_task_chain_and_task_related_answer_only_for_a_readable_tenant` + the task-tree tests of section 12 B |
+| 7 LOW | gated `proposed` dispatches re-marked every sweep (starvation of the 20-row batch) | the sweep selects `t.state <> 'proposed'`; the delegation stores reason `awaiting_owner_acceptance`; the first sweep after the owner accepts wakes it | `test_gated_dispatches_do_not_starve_the_sweep_and_are_picked_up_after_acceptance` |
+| minor | `/grants/vocabulary/list` had no body model | `VocabularyListIn` (`extra="forbid"`, body `{}`) | existing vocabulary test |
+
+Session key format change (for the plugin / gateway): dispatcher-created sessions are now `hook:hq:<first 20 hex of the task id, dashes removed>-<32 lowercase hex>`
+(logical form, 61 characters; stored by the gateway as `agent:<agent>:hook:hq:...`). It matches the plugin's accepted shapes
+(`HOOK_KEY_RE`, `HOOK_SESSION_RE`) unchanged; the plugin must never construct or derive a key, only forward `toolContext.sessionKey`.
+

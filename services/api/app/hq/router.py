@@ -1478,7 +1478,11 @@ def hq_dlp_refusal_list(body: DlpRefusalListIn, p: Principal = Depends(require_h
     return {"refusals": _run(p, lambda c, pp: cp_tools_mod.list_dlp_refusals(c, pp, agent_id=body.agent_id, kind=body.kind, limit=body.limit))}
 
 
+class VocabularyListIn(_M):
+    """No fields (body `{}`); extra="forbid" like every other route: an unknown field is a 422."""
+
+
 @router.post("/grants/vocabulary/list")
-def hq_grant_vocabulary_list(p: Principal = Depends(require_hq_principal)) -> dict:
+def hq_grant_vocabulary_list(body: VocabularyListIn, p: Principal = Depends(require_hq_principal)) -> dict:
     """The operations an agent may ask for, with `caps_enforced` / `enabled` (only enabled ones can be requested or approved)."""
     return {"operations": _run(p, lambda c, pp: cp_tools_mod.list_vocabulary(c, pp))}
