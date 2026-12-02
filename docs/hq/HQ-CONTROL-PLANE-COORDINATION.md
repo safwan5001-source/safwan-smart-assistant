@@ -320,3 +320,65 @@ confidence, sensitivity}}`, all or nothing, with the leak check (no tenant ident
 Saudi VAT-IBAN-ID-mobile shape in a global record; no other tenant's identifier in a tenant record; no canary anywhere) →
 422 `knowledge_leak_detected {findings[index, field, kind, tenant_id?]}`. Versions per `(tenant, seed_key)`; a new version
 retires the older. Leak markers: `POST /knowledge/leak-markers` (owner).
+
+## 9. W3: public ingress for the control plane (`app/hq/ingress.py`)
+
+The engine (OpenClaw `basht-hq` plugin) and the broker run in another Railway project, so they reach the control plane only through a
+public domain on `safwan-api`. That domain is guarded; the rules below are the deployment contract and must hold before a domain
+is generated.
+
+### 9.1 Variables (names and non-secret values)
+
+| Variable | Value | Effect |
+|---|---|---|
+| `HQ_PUBLIC_INGRESS` | `hq-only` | Requests that did not come over the private network reach only `/internal/v1/hq/*` and `GET`/`HEAD /health`; everything else gets the framework's own 404 (`{"detail":"Not Found"}`, byte-identical to an unknown route). |
+| `HQ_PUBLIC_INGRESS` | `unguarded` | Explicit opt-out: no guard. Accepted only while the service has **no** public domain and **no** TCP proxy. |
+| `HQ_PUBLIC_INGRESS` | unset / `0` / `off` / `false` / `no` | No guard (behaviour before W3). Accepted only while there is no public domain, no TCP proxy and `HQ_CONTROL_PLANE_ENABLED` is off. |
+| `HQ_PUBLIC_INGRESS` | anything else (typos such as `hq_only`, `all`) | The API refuses to start. |
+
+The API **refuses to start** (a `RuntimeError` naming the variable, never a value) when:
+* `RAILWAY_PUBLIC_DOMAIN` is set (Railway injects it once the service has a public or custom domain) and the mode is not `hq-only`;
+* `RAILWAY_TCP_PROXY_DOMAIN` or `RAILWAY_TCP_PROXY_PORT` is set, in **every** mode (see 9.3);
+* `HQ_CONTROL_PLANE_ENABLED` is on and `HQ_PUBLIC_INGRESS` is unset/off (set `hq-only`, or the explicit `unguarded` opt-out).
+
+Consequence for operations: remove a public domain **before** removing `HQ_PUBLIC_INGRESS=hq-only`; the other order makes the next
+deployment fail to start (Railway keeps the previous deployment serving while the new one fails its healthcheck).
+
+Independently of the origin of a request, `/docs`, `/redoc` and `/openapi.json` are not served in production (only with an
+explicit `APP_ENV=development|test` outside Railway).
+
+### 9.2 What an internet caller can observe on `/internal/v1/hq/*`
+
+With the control plane on, `HQPreAuthMiddleware` sits in front of the HQ router (private and public callers alike):
+* missing, duplicated, mixed (gateway + owner), malformed or stale (outside +-60 s) signature headers: the same
+  `401 {"detail":{"code":"service_auth_failed"}}` as a bad signature, **before** any body is read or parsed (no 1 MiB JSON parse,
+  no 400/422 parse answers);
+* well-formed but unverified headers: any framework 400/404/405/422 is answered as that same 401, so routes and methods cannot be
+  enumerated; only callers whose signature `require_hq_principal` verified see real validation/404/405 answers.
+
+Not implemented in the app: a per-peer rate limit for unsigned or failed HQ requests. The codebase has no shared rate-limit store
+(the owner-code limiter in `app/auth/owner.py` is specific to that route), and the peer address behind Railway's edge is only the
+edge-supplied `X-Real-IP`. Rate limiting of the public domain belongs at the edge (Railway WAF/limits); every unsigned request is
+already refused from headers alone, with no body read and no database access.
+
+### 9.3 Known bypasses (never to be introduced)
+
+The guard treats a request as private when its Host is `*.railway.internal` **and** it carries none of the edge's forwarding headers.
+Header-free traffic is exactly what two things deliver, and both bypass the guard completely (every BFF route, and `/docs` outside
+production):
+* **A Railway TCP proxy on `safwan-api`.** It must never be added: `list-tcp-proxies` for `safwan-api` must stay empty. The API
+  refuses to start while Railway's TCP proxy variables are present, but a proxy added to a running deployment is effective until the
+  next restart, so check the list after every change to the service's networking.
+* **Any SSRF-capable caller inside the same Railway project** (a service that fetches attacker-chosen URLs, such as a browser or a
+  generic fetch proxy, reaching `http://safwan-api.railway.internal`). `safwan-browser` refuses `*.railway.internal`, private and
+  metadata addresses (`services/browser/policy.mjs`, its tests) and must keep doing so; no new in-project service may fetch
+  arbitrary URLs.
+
+### 9.4 Unrendered templates are never keys
+
+`looks_unrendered()` (`app/service_auth.py`, re-exported by `app/hq/auth.py`) refuses as "not configured" (503, the variable NAME is
+logged, never the value) every HQ key **and** `SERVICE_AUTH_SECRET` / `SERVICE_AUTH_SECRET_PREVIOUS` whose value, after stripping,
+starts with `$ % < {`, or contains `${`, `{{`, `}}`, `<%`, `%NAME%` or `$` followed by a letter/underscore. Hex and base64 secrets
+(`openssl rand -hex 32`, `openssl rand -base64 32`) never match. A symbol-bearing secret that happens to contain one of these forms
+(for example `}}`) is refused too (fails safe): regenerate it as hex or base64. While either `SERVICE_AUTH_SECRET` slot holds such a
+value, every BFF-signed route answers 503 `service_auth_unconfigured`.
