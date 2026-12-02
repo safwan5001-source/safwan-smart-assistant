@@ -125,7 +125,39 @@ def _unavailable(reason: str, code: str) -> HTTPException:
     return HTTPException(status_code=503, detail={"code": code})
 
 
+_TEMPLATE_PCT = re.compile(r"%[A-Za-z_][A-Za-z0-9_]*%")     # %VAR% (Windows / batch)
+_TEMPLATE_DOLLAR = re.compile(r"\$[A-Za-z_]")                 # $NAME (shell)
+
+
+def looks_unrendered(value: bytes | str) -> bool:
+    """W3: a variable whose value is still a template (`${{ secret(64) }}`, `${{svc.VAR}}`, `${VAR}`, `$VAR`, `{{ .Values.x }}`,
+    `<%= ENV['X'] %>`, `%VAR%`) is PUBLIC text, yet long enough to pass the length check. Railway renders `${{...}}` functions only
+    for templates, not for service variables, so such a value must count as "not configured", never as a key.
+
+    Deliberately broad (fails safe): after stripping, a value that starts with `$ % < {`, or contains `${`, `{{`, `}}`, `<%`, `%NAME%`
+    or `$` followed by a letter/underscore anywhere is refused. Hex and base64 secrets never match; a symbol-bearing secret that
+    happens to contain one of these forms (e.g. `}}`) is refused too: regenerate it as hex or base64."""
+    v = (value.decode("utf-8", "replace") if isinstance(value, (bytes, bytearray)) else value).strip()
+    if not v:
+        return False
+    if v[0] in "$%<{":
+        return True
+    if any(t in v for t in ("${", "{{", "}}", "<%")):
+        return True
+    return bool(_TEMPLATE_PCT.search(v) or _TEMPLATE_DOLLAR.search(v))
+
+
+SECRET_NAMES = ("SERVICE_AUTH_SECRET", "SERVICE_AUTH_SECRET_PREVIOUS")
+
+
+def _unrendered_secret_names(settings: Settings) -> list[str]:
+    return [n for n, v in zip(SECRET_NAMES, (settings.service_auth_secret, settings.service_auth_secret_previous)) if v
+            and looks_unrendered(v)]
+
+
 def _secrets(settings: Settings) -> list[bytes]:
+    if _unrendered_secret_names(settings):        # W3: a template literal is public text, never a key (both slots refused)
+        return []
     out = [s.encode("utf-8") for s in (settings.service_auth_secret, settings.service_auth_secret_previous) if s]
     return [s for s in out if len(s) >= MIN_SECRET_BYTES]
 
@@ -162,10 +194,13 @@ async def require_service_call_audio(
     return await _verify(request, settings, store, MAX_AUDIO_BODY_BYTES)
 
 
-async def _verify(request: Request, settings: Settings, store: NonceStore | None, max_body: int, *, streamed: bool = False) -> ServiceCall:
-    """`streamed` (B7, the ONE file-upload route only, see require_service_call_stream): the body is NOT read here. Its sha256 is taken
-    from the signed header x-svc-content-sha256 instead, and the route itself must count and hash the body as it streams and refuse it
-    (before anything is committed) unless both match the declared Content-Length and that hash."""
+def service_keys(settings: Settings) -> list[bytes]:
+    """The keys that verify a BFF signature (current + previous), or the 503 the verifier answers when they are unusable.
+    Shared by _verify and the HQ pre-auth gate (app/hq/auth.py precheck_signature): one source of truth for key selection."""
+    unrendered = _unrendered_secret_names(settings)
+    if unrendered:
+        # the NAME only, never the value
+        raise _unavailable(f"{', '.join(unrendered)} looks like an unrendered variable template", "service_auth_unconfigured")
     keys = _secrets(settings)
     if not keys or not settings.service_auth_secret or len(settings.service_auth_secret.encode()) < MIN_SECRET_BYTES:
         raise _unavailable("no valid SERVICE_AUTH_SECRET", "service_auth_unconfigured")
@@ -173,6 +208,24 @@ async def _verify(request: Request, settings: Settings, store: NonceStore | None
     # BFF calls (independent review IR-A3). Fail closed instead of letting the two mechanisms become interchangeable.
     if collides_with_service_secret():
         raise _unavailable("SERVICE_AUTH_SECRET equals BROWSER_SERVICE_TOKEN", "service_auth_unconfigured")
+    return keys
+
+
+def signature_matches(keys: list[bytes], method: str, target: str, ts: int, nonce: str, body_hash: str, account: str | None,
+                      sig: str) -> bool:
+    """Compare against every configured key without short-circuiting (rotation window). `account` is the lower-cased x-svc-acct."""
+    message = canonical(method, target, ts, nonce, body_hash, account)
+    matched = False
+    for key in keys:
+        matched |= hmac.compare_digest(hmac.new(key, message, hashlib.sha256).hexdigest(), sig)
+    return matched
+
+
+async def _verify(request: Request, settings: Settings, store: NonceStore | None, max_body: int, *, streamed: bool = False) -> ServiceCall:
+    """`streamed` (B7, the ONE file-upload route only, see require_service_call_stream): the body is NOT read here. Its sha256 is taken
+    from the signed header x-svc-content-sha256 instead, and the route itself must count and hash the body as it streams and refuse it
+    (before anything is committed) unless both match the declared Content-Length and that hash."""
+    keys = service_keys(settings)
     if store is None:
         raise _unavailable("no nonce store (APP_DATABASE_URL missing)", "service_auth_unavailable")
 
@@ -215,13 +268,7 @@ async def _verify(request: Request, settings: Settings, store: NonceStore | None
         content_hash = body_sha256(body)
 
     target = request.url.path + (("?" + request.url.query) if request.url.query else "")
-    message = canonical(request.method, target, ts, nonce, content_hash, acct.lower() if acct else None)
-    # Compare against every configured key without short-circuiting (rotation window).
-    matched = False
-    for key in keys:
-        expected = hmac.new(key, message, hashlib.sha256).hexdigest()
-        matched |= hmac.compare_digest(expected, sig)
-    if not matched:
+    if not signature_matches(keys, request.method, target, ts, nonce, content_hash, acct.lower() if acct else None, sig):
         raise _deny("bad signature")
 
     # Freshness must hold at the moment the nonce is claimed, not only when the headers arrived: otherwise a captured request

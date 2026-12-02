@@ -272,7 +272,8 @@ def test_health_stays_public_and_protected_routes_stay_locked_in_production(clie
 
 
 def test_internal_routes_are_not_in_the_public_openapi_schema(client):
-    assert "/internal/v1/ping" not in client.get("/openapi.json").json()["paths"]
+    # The schema itself (app.openapi()): /openapi.json is not served at all when app.main was imported as production (W3).
+    assert "/internal/v1/ping" not in client.app.openapi()["paths"]
 
 
 # ── nothing sensitive reaches logs or responses ──────────────────────────────
