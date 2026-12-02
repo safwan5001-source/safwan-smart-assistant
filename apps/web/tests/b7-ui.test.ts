@@ -108,6 +108,88 @@ describe("files_v1 on", () => {
     const direct = mount(createElement(FilesScreen));
     expect(direct.querySelector('[role=tab][aria-selected="true"]')?.textContent).toBe("مع باشت");
   });
+  it("Codex P2, rendered: a «تحميل المزيد» still on its way when the filter changes never lands on the new list; the chosen sort is sent to the server", async () => {
+    const row = (id: string, name: string) => ({ id, name, kind: "pdf", size: 100, direction: "in", thread: null, createdAt: 1_700_000_000_000, available: true });
+    const A = row("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "الصفحة الأولى.pdf"), B = row("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "نتيجة فلتر PDF.pdf"), C = row("cccccccc-cccc-4ccc-8ccc-cccccccccccc", "من الاستعلام القديم.pdf");
+    const bodies: Record<string, unknown>[] = [];
+    let releaseOld!: () => void;
+    const oldPage = new Promise<void>((r) => { releaseOld = r; });
+    vi.stubGlobal("fetch", vi.fn(async (_u: string, init?: RequestInit) => {
+      const b = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      bodies.push(b);
+      const ok = (o: unknown) => new Response(JSON.stringify(o), { status: 200 });
+      if (b.before) { await oldPage; return ok({ items: [C], next: "c2" }); }   // the old filter's next page: held, and it IGNORES the abort signal
+      if (b.kind === "pdf") return ok({ items: [B], next: null });
+      return ok({ items: [A], next: "c1" });
+    }));
+    assist.status = { server: "online", bashtChat: true };
+    cap.value = { on: true, office: true, usage: { count: 1, bytes: 1000 }, limits: null };
+    search.params = new URLSearchParams("tab=basht");
+    const host = mount(createElement(FilesScreen));
+    await tick(400);
+    const panel = () => host.querySelector("#files-panel-basht")!;
+    expect([...panel().querySelectorAll("bdi")].map((x) => x.textContent)).toEqual(["الصفحة الأولى.pdf"]);
+    const more = [...panel().querySelectorAll<HTMLButtonElement>("button")].find((x) => x.textContent === "تحميل المزيد")!;
+    act(() => { more.click(); });
+    await tick(20);
+    expect(bodies.at(-1)).toMatchObject({ before: "c1" });            // the next page is on its way ...
+    const pdf = [...panel().querySelectorAll<HTMLButtonElement>(".chips button")].find((x) => x.textContent === "PDF")!;
+    act(() => { pdf.click(); });                                       // ... when the owner changes the filter
+    await tick(400);
+    expect([...panel().querySelectorAll("bdi")].map((x) => x.textContent)).toEqual(["نتيجة فلتر PDF.pdf"]);
+    releaseOld();                                                      // now the OLD page arrives
+    await tick(100);
+    expect([...panel().querySelectorAll("bdi")].map((x) => x.textContent)).toEqual(["نتيجة فلتر PDF.pdf"]);   // not appended
+    expect([...panel().querySelectorAll("button")].some((x) => x.textContent === "تحميل المزيد")).toBe(false);  // and the old cursor did not come back
+    // the sort is the server's: choosing «الأقدم» asks the API (the whole library), not a re-sort of the loaded page
+    const sel = panel().querySelector<HTMLSelectElement>("select.select")!;
+    act(() => { sel.value = "old"; sel.dispatchEvent(new Event("change", { bubbles: true })); });
+    await tick(400);
+    expect(bodies.at(-1)).toMatchObject({ sort: "old" });
+  });
+  it("Codex P2, rendered: a chip whose send is in flight cannot be removed (the button is disabled, a click does nothing), and it is enabled again when the send is refused", async () => {
+    const xhrs: MiniXhr[] = [];
+    const deleted: string[] = [];
+    const q = createUploadQueue({
+      xhr: () => { const x = new MiniXhr(); xhrs.push(x); return x; },
+      digest: async () => "a".repeat(64), head: async (b, n) => new Uint8Array(await b.slice(0, n).arrayBuffer()), online: () => true, hidden: () => false,
+      uuid: () => crypto.randomUUID(), discard: (id) => deleted.push(id),
+    });
+    const host = mount(createElement(ComposerFiles, { queue: q, maxFiles: 3 }));
+    await act(async () => { await q.add([new File(["%PDF-1.7\n" + "x".repeat(4000)], "في الطريق.pdf")], { office: true }); });
+    await tick();
+    act(() => { xhrs[0].upload.onload?.(); });
+    act(() => xhrs[0].fire(201, { file: { id: FID, name: "في الطريق.pdf", kind: "pdf", size: 4009 }, extract: { kind: "pdf", truncated: false, warnings: [] } }));
+    const remove = () => host.querySelector<HTMLButtonElement>('button[aria-label="إزالة في الطريق.pdf"]')!;
+    expect(remove().disabled).toBe(false);
+    act(() => { q.lock([FID]); });                       // the send is in flight
+    expect(remove().disabled).toBe(true);
+    act(() => { remove().click(); });
+    expect(host.querySelector(".fchip")).not.toBeNull();  // still there
+    expect(deleted).toEqual([]);                          // and NOTHING was deleted on the server
+    act(() => { q.unlock([FID]); });                      // the send was refused
+    expect(remove().disabled).toBe(false);
+  });
+  it("Codex P2, rendered: searching «الفاتورة» keeps the row the server matched by its expanded query (فاتورة.pdf) — it is not filtered away locally", async () => {
+    const hit = { id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd", name: "فاتورة.pdf", kind: "pdf", size: 100, direction: "in", thread: null, createdAt: 1_700_000_000_000, available: true };
+    const asked: unknown[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_u: string, init?: RequestInit) => {
+      const b = JSON.parse(String(init?.body ?? "{}")) as { q?: string };
+      asked.push(b.q ?? null);
+      return new Response(JSON.stringify({ items: [hit], next: null }), { status: 200 });   // the server's Arabic expansion matches «الفاتورة» to «فاتورة.pdf»
+    }));
+    assist.status = { server: "online", bashtChat: true };
+    cap.value = { on: true, office: true, usage: { count: 1, bytes: 1000 }, limits: null };
+    search.params = new URLSearchParams("tab=basht");
+    const host = mount(createElement(FilesScreen));
+    await tick(400);
+    const input = host.querySelector<HTMLInputElement>('#files-panel-basht input[type=search]')!;
+    const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    act(() => { set.call(input, "الفاتورة"); input.dispatchEvent(new Event("input", { bubbles: true })); });
+    await tick(500);                                                   // past the typing pause: the server answered for THIS query
+    expect(asked).toContain("الفاتورة");
+    expect([...host.querySelectorAll("#files-panel-basht bdi")].map((x) => x.textContent)).toEqual(["فاتورة.pdf"]);
+  });
   it("the upload chips: progress bar, «يقرأ باشت الملف…», ready with the extractor's warnings BEFORE the send, «أكمل الرفع» when paused", async () => {
     const xhrs: MiniXhr[] = [];
     let hidden = false;
