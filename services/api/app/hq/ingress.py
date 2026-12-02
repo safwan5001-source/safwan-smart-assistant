@@ -31,13 +31,21 @@ Startup (fail closed, startup_mode()): the API refuses to start when
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 import re
 import time
 
+from fastapi import HTTPException
+from starlette.requests import Request
+
 from . import FLAG as _HQ_FLAG, enabled as _hq_enabled
+from ..body_limit import _BODY as _TOO_LARGE, _HEADERS as _TOO_LARGE_HEADERS
+from ..config import get_settings
+from ..service_auth import BODY_READ_DEADLINE_SECONDS, MAX_BODY_BYTES
+from .auth import precheck_signature
 
 log = logging.getLogger("safwan.hq.ingress")
 
@@ -53,10 +61,13 @@ HQ_PREFIX = "/internal/v1/hq/"
 PUBLIC_PATHS = frozenset({"/health"})
 PRIVATE_HOST_SUFFIX = ".railway.internal"
 # Headers an edge / reverse proxy adds. Any one of them marks the request as having come from outside the private network.
+# x-request-start: Railway documents it as always added by its edge (hardening, final verification D2).
 EDGE_HEADERS = frozenset({b"x-forwarded-for", b"x-real-ip", b"x-railway-edge", b"x-railway-request-id", b"x-forwarded-host",
-                          b"x-forwarded-proto", b"forwarded", b"x-envoy-external-address"})
-# Exactly what Starlette's router answers for an unknown path (JSONResponse rendering), so the two are indistinguishable.
+                          b"x-forwarded-proto", b"forwarded", b"x-envoy-external-address", b"x-request-start"})
+# Exactly what Starlette's router answers for an unknown path (JSONResponse rendering, INCLUDING its header order: content-length,
+# then content-type), so the two are byte-for-byte indistinguishable.
 _NOT_FOUND = json.dumps({"detail": "Not Found"}, separators=(",", ":")).encode()
+_NOT_FOUND_HEADERS = [(b"content-length", str(len(_NOT_FOUND)).encode()), (b"content-type", b"application/json")]
 
 
 def _raw_flag() -> str:
@@ -139,27 +150,34 @@ class HQPublicIngressMiddleware:
         if scope["type"] == "websocket":
             await send({"type": "websocket.close", "code": 1008})
             return
-        await send({"type": "http.response.start", "status": 404,
-                    "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(_NOT_FOUND)).encode())]})
+        await send({"type": "http.response.start", "status": 404, "headers": _NOT_FOUND_HEADERS})
         await send({"type": "http.response.body", "body": _NOT_FOUND})
 
 
-# ── HQ pre-authentication gate (finding 4) ────────────────────────────────────────────────────────────────────────────────
+# ── HQ pre-authentication gate (finding 4, final verification D1) ──────────────────────────────────────────────────────────
 # Installed in front of the HQ router whenever HQ_CONTROL_PLANE_ENABLED is on (app/main.py), for private AND public callers.
 # 1. A request to /internal/v1/hq/* whose signature headers are absent, duplicated, mixed (gateway + owner), malformed or outside the
-#    +-60 s window gets the same 401 as a bad signature (app/hq/auth.py _deny) BEFORE any body is read or parsed: an unsigned caller
-#    can no longer make the server parse up to 1 MiB of JSON, nor learn anything from 400 / 422 parse answers.
-# 2. For a request that passed (1) but whose signature has not been VERIFIED by require_hq_principal (which marks the scope), any
-#    400 / 404 / 405 / 422 the framework produces is answered as that same 401, so unknown routes and wrong methods cannot be
-#    enumerated with well-formed but forged headers. The same holds for EVERY 3xx: Starlette's trailing-slash redirect
-#    (`/agents/` -> 307 to `/agents`, produced by the app router before any route or dependency runs) would otherwise reveal which
-#    routes exist. Redirects stay on for the rest of the API (redirect_slashes is app-wide); on the HQ surface a slash variant is
-#    simply a 401, for signed callers too (no route ran, so no signature was verified). Answers after a verified signature are
-#    untouched.
+#    +-60 s window gets the same 401 as a bad signature (app/hq/auth.py _deny) BEFORE any body is read or parsed.
+# 2. D1: for well-formed headers the body is buffered here (at most MAX_BODY_BYTES, within BODY_READ_DEADLINE_SECONDS) and the
+#    HMAC is checked with app/hq/auth.py precheck_signature (the verifiers' own key selection and canonical strings) BEFORE the
+#    application sees the body. A forged signature costs one SHA-256 over the buffered bytes plus a few HMACs over a short string,
+#    and is answered with the same 401: FastAPI never JSON-parses a body whose signature does not verify. On a match the buffered
+#    body is replayed to the application unchanged. The nonce is NOT claimed here: require_hq_principal still runs the complete
+#    check (freshness at claim time, the single-use nonce, route policy), so replay protection stays where it was.
+#    Size: a declared Content-Length above the cap is passed through untouched (BodyLimitMiddleware answers its 413 without reading
+#    anything); a streamed / chunked body that exceeds the cap gets that same 413 here. A body slower than the deadline gets the
+#    verifier's 408. Missing or unusable keys get the verifier's own 503.
+# 3. For a request that passed (1) and (2) but whose signature has not been VERIFIED by require_hq_principal (which marks the
+#    scope), any 400 / 404 / 405 / 422 the framework produces is answered as that same 401, so unknown routes and wrong methods
+#    cannot be enumerated. The same holds for EVERY 3xx: Starlette's trailing-slash redirect (`/agents/` -> 307 to `/agents`,
+#    produced by the app router before any route or dependency runs) would otherwise reveal which routes exist. Redirects stay on
+#    for the rest of the API (redirect_slashes is app-wide); on the HQ surface a slash variant is simply a 401, for signed callers
+#    too (no route ran, so no signature was verified). Answers after a verified signature are untouched.
 # This is not the authentication: app/hq/auth.py still verifies every request in full. It only refuses earlier and more uniformly.
 AUTHENTICATED_SCOPE_KEY = "safwan.hq_authenticated"
 _DENIED = json.dumps({"detail": {"code": "service_auth_failed"}}, separators=(",", ":")).encode()
-_DENIED_HEADERS = [(b"content-type", b"application/json"), (b"content-length", str(len(_DENIED)).encode())]
+# Header order as Starlette's JSONResponse renders it (content-length first), so this 401 is byte-identical to the verifier's.
+_DENIED_HEADERS = [(b"content-length", str(len(_DENIED)).encode()), (b"content-type", b"application/json")]
 _REWRITE = frozenset({400, 404, 405, 422})
 _GW = (b"x-hq-gw", b"x-hq-agent", b"x-hq-ts", b"x-hq-nonce", b"x-hq-sig")
 _SVC = (b"x-svc-ts", b"x-svc-nonce", b"x-svc-sig", b"x-svc-acct")
@@ -170,6 +188,7 @@ _SIG_RE = re.compile(rb"[0-9a-f]{64}")
 _TS_RE = re.compile(rb"[0-9]{1,12}")
 _UUID_RE = re.compile(rb"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 _SKEW = 60
+_CL_RE = re.compile(rb"[0-9]{1,12}")
 
 
 def _hq_path(scope) -> bool:
@@ -217,8 +236,50 @@ async def _send_denied(send) -> None:
     await send({"type": "http.response.body", "body": _DENIED})
 
 
+async def _send_json(send, status: int, detail) -> None:
+    """An HTTPException rendered exactly as FastAPI's default handler renders it (JSONResponse bytes and header order)."""
+    body = json.dumps({"detail": detail}, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+    await send({"type": "http.response.start", "status": status,
+                "headers": [(b"content-length", str(len(body)).encode()), (b"content-type", b"application/json")]})
+    await send({"type": "http.response.body", "body": body})
+
+
+class _TooLarge(Exception):
+    pass
+
+
+class _Disconnected(Exception):
+    pass
+
+
+async def _buffer_body(receive, limit: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        message = await receive()
+        if message["type"] == "http.disconnect":
+            raise _Disconnected
+        if message["type"] != "http.request":
+            continue
+        chunk = message.get("body", b"") or b""
+        total += len(chunk)
+        if total > limit:
+            raise _TooLarge
+        chunks.append(chunk)
+        if not message.get("more_body", False):
+            return b"".join(chunks)
+
+
+def _declared_length(headers) -> int | None:
+    for k, v in headers:
+        if k == b"content-length":
+            return int(v) if _CL_RE.fullmatch(v) else None
+    return None
+
+
 class HQPreAuthMiddleware:
-    """Pure ASGI, decides from the request line and headers only (never reads the body)."""
+    """Pure ASGI. Decides from the request line and headers first; for well-formed signature headers it buffers the (capped) body,
+    checks the HMAC, and only then hands the request, body replayed, to the application."""
 
     def __init__(self, app) -> None:
         self.app = app
@@ -227,11 +288,49 @@ class HQPreAuthMiddleware:
         if scope["type"] != "http" or not _hq_path(scope):
             await self.app(scope, receive, send)
             return
-        problem = signature_headers_problem(list(scope.get("headers") or []))
+        headers = list(scope.get("headers") or [])
+        problem = signature_headers_problem(headers)
         if problem:
             log.warning("hq pre-auth denied: %s", problem)        # never headers, signatures or secrets
             await _send_denied(send)
             return
+        declared = _declared_length(headers)
+        if declared is not None and declared > MAX_BODY_BYTES:
+            await self._guarded(scope, receive, send)             # BodyLimitMiddleware answers 413 without reading the body
+            return
+        try:
+            async with asyncio.timeout(BODY_READ_DEADLINE_SECONDS):
+                body = await _buffer_body(receive, MAX_BODY_BYTES)
+        except TimeoutError:
+            await _send_json(send, 408, {"code": "request_timeout"})
+            return
+        except _TooLarge:
+            await send({"type": "http.response.start", "status": 413, "headers": _TOO_LARGE_HEADERS})
+            await send({"type": "http.response.body", "body": _TOO_LARGE})
+            return
+        except _Disconnected:
+            return
+        try:
+            precheck_signature(Request(scope), body, get_settings())
+        except HTTPException as exc:
+            if exc.status_code == 401:
+                await _send_denied(send)
+            else:
+                await _send_json(send, exc.status_code, exc.detail)
+            return
+
+        replayed = False
+
+        async def replay_receive():
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return await receive()                                # after the body: only a disconnect can follow
+
+        await self._guarded(scope, replay_receive, send)
+
+    async def _guarded(self, scope, receive, send) -> None:
         state = {"rewriting": False}
 
         async def guarded_send(message) -> None:

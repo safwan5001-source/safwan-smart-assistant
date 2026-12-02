@@ -193,7 +193,9 @@ async def require_service_call_audio(
     return await _verify(request, settings, store, MAX_AUDIO_BODY_BYTES)
 
 
-async def _verify(request: Request, settings: Settings, store: NonceStore | None, max_body: int) -> ServiceCall:
+def service_keys(settings: Settings) -> list[bytes]:
+    """The keys that verify a BFF signature (current + previous), or the 503 the verifier answers when they are unusable.
+    Shared by _verify and the HQ pre-auth gate (app/hq/auth.py precheck_signature): one source of truth for key selection."""
     unrendered = _unrendered_secret_names(settings)
     if unrendered:
         # the NAME only, never the value
@@ -205,6 +207,21 @@ async def _verify(request: Request, settings: Settings, store: NonceStore | None
     # BFF calls (independent review IR-A3). Fail closed instead of letting the two mechanisms become interchangeable.
     if collides_with_service_secret():
         raise _unavailable("SERVICE_AUTH_SECRET equals BROWSER_SERVICE_TOKEN", "service_auth_unconfigured")
+    return keys
+
+
+def signature_matches(keys: list[bytes], method: str, target: str, ts: int, nonce: str, body_hash: str, account: str | None,
+                      sig: str) -> bool:
+    """Compare against every configured key without short-circuiting (rotation window). `account` is the lower-cased x-svc-acct."""
+    message = canonical(method, target, ts, nonce, body_hash, account)
+    matched = False
+    for key in keys:
+        matched |= hmac.compare_digest(hmac.new(key, message, hashlib.sha256).hexdigest(), sig)
+    return matched
+
+
+async def _verify(request: Request, settings: Settings, store: NonceStore | None, max_body: int) -> ServiceCall:
+    keys = service_keys(settings)
     if store is None:
         raise _unavailable("no nonce store (APP_DATABASE_URL missing)", "service_auth_unavailable")
 
@@ -240,13 +257,7 @@ async def _verify(request: Request, settings: Settings, store: NonceStore | None
         raise HTTPException(status_code=408, detail={"code": "request_timeout"}) from None
 
     target = request.url.path + (("?" + request.url.query) if request.url.query else "")
-    message = canonical(request.method, target, ts, nonce, body_sha256(body), acct.lower() if acct else None)
-    # Compare against every configured key without short-circuiting (rotation window).
-    matched = False
-    for key in keys:
-        expected = hmac.new(key, message, hashlib.sha256).hexdigest()
-        matched |= hmac.compare_digest(expected, sig)
-    if not matched:
+    if not signature_matches(keys, request.method, target, ts, nonce, body_sha256(body), acct.lower() if acct else None, sig):
         raise _deny("bad signature")
 
     # Freshness must hold at the moment the nonce is claimed, not only when the headers arrived: otherwise a captured request
