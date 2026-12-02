@@ -119,6 +119,7 @@ SIGNED_ROUTES = {
     ("POST", "/internal/v1/basht/files"),
     ("POST", "/internal/v1/basht/files/list"),
     ("POST", "/internal/v1/basht/files/delete"),
+    ("POST", "/internal/v1/basht/files/cancel"),
     ("GET", "/internal/v1/basht/files/{file_id}"),
     # A1 one owner session (tests/test_owner_auth.py): same signature; owner code / session secret / passkey proofs in the body
     ("POST", "/internal/v1/auth/config"),
