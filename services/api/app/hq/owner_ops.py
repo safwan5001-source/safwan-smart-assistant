@@ -195,6 +195,48 @@ def post(client, route: str, arg: str, out: Out, secret: str | None = None) -> i
     return 0 if status == 200 else 3
 
 
+ARTIFACT_CHUNK_CHARS = 2000
+_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
+_TENANT_RE = re.compile(r"^[a-z][a-z0-9-]{1,47}$")
+
+
+def read_artifact(client, tenant: str, task_id: str, filename: str, version: str | None, out: Out, secret: str | None = None) -> int:
+    """Owner read of ONE artifact through the existing POST /artifacts/get (no new route, nothing written), printed as numbered
+    chunks so the whole text survives the 4000-char cap of `post`: a header line (metadata, char count, sha256 of the UTF-8 content,
+    chunk count) then one JSON line per chunk {"chunk": i, "text": "..."}. Concatenate the texts in order and compare the sha256."""
+    from uuid import UUID
+
+    if not _TENANT_RE.fullmatch(tenant) or not _FILENAME_RE.fullmatch(filename):
+        raise OpsError("tenant or filename has an invalid shape")
+    try:
+        task = str(UUID(task_id))
+        ver = int(version) if version is not None else None
+    except ValueError as e:
+        raise OpsError("task_id must be a UUID and version an integer") from e
+    if ver is not None and not 1 <= ver <= 100:
+        raise OpsError("version out of range")
+    payload: dict[str, Any] = {"tenant_id": tenant, "task_id": task, "filename": filename}
+    if ver is not None:
+        payload["version"] = ver
+    status, data = client.call("POST", "/artifacts/get", payload)
+    if status != 200:
+        out(json.dumps({"route": "/artifacts/get", "status": status, "body": bounded(redact(data, secret))}, ensure_ascii=False, default=str))
+        return 3
+    content = data.get("content")
+    if not isinstance(content, str):
+        raise OpsError("artifact has no text content")
+    if secret and len(secret) >= 8 and secret in content:
+        raise OpsError("artifact content refused (matches a secret)")
+    import hashlib
+
+    chunks = [content[i:i + ARTIFACT_CHUNK_CHARS] for i in range(0, len(content), ARTIFACT_CHUNK_CHARS)]
+    out(json.dumps({"artifact": redact(data.get("artifact"), secret), "chars": len(content), "bytes": len(content.encode("utf-8")),
+                    "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(), "chunks": len(chunks)}, ensure_ascii=False, default=str))
+    for i, text in enumerate(chunks):
+        out(json.dumps({"chunk": i, "text": text}, ensure_ascii=False))
+    return 0
+
+
 def get(client, route: str, out: Out, secret: str | None = None) -> int:
     if route not in GET_ROUTES:
         raise OpsError("route not on the owner GET allow-list", route=route)

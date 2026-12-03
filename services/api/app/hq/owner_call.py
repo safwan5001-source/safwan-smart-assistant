@@ -6,6 +6,7 @@
                                                                    manifest.json order, else batch_*.json in name order)
     python -m app.hq.owner_call pilot-bootstrap [--dry-run] <plan.json>
     python -m app.hq.owner_call kill-switch-drill <agent> [--tenant T] [--no-dispatch]
+    python -m app.hq.owner_call read-artifact <tenant> <task_id> <filename> [version]   read-only, text printed in numbered chunks
     python -m app.hq.owner_call whoami-owner                       read-only: the single public.accounts id (MIGRATION_DATABASE_URL)
     python -m app.hq.owner_call                                    (no arguments) the arguments come from OWNER_OPS_ARGS (Railway job)
 
@@ -184,7 +185,7 @@ def import_knowledge(client: OwnerClient, paths: Path | list[Path], out=print) -
 
 
 USAGE = ("usage: get <route> | post <route> <json-file-or-inline> | import-knowledge <file-or-dir>... | "
-         "pilot-bootstrap [--dry-run] <plan.json> | kill-switch-drill <agent> [--tenant T] [--no-dispatch] | whoami-owner "
+         "read-artifact <tenant> <task_id> <filename> [version] | pilot-bootstrap [--dry-run] <plan.json> | kill-switch-drill <agent> [--tenant T] [--no-dispatch] | whoami-owner "
          "(or no arguments and OWNER_OPS_ARGS)")
 
 
@@ -223,6 +224,8 @@ def main(argv: list[str] | None = None, send: Sender = _urllib_send, out=print) 
             return owner_ops.get(client, args[1], out, secret)
         if len(args) == 3 and args[0] == "post":
             return owner_ops.post(client, args[1], args[2], out, secret)
+        if len(args) in (4, 5) and args[0] == "read-artifact":     # read-only: <tenant> <task_id> <filename> [version]
+            return owner_ops.read_artifact(client, args[1], args[2], args[3], args[4] if len(args) == 5 else None, out, secret)
         if len(args) >= 2 and args[0] == "import-knowledge":
             return import_knowledge(client, [Path(a) for a in args[1:]], out)
         if len(args) == 2 and args[0] == "pilot-bootstrap":

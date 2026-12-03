@@ -423,3 +423,46 @@ def test_kill_switch_drill_reports_a_delegation_whose_answer_was_lost(hq, monkey
     assert rc == 3 and switch_on is True and live == 1     # held by the switch, which is never cleared in this case
     assert any(x.get("drill_delegation_unknown", "").startswith("pilot-drill-ibdaa-") for x in out)
     assert out[-1]["kill_switch_left_on"] == "agent:ibdaa"
+
+
+# ── read-artifact (chunked read-only artifact reader) ──────────────────────────────────────────────────────────────────
+class _StubClient:
+    def __init__(self, status, data):
+        self.status, self.data, self.calls = status, data, []
+
+    def call(self, method, route, payload=None):
+        self.calls.append((method, route, payload))
+        return self.status, self.data
+
+
+def test_read_artifact_prints_numbered_chunks_that_reassemble_to_the_hashed_content():
+    text = ("عنوان\n" + "نص عربي طويل — « » \n" * 400)             # well over the 4000-char cap of `post`
+    client, out = _StubClient(200, {"artifact": {"filename": "a.md", "version": 1}, "content": text}), []
+    task = str(uuid4())
+    assert owner_ops.read_artifact(client, "basht-internal", task, "a.md", "1", out.append) == 0
+    assert client.calls == [("POST", "/artifacts/get", {"tenant_id": "basht-internal", "task_id": task, "filename": "a.md", "version": 1})]
+    head, chunks = json.loads(out[0]), [json.loads(x) for x in out[1:]]
+    assert head["chunks"] == len(chunks) > 1 and head["chars"] == len(text)
+    assert all(len(c["text"]) <= owner_ops.ARTIFACT_CHUNK_CHARS and len(x) < 4000 for c, x in zip(chunks, out[1:]))
+    joined = "".join(c["text"] for c in chunks)
+    assert joined == text and hashlib.sha256(joined.encode()).hexdigest() == head["sha256"]
+    assert [c["chunk"] for c in chunks] == list(range(len(chunks)))
+
+
+@pytest.mark.parametrize("args", [
+    ("Bad Tenant", "x", "a.md", None), ("basht-internal", str(uuid4()), "../etc/passwd", None),
+    ("basht-internal", "not-a-uuid", "a.md", None), ("basht-internal", str(uuid4()), "a.md", "0"), ("basht-internal", str(uuid4()), "a.md", "x"),
+])
+def test_read_artifact_refuses_bad_arguments_before_any_call(args):
+    client = _StubClient(200, {})
+    with pytest.raises(owner_ops.OpsError):
+        owner_ops.read_artifact(client, *args, [].append)
+    assert client.calls == []
+
+
+def test_read_artifact_reports_a_control_plane_refusal_and_never_prints_a_secret_bearing_text():
+    out = []
+    assert owner_ops.read_artifact(_StubClient(404, {"error": "artifact_not_found"}), "basht-internal", str(uuid4()), "a.md", None, out.append) == 3
+    assert json.loads(out[0])["status"] == 404
+    with pytest.raises(owner_ops.OpsError):
+        owner_ops.read_artifact(_StubClient(200, {"content": "x " + SVC_SECRET}), "basht-internal", str(uuid4()), "a.md", None, [].append, SVC_SECRET)
