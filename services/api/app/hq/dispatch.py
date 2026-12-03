@@ -245,7 +245,10 @@ def _dispatch_one(conn, p, r, mark, audit, bind_session, preflight_reasons, quot
                      ttl_seconds=86400 if r.get("kind") == "audit_request" else None,
                      gateway=r["trust_domain"])
         status, why = SENDER(url, token, {"agentId": r["agent_id"], "sessionKey": session_key, "message": _message(r),
-                                          "deliver": False, "name": "BASHT HQ"})
+                                          "deliver": False, "name": "BASHT HQ",
+                                          # without it OpenClaw runs the hook in an isolated cron session (agent:<id>:cron:…), which the
+                                          # basht-hq run guard refuses (NOT_A_TASK_SESSION); persistent keeps the bound `agent:<id>:hook:hq:…`
+                                          "sessionMode": "persistent"})
         if 200 <= status < 300:
             mark("woken", None, session_key)
             audit(conn, p, "task.dispatch", "woken", tenant=r["tenant_id"], task=r["task_id"], detail={"agent": r["agent_id"]})
