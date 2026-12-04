@@ -30,7 +30,7 @@ const CSP = [
 
 /** The BFF routes that answer with a media file's bytes (server/basht-extras.ts, server/basht-threads.ts): nothing in them may run. */
 const MEDIA_CSP = "default-src 'none'; sandbox";
-const MEDIA_ROUTES = ["/api/basht/media", "/api/basht/threads/:tid/media"];
+const MEDIA_ROUTES = ["/api/basht/media", "/api/basht/threads/:tid/media", "/api/basht/files/:id"];
 
 const nextConfig: NextConfig = {
   reactStrictMode: true,

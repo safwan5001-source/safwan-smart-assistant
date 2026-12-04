@@ -29,9 +29,11 @@ export type PlusSheetProps = {
   modelReadsImages: boolean | null;
   /** Fills the composer (never sends) and focuses it. */
   onFill: (text: string) => void;
+  /** B7 (files_v1 only): «إلى باشت» — documents BASHT reads (its own picker); absent = the sheet exactly as before B7. */
+  toBasht?: { picker: RefObject<HTMLInputElement | null>; count: number; max: number; office: boolean };
 };
 
-export default function PlusSheet({ open, onClose, photos, camera, file, photoCount, modelReadsImages, onFill }: PlusSheetProps) {
+export default function PlusSheet({ open, onClose, photos, camera, file, photoCount, modelReadsImages, onFill, toBasht }: PlusSheetProps) {
   const router = useRouter();
   const full = photoCount >= IMAGE_LIMITS.maxImages;
   // synchronous inside the tap (iOS), then close
@@ -39,7 +41,7 @@ export default function PlusSheet({ open, onClose, photos, camera, file, photoCo
   const go = (href: string) => (e: MouseEvent) => { e.preventDefault(); onClose(); router.push(href); };
   return (
     <BottomSheet open={open} onClose={onClose} label="إضافة إلى الرسالة" title="إضافة إلى الرسالة" subtitle="تُرسل مع رسالتك التالية في هذه المحادثة" className="plus-sheet">
-      <div className="plus-tiles">
+      <div className={"plus-tiles" + (toBasht ? " four" : "")}>
         <button type="button" className="plus-tile" onClick={pick(photos)} disabled={full}>
           <span className="plus-ico" data-tone="accent"><Icon name="image" size={22} /></span>
           <strong>الصور</strong><small>{full ? `بلغت ${IMAGE_LIMITS.maxImages} صور` : `حتى ${IMAGE_LIMITS.maxImages} صور`}</small>
@@ -48,9 +50,15 @@ export default function PlusSheet({ open, onClose, photos, camera, file, photoCo
           <span className="plus-ico" data-tone="ai"><Icon name="camera" size={22} /></span>
           <strong>الكاميرا</strong><small>التقط صورة</small>
         </button>
+        {toBasht && (
+          <button type="button" className="plus-tile" onClick={pick(toBasht.picker)} disabled={toBasht.count >= toBasht.max}>
+            <span className="plus-ico" data-tone="accent"><Icon name="upload" size={22} /></span>
+            <strong>إلى باشت</strong><small>{toBasht.count >= toBasht.max ? `بلغت ${toBasht.max} ملفات` : toBasht.office ? "PDF ونص وWord وExcel" : "PDF ونصوص وجداول CSV"}</small>
+          </button>
+        )}
         <button type="button" className="plus-tile" onClick={pick(file)}>
           <span className="plus-ico" data-tone="gold"><Icon name="doc" size={22} /></span>
-          <strong>ملف</strong><small>يُحفظ على جهازك فقط</small>
+          {toBasht ? <><strong>حفظ على جهازك فقط</strong><small>لا يُرسل إلى باشت</small></> : <><strong>ملف</strong><small>يُحفظ على جهازك فقط</small></>}
         </button>
       </div>
       {modelReadsImages === false && <small className="plus-note" role="note">النموذج الحالي لهذه المحادثة لا يقرأ الصور؛ يُطلب تأكيدك قبل الإرسال.</small>}
@@ -74,8 +82,12 @@ export default function PlusSheet({ open, onClose, photos, camera, file, photoCo
       </section>
 
       <p className="plus-foot"><Icon name="shield" size={16} />
-        <span>تُضغط الصور على جهازك وتُزال منها بيانات الموقع قبل الإرسال. المستندات تبقى على هذا الجهاز (ملفاتي)، وإرسالها إلى باشت قريبًا.
-          محادثتك مع باشت منفصلة عن واتساب، بذاكرة باشت المشتركة وصلاحيات المالك، والموافقات الحساسة في مساراتها.</span></p>
+        {toBasht
+          ? <span>تُضغط الصور على جهازك وتُزال منها بيانات الموقع قبل الإرسال. «إلى باشت»: حتى {toBasht.max} ملفات في الرسالة (15 ميجابايت للملف)، يقرؤها باشت كمحتوى غير موثوق
+            وتُحفظ في «ملفاتي · مع باشت»، وتراها قبل الإرسال إن قُصّ منها شيء.{toBasht.office ? "" : " ملفات Word وExcel وPowerPoint تبقى على جهازك الآن."}{" "}
+            محادثتك مع باشت منفصلة عن واتساب، بذاكرة باشت المشتركة وصلاحيات المالك، والموافقات الحساسة في مساراتها.</span>
+          : <span>تُضغط الصور على جهازك وتُزال منها بيانات الموقع قبل الإرسال. المستندات تبقى على هذا الجهاز (ملفاتي)، وإرسالها إلى باشت قريبًا.
+          محادثتك مع باشت منفصلة عن واتساب، بذاكرة باشت المشتركة وصلاحيات المالك، والموافقات الحساسة في مساراتها.</span>}</p>
     </BottomSheet>
   );
 }

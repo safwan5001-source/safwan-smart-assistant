@@ -1,5 +1,6 @@
 "use client";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useSearchParams } from "next/navigation";
 import Icon, { type IconName } from "@/components/icon";
 import Modal from "@/components/modal";
 import { Empty, ListSkeleton, Notice, PageHeader } from "@/components/ui";
@@ -8,6 +9,22 @@ import { deleteFile, downloadBlob, fileKind, listFiles, MAX_FILE_BYTES, putFiles
 import { formatSize, formatTime } from "@/lib/format";
 import { useUrlQuery } from "@/lib/hooks";
 import { matches } from "@/lib/search";
+import { useAssistant } from "@/components/assistant-context";
+import { clearFilesQuery, FILES_OFF, peekFilesQuery, watchFilesCap, type FilesCap } from "@/lib/files-cap";
+import "./files-tabs.css";
+
+// B7: «مع باشت» (the server library) is its own chunk, loaded only when the files capability is on
+const BashtFilesTab = lazy(() => import("./basht-files-tab"));
+type Tab = "device" | "basht";
+
+/** B7: the files capability for this screen (none is read while BASHT chat is not configured: today's screen, no request). */
+function useFilesCap(): FilesCap {
+  const { status } = useAssistant();
+  const bashtOn = status.server === "online" && status.bashtChat;
+  const [cap, setCap] = useState<FilesCap>(FILES_OFF);
+  useEffect(() => (bashtOn ? watchFilesCap(setCap) : undefined), [bashtOn]);
+  return bashtOn ? cap : FILES_OFF;
+}
 
 type Kind = "all" | "image" | "pdf" | "sheet" | "doc" | "other";
 const KINDS: { id: Kind; label: string }[] = [{ id: "all", label: "الكل" }, { id: "pdf", label: "PDF" }, { id: "image", label: "صور" }, { id: "sheet", label: "جداول" }, { id: "doc", label: "مستندات" }, { id: "other", label: "أخرى" }];
@@ -26,6 +43,13 @@ export default function FilesScreen() {
   const [usage, setUsage] = useState<{ used: number; quota: number } | null>(null);
   const [preview, setPreview] = useState<{ name: string; url: string; kind: "image" | "pdf" } | null>(null);
   const chooser = useRef<HTMLInputElement>(null);
+  // B7: with files_v1 the screen has two tabs; without it everything below is exactly the screen it was
+  const cap = useFilesCap();
+  const params = useSearchParams();
+  const [tab, setTab] = useState<Tab>(() => (params.get("tab") === "basht" ? "basht" : "device"));
+  const [handoff] = useState(() => peekFilesQuery() ?? "");
+  useEffect(() => { clearFilesQuery(); }, []); // read once (a render thrown away by suspense reads it again)
+  useEffect(() => { if (params.get("tab") === "basht") setTab("basht"); }, [params]);
 
   const refreshUsage = useCallback(() => {
     navigator.storage?.estimate?.().then((e) => e.quota ? setUsage({ used: e.usage ?? 0, quota: e.quota }) : null).catch(() => undefined);
@@ -74,11 +98,9 @@ export default function FilesScreen() {
   const shown = files.filter((f) => (kind === "all" || fileKind(f) === kind) && matches(f.name, query));
   const pct = usage ? Math.max(1, Math.round((usage.used / usage.quota) * 100)) : 0;
 
-  return (
-    <div className="page">
-      <PageHeader icon="files" eyebrow="الملفات" title="ملفاتي" description="مكتبة محلية داخل هذا المتصفح. لا رفع للخادم ولا مزامنة ولا نسخ احتياطي؛ قد تختفي الملفات إذا حُذفت بيانات الموقع." />
-      {error && <Notice tone="danger" role="alert">{error}</Notice>}
-
+  // (the device library: identical with or without the tabs)
+  const deviceContent = (
+    <>
       <div className={"dropzone " + (over ? "over" : "")}
         onDragOver={(e) => { e.preventDefault(); setOver(true); }} onDragLeave={() => setOver(false)}
         onDrop={(e) => { e.preventDefault(); setOver(false); void add(e.dataTransfer.files); }}>
@@ -122,6 +144,30 @@ export default function FilesScreen() {
         </div>
       )}
 
+    </>
+  );
+  return (
+    <div className="page">
+      <PageHeader icon="files" eyebrow="الملفات" title="ملفاتي" description={cap.on ? "على جهازك: مكتبة محلية في هذا المتصفح فقط. مع باشت: المستندات التي أرسلتها إلى باشت، محفوظة على الخادم."
+        : "مكتبة محلية داخل هذا المتصفح. لا رفع للخادم ولا مزامنة ولا نسخ احتياطي؛ قد تختفي الملفات إذا حُذفت بيانات الموقع."} />
+      {error && <Notice tone="danger" role="alert">{error}</Notice>}
+
+      {cap.on ? (
+        <>
+          <div className="seg files-tabs" role="tablist" aria-label="مكان الملفات"
+            onKeyDown={(e) => { if (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "Home" || e.key === "End") { e.preventDefault(); const t: Tab = e.key === "Home" ? "device" : e.key === "End" ? "basht" : tab === "device" ? "basht" : "device"; setTab(t); document.getElementById("files-tab-" + t)?.focus(); } }}>
+            <button type="button" role="tab" id="files-tab-device" aria-selected={tab === "device"} tabIndex={tab === "device" ? 0 : -1} aria-controls="files-panel-device" onClick={() => setTab("device")}>على جهازك</button>
+            <button type="button" role="tab" id="files-tab-basht" aria-selected={tab === "basht"} tabIndex={tab === "basht" ? 0 : -1} aria-controls="files-panel-basht" onClick={() => setTab("basht")}>مع باشت</button>
+          </div>
+          {tab === "device"
+            ? <div className="files-panel" role="tabpanel" id="files-panel-device" aria-labelledby="files-tab-device">
+              {deviceContent}
+            </div>
+            : <Suspense fallback={<ListSkeleton rows={3} h={68} />}><BashtFilesTab usage={cap.usage} initialQuery={handoff} /></Suspense>}
+        </>
+      ) : <>
+        {deviceContent}
+      </>}
       <Modal open={!!preview} onClose={() => setPreview(null)} label={preview ? "معاينة " + preview.name : "معاينة"}>
         {preview && (
           <div className="dialog-card wide">

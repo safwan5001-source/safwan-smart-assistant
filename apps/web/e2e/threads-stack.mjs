@@ -32,7 +32,12 @@ async function waitHttp(url, label, ms = 60_000) {
  *  `chain` (B6-4, wins over `b6`): NO test double at all. The engine is the REAL bridge (chain-engine.mjs, from `engineDir` / BASHT_ENGINE_DIR) in front of a fake
  *  gateway, the API carries the B6 flags (`flags`: BASHT_READ_STATE / BASHT_SEARCH_V2 / BASHT_SYNC, on unless a test says otherwise) and the BFF talks to the API directly.
  *  `apiEnv`: extra (non-secret) environment of the API process, also kept over restartApi. */
-export async function startThreadsStack({ dsn, threads = true, apiThreads = true, rich = false, b6 = false, chain = false, engineDir, flags = {}, apiEnv: extraApiEnv = {}, apiLogLevel = "warning", webEnv: extraWebEnv = {} }) {
+/** `b7` (B7): the fake engine's document store (files.v1, search.scope.v2) and the REAL API with BASHT_FILES (+ the B6 flags) — no
+ *  test double between the BFF and the API. The API comes from `apiDir` / B7_API_DIR (another checkout's services/api, e.g. the API
+ *  package's worktree before the merge), else this repository's; `apiHasFiles()` says whether that API has the B7 routes. */
+export const apiDirOf = (dir) => dir ?? (process.env.B7_API_DIR ? join(process.env.B7_API_DIR, "services", "api") : join(root, "services", "api"));
+export const apiHasFiles = (dir) => existsSync(join(apiDirOf(dir), "app", "basht_files.py"));
+export async function startThreadsStack({ dsn, threads = true, apiThreads = true, rich = false, b6 = false, b7 = false, apiDir: apiDirArg, chain = false, engineDir, flags = {}, apiEnv: extraApiEnv = {}, apiLogLevel = "warning", webEnv: extraWebEnv = {} }) {
   if (!existsSync(join(here, "..", ".next", "BUILD_ID"))) throw new Error("run `pnpm build:web` first");
   const py = process.env.PYTHON ?? join(root, "services", "api", ".venv", "bin", "python");
   const children = [], cleanups = [];
@@ -42,7 +47,8 @@ export async function startThreadsStack({ dsn, threads = true, apiThreads = true
     c.logOf = () => log; c.label = label; children.push(c);
     return c;
   };
-  const pyRun = (code) => execFileSync(py, ["-I", "-c", code], { encoding: "utf8", cwd: join(root, "services", "api") }).trim();
+  const apiDir = apiDirOf(apiDirArg);
+  const pyRun = (code) => execFileSync(py, ["-I", "-c", code], { encoding: "utf8", cwd: apiDir }).trim();
   const tmp = mkdtempSync(join(tmpdir(), "b4-threads-e2e-")); cleanups.push(() => rmSync(tmp, { recursive: true, force: true }));
 
   // ── a disposable database: migrations as its owner, a LOGIN role that is only a member of safwan_app (as production) ──
@@ -50,13 +56,13 @@ export async function startThreadsStack({ dsn, threads = true, apiThreads = true
   const db = `safwan_b4e2e_${rand}`, role = `safwan_b4e2e_login_${rand}`;
   const ownerDsn = pyRun(`import psycopg\nfrom psycopg.conninfo import make_conninfo\npsycopg.connect(${JSON.stringify(dsn)}, autocommit=True).execute('CREATE DATABASE "${db}"')\nprint(make_conninfo(${JSON.stringify(dsn)}, dbname="${db}"))`);
   cleanups.push(() => { try { pyRun(`import psycopg\nc=psycopg.connect(${JSON.stringify(dsn)}, autocommit=True)\nc.execute('DROP DATABASE IF EXISTS "${db}" WITH (FORCE)')\nc.execute('DROP ROLE IF EXISTS ${role}')`); } catch { /* best effort */ } });
-  execFileSync(py, ["-m", "app.db.migrate"], { cwd: join(root, "services", "api"), env: { PATH: process.env.PATH, HOME: process.env.HOME, MIGRATION_DATABASE_URL: ownerDsn }, stdio: "ignore" });
+  execFileSync(py, ["-m", "app.db.migrate"], { cwd: apiDir, env: { PATH: process.env.PATH, HOME: process.env.HOME, MIGRATION_DATABASE_URL: ownerDsn }, stdio: "ignore" });
   const runtimeDsn = pyRun(`import psycopg\nfrom psycopg.conninfo import make_conninfo\nc=psycopg.connect(${JSON.stringify(ownerDsn)}, autocommit=True)\nc.execute("CREATE ROLE ${role} LOGIN PASSWORD 'e2e' IN ROLE safwan_app NOSUPERUSER NOBYPASSRLS")\nprint(make_conninfo(${JSON.stringify(ownerDsn)}, user="${role}", password="e2e"))`);
   const sql = (q) => pyRun(`import psycopg, json\nr=psycopg.connect(${JSON.stringify(ownerDsn)}).execute(${JSON.stringify(q)}).fetchall()\nprint(json.dumps([list(map(str, x)) for x in r]))`);
 
   // ── the fake engine ──
   const TOKEN = secret(), SERVICE_SECRET = secret(), OWNER_CODE = secret() + "-Owner-Code-0123456789";
-  const engine = chain ? await startChainEngine({ certDir: tmp, token: TOKEN, threads, engineDir }) : await startFakeEngine({ certDir: tmp, token: TOKEN, threads, rich, extraSessions: b6 });
+  const engine = chain ? await startChainEngine({ certDir: tmp, token: TOKEN, threads, engineDir, env: b7 ? { BASHT_FILES: "on" } : {} }) : await startFakeEngine({ certDir: tmp, token: TOKEN, threads, rich, extraSessions: b6, files: b7 });
   cleanups.push(() => engine.stop());
 
   // ── API: development mode (memory nonce store), runtime role, owner login, flag on; no proxy variables at all ──
@@ -64,9 +70,10 @@ export async function startThreadsStack({ dsn, threads = true, apiThreads = true
   const apiEnv = { PATH: process.env.PATH, HOME: process.env.HOME, APP_ENV: "development", SERVICE_NONCE_STORE: "memory", SERVICE_AUTH_SECRET: SERVICE_SECRET,
     APP_DATABASE_URL: runtimeDsn, OWNER_ACCESS_CODE: OWNER_CODE, BASHT_CORE_URL: engine.url, BASHT_APP_TOKEN: TOKEN, SSL_CERT_FILE: engine.caFile,
     ...(apiThreads ? { BASHT_THREADS: "on" } : {}),
-    ...(chain && apiThreads ? { BASHT_READ_STATE: "on", BASHT_SEARCH_V2: "on", BASHT_SYNC: "on" } : {}), ...extraApiEnv };
+    ...(chain && apiThreads ? { BASHT_READ_STATE: "on", BASHT_SEARCH_V2: "on", BASHT_SYNC: "on" } : {}),
+    ...(b7 && apiThreads ? { BASHT_FILES: "on", BASHT_READ_STATE: "on", BASHT_SEARCH_V2: "on", BASHT_SYNC: "on" } : {}), ...extraApiEnv };
   for (const [k, v] of Object.entries(flags)) { if (v === false || v === "off") delete apiEnv[k]; else apiEnv[k] = v === true ? "on" : v; }
-  const startApi = (env) => start("api", py, ["-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", String(apiPort), "--log-level", apiLogLevel], { cwd: join(root, "services", "api"), env });
+  const startApi = (env) => start("api", py, ["-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", String(apiPort), "--log-level", apiLogLevel], { cwd: apiDir, env });
   let apiProc = startApi(apiEnv);
   const api = `http://127.0.0.1:${apiPort}`;
   await waitHttp(`${api}/health`, "API");
@@ -83,7 +90,7 @@ export async function startThreadsStack({ dsn, threads = true, apiThreads = true
 
   // ── B6: the test double of the API's new routes sits in front of the real API ──
   let shim = null;
-  if (b6 && !chain) {
+  if (b6 && !chain && !b7) {
     const { startB6Shim } = await import("./b6-shim.mjs");
     shim = await startB6Shim({ api, engine });
     cleanups.push(() => shim.stop());
@@ -110,5 +117,5 @@ export async function startThreadsStack({ dsn, threads = true, apiThreads = true
   };
   /** every captured process log, whole (the chain's no-leak check greps these for planted markers) */
   const fullLogs = () => Object.fromEntries(children.map((c) => [c.label, c.logOf()]));
-  return { web, api, engine, shim, chain, ownerDsn, runtimeDsn, apiPid: () => apiProc.pid, fullLogs, login, sql, restartApi, ownerCode: OWNER_CODE, logs: () => Object.fromEntries(children.map((c) => [c.label, c.logOf().slice(-4000)])), stop };
+  return { web, api, engine, shim, webPid: () => children.find((c) => c.label === "web")?.pid, chain, ownerDsn, runtimeDsn, apiPid: () => apiProc.pid, fullLogs, login, sql, restartApi, ownerCode: OWNER_CODE, logs: () => Object.fromEntries(children.map((c) => [c.label, c.logOf().slice(-4000)])), stop };
 }

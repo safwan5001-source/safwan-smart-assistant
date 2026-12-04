@@ -240,7 +240,7 @@ export function PendingSendBubble({ p, now, onView, onSendNow, onIgnore, onCopy,
   return (
     <article className={"bubble user send-pending " + p.state} data-send={p.clientMsgId} aria-label={text}>
       <h2 className="sr-only">أنت، {formatTime(p.createdAt)}</h2>
-      <span className="send-pending-text">{p.text || <span className="muted">{SEND_BUBBLE_TEXT.noText}</span>}{p.images.length ? <small className="muted"> · {p.images.length} صورة</small> : null}</span>
+      <span className="send-pending-text">{p.text || <span className="muted">{SEND_BUBBLE_TEXT.noText}</span>}{p.images.length ? <small className="muted"> · {p.images.length} صورة</small> : null}{p.files?.length ? <small className="muted"> · {p.files.length === 1 ? "ملف" : `${p.files.length} ملفات`}</small> : null}</span>
       <div className="send-state" role="status">
         <Icon name={p.state === "interrupted" ? "alert" : "info"} size={15} />
         <span>{text}{p.state === "rejected" && p.reason && p.reason !== "never_reserved" ? ` (${threadErrorText(p.reason)})` : ""}{acting ? " · …" : ""}</span>

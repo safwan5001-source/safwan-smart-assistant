@@ -42,6 +42,7 @@ BODY_READ_DEADLINE_SECONDS = 10.0   # a slow-loris body must not keep an authent
 MIN_SECRET_BYTES = 32
 CONTEXT = "safwan-svc-v1"
 H_TS, H_NONCE, H_SIG, H_ACCT = "x-svc-ts", "x-svc-nonce", "x-svc-sig", "x-svc-acct"
+H_CONTENT_SHA = "x-svc-content-sha256"  # B7: the declared (signed) body hash of the one streamed route
 _NONCE_RE = re.compile(r"[A-Za-z0-9_-]{22,64}")  # used with fullmatch: `$` would also accept a trailing newline
 _SIG_RE = re.compile(r"[0-9a-f]{64}")
 _CL_RE = re.compile(r"[0-9]{1,12}")  # Content-Length: ASCII digits only ('²'.isdigit() is True and int() would then raise)
@@ -220,7 +221,10 @@ def signature_matches(keys: list[bytes], method: str, target: str, ts: int, nonc
     return matched
 
 
-async def _verify(request: Request, settings: Settings, store: NonceStore | None, max_body: int) -> ServiceCall:
+async def _verify(request: Request, settings: Settings, store: NonceStore | None, max_body: int, *, streamed: bool = False) -> ServiceCall:
+    """`streamed` (B7, the ONE file-upload route only, see require_service_call_stream): the body is NOT read here. Its sha256 is taken
+    from the signed header x-svc-content-sha256 instead, and the route itself must count and hash the body as it streams and refuse it
+    (before anything is committed) unless both match the declared Content-Length and that hash."""
     keys = service_keys(settings)
     if store is None:
         raise _unavailable("no nonce store (APP_DATABASE_URL missing)", "service_auth_unavailable")
@@ -250,14 +254,21 @@ async def _verify(request: Request, settings: Settings, store: NonceStore | None
     declared = request.headers.get("content-length")
     if declared and _CL_RE.fullmatch(declared) and int(declared) > max_body:
         raise HTTPException(status_code=413, detail={"code": "payload_too_large"})
-    try:
-        async with asyncio.timeout(BODY_READ_DEADLINE_SECONDS):
-            body = await _read_body_limited(request, max_body)
-    except TimeoutError:
-        raise HTTPException(status_code=408, detail={"code": "request_timeout"}) from None
+    if streamed:
+        # the hash is DECLARED (and signed): the body is verified against it by the route while it streams, never buffered here
+        if len(h.getlist(H_CONTENT_SHA)) != 1 or not _SIG_RE.fullmatch(h.get(H_CONTENT_SHA) or ""):
+            raise _deny("missing or malformed content hash")
+        content_hash = h[H_CONTENT_SHA]
+    else:
+        try:
+            async with asyncio.timeout(BODY_READ_DEADLINE_SECONDS):
+                body = await _read_body_limited(request, max_body)
+        except TimeoutError:
+            raise HTTPException(status_code=408, detail={"code": "request_timeout"}) from None
+        content_hash = body_sha256(body)
 
     target = request.url.path + (("?" + request.url.query) if request.url.query else "")
-    if not signature_matches(keys, request.method, target, ts, nonce, body_sha256(body), acct.lower() if acct else None, sig):
+    if not signature_matches(keys, request.method, target, ts, nonce, content_hash, acct.lower() if acct else None, sig):
         raise _deny("bad signature")
 
     # Freshness must hold at the moment the nonce is claimed, not only when the headers arrived: otherwise a captured request
@@ -287,3 +298,24 @@ async def require_service_call_media(
 ) -> ServiceCall:
     """The same signature check, for the photo route (a body up to MAX_MEDIA_BODY_BYTES)."""
     return await _verify(request, settings, store, MAX_MEDIA_BODY_BYTES)
+
+
+# B7 (documents): the ONE route whose body is streamed, never buffered: POST /internal/v1/basht/files (a raw file up to 15,000,000 bytes).
+# The signature is the SAME canonical string as every other call; only the body hash comes from the signed header x-svc-content-sha256
+# (the sha256 of the exact body the caller is about to send) instead of from a buffered body. The nonce is claimed before one body byte
+# is read, so replay protection is unchanged. The route (app/basht_files.py) counts and hashes the body as it streams and holds back
+# its LAST chunk from the engine until both the count (= Content-Length) and the hash (= the declared one) match: a body that differs
+# from what was signed never reaches the engine whole, so it is never committed (the engine sees a short body and discards it).
+MAX_FILE_BODY_BYTES = 15_000_000 + 64 * 1024
+
+
+async def require_service_call_stream(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+    store: NonceStore | None = Depends(get_nonce_store),
+) -> ServiceCall:
+    """The upload route's signature check. While BASHT_FILES (with BASHT_THREADS) is OFF it is exactly require_service_call (the body
+    read and hashed, 1 MiB at most: the route then answers 404); ON, the streamed variant above."""
+    if not settings.files_on:
+        return await _verify(request, settings, store, MAX_BODY_BYTES)
+    return await _verify(request, settings, store, MAX_FILE_BODY_BYTES, streamed=True)

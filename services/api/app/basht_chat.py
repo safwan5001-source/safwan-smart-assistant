@@ -317,10 +317,19 @@ def history_rows(msgs: list, *, thread: bool = False) -> list[dict]:
 
 class SendBody(BaseModel):
     message: str = Field(min_length=1, max_length=MAX_MESSAGE)
+    files: Any = None  # B7: never accepted here (the legacy chat path carries no files); present at all = 400 files_not_supported
+
+
+def refuse_files(files: Any) -> None:
+    """B7 (CONTRACT §0): the legacy path (/app/v1/send through chat completions) never carries files. A body that names `files` is
+    refused outright instead of the attachment being dropped silently."""
+    if files is not None:
+        raise HTTPException(status_code=400, detail={"code": "files_not_supported"})
 
 
 @router.post("/send")
 def send(body: SendBody, _: ServiceCall = Depends(owner_service_call)):
+    refuse_files(body.files)
     msg = body.message.strip()
     if not msg:
         raise HTTPException(status_code=422, detail={"code": "empty_message"})
@@ -600,9 +609,14 @@ def b6_capabilities(engine_features: Any) -> dict[str, bool]:
             "history_around": s.basht_threads and HISTORY_AROUND in have}
 
 
+# B7: the engine's document features. Passed on ONLY while BASHT_FILES (with BASHT_THREADS) is on.
+FILE_FEATURES = ("files.v1", "files.office.v1", "files.ocr.v1")
+
+
 def _engine_features() -> tuple[str, ...]:
     from .config import get_settings
-    return ENGINE_FEATURES + (THREAD_FEATURES if get_settings().basht_threads else ())
+    s = get_settings()
+    return ENGINE_FEATURES + (THREAD_FEATURES if s.basht_threads else ()) + (FILE_FEATURES if s.files_on else ())
 ATTACHMENT_KEYS = ("maxImages", "maxImageBytes", "maxTotalImageBytes", "maxFileBytes", "maxInlineBytes")
 LINK_STATES = ("off", "connecting", "up", "down")
 SIGNING_MODES = ("off", "optional", "required")
@@ -670,6 +684,14 @@ def _engine_status_view(j: Any) -> dict[str, Any]:
     from .config import get_settings
     if get_settings().basht_threads:
         out["capabilities"] = b6_capabilities(have)  # B6 (flag on only): what the owner's app may use; each false unless its flag AND its requirement hold
+        if get_settings().files_on:
+            # B7 (BASHT_FILES on only; off: none of these keys exist): files_v1 / files_office / files_ocr, and the limits the app must
+            # check before an upload (the stricter of the API's and the engine's), only while files_v1 is true
+            from .basht_files import capabilities as file_capabilities
+            caps, limits = file_capabilities(get_settings(), have, att, j.get("files"))
+            out["capabilities"].update(caps)
+            if limits is not None:
+                out["files"] = limits
         # B4 (flag on only; off: exactly the old view): the write link's permission profile (D-B4-10) and whether the D-B4-9 resume
         # guard is configured in the gateway (a boolean read of its config; "configured" is not "loaded"). Fixed values only.
         if j.get("writeLinkProfile") in WRITE_LINK_PROFILES:

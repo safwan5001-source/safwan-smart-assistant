@@ -36,6 +36,8 @@ export type PendingApproval = {
   /** B4 (API flag on only; absent otherwise): the conversation it was raised in ("legacy", a tid or "unknown"), its title, and for a
    *  plugin approval its severity / tool when the API passes them. */
   thread?: string; threadTitle?: string; severity?: string; toolName?: string;
+  /** B7: the plugin's own description (the command preview the owner must see), ≤ 480 characters */
+  detail?: string;
 };
 /** B4: "legacy", a 32-hex tid, or "unknown". Anything else (or nothing) is dropped. */
 const THREAD = /^(?:legacy|unknown|[0-9a-f]{32})$/;
@@ -50,10 +52,11 @@ export function pendingView(a: unknown): PendingApproval | null {
   if (!r || typeof r.id !== "string" || !APPROVAL_ID.test(r.id) || !KINDS.has(String(r.kind))) return null;
   const severity = typeof r.severity === "string" && /^[a-z]{1,20}$/.test(r.severity) ? r.severity : null;
   const tool = typeof r.tool_name === "string" && /^[A-Za-z0-9_.:-]{1,64}$/.test(r.tool_name) ? r.tool_name : null;
+  const detail = s(r.detail, 480);
   return { id: r.id, kind: String(r.kind), summary: s(r.summary, 300), title: s(r.title, 120), session: SESSIONS.has(String(r.session)) ? String(r.session) : "unknown",
     isApp: r.is_app === true, warning: s(r.warning, 200), createdAt: n(r.created_at), expiresAt: n(r.expires_at),
     decisions: (Array.isArray(r.decisions) ? r.decisions : []).filter((d): d is string => (DECISIONS as readonly string[]).includes(d as string)),
-    ...threadFields(r), ...(severity ? { severity } : {}), ...(tool ? { toolName: tool } : {}) };
+    ...threadFields(r), ...(severity ? { severity } : {}), ...(tool ? { toolName: tool } : {}), ...(detail ? { detail } : {}) };
 }
 export function decidedView(a: unknown) {
   const r = a as Record<string, unknown> | null;

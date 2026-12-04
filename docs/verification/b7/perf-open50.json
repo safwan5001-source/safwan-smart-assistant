@@ -1,0 +1,35 @@
+{
+  "base": {
+    "perRoundMedian": [
+      88,
+      86,
+      97
+    ],
+    "pooledMedian": 88,
+    "n": 27,
+    "min": 64,
+    "max": 149
+  },
+  "off": {
+    "perRoundMedian": [
+      87,
+      116,
+      94
+    ],
+    "pooledMedian": 97,
+    "n": 27,
+    "min": 58,
+    "max": 194
+  },
+  "on": {
+    "perRoundMedian": [
+      95,
+      91,
+      107
+    ],
+    "pooledMedian": 99,
+    "n": 27,
+    "min": 56,
+    "max": 146
+  }
+}

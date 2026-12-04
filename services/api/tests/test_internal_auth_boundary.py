@@ -23,7 +23,8 @@ from app import hq as _hq
 from app import main
 from app.hq.auth import require_hq_principal
 from app.main import app
-from app.service_auth import MemoryNonceStore, require_service_call, require_service_call_audio, require_service_call_media, sign
+from app.service_auth import (MemoryNonceStore, require_service_call, require_service_call_audio, require_service_call_media,
+                              require_service_call_stream, sign)
 
 SECRET = "unit-test-secret-0123456789abcdef-0123456789abcdef"
 BROWSER_TOKEN = "t" * 40
@@ -114,6 +115,14 @@ SIGNED_ROUTES = {
     ("POST", "/internal/v1/basht/threads/fast"),
     ("POST", "/internal/v1/basht/threads/restore"),
     ("POST", "/internal/v1/basht/threads/legacy/reset"),
+    # B7 documents (tests/test_basht_files.py): same signature + an acting account; 404 unless BASHT_FILES (and BASHT_THREADS) are on.
+    # The upload is the ONE route whose body is streamed, never buffered (require_service_call_stream: the signed header
+    # x-svc-content-sha256 stands for the body, verified by the route as it streams; see SIGNATURE_GUARDS).
+    ("POST", "/internal/v1/basht/files"),
+    ("POST", "/internal/v1/basht/files/list"),
+    ("POST", "/internal/v1/basht/files/delete"),
+    ("POST", "/internal/v1/basht/files/cancel"),
+    ("GET", "/internal/v1/basht/files/{file_id}"),
     # A1 one owner session (tests/test_owner_auth.py): same signature; owner code / session secret / passkey proofs in the body
     ("POST", "/internal/v1/auth/config"),
     ("POST", "/internal/v1/auth/login/code"),
@@ -229,7 +238,8 @@ HQ_ROUTES = {
 HQ_MOUNTED = _hq.enabled()  # evaluated like app/main.py, at import time
 # The signature dependency, and its two larger-body variants (same check; 10 MiB raw audio, 19 MiB photo JSON) — each only on
 # the routes listed here.
-SIGNATURE_GUARDS = {require_service_call, require_service_call_audio, require_service_call_media}
+SIGNATURE_GUARDS = {require_service_call, require_service_call_audio, require_service_call_media, require_service_call_stream}
+STREAM_BODY_ROUTES = {("POST", "/internal/v1/basht/files")}
 AUDIO_BODY_ROUTES = {("POST", "/internal/v1/basht/transcribe")}
 MEDIA_BODY_ROUTES = {("POST", "/internal/v1/basht/send-media"), ("POST", "/internal/v1/basht/threads/send"),
                      ("POST", "/internal/v1/basht/threads/sends/resend")}
@@ -322,6 +332,8 @@ def test_every_signed_route_depends_on_the_service_signature():
             assert (require_service_call_audio in deps) == ((method, path) in AUDIO_BODY_ROUTES), f"{method} {path}: wrong body cap"
             # the larger photo body is allowed on the photo route only
             assert (require_service_call_media in deps) == ((method, path) in MEDIA_BODY_ROUTES), f"{method} {path}: wrong body cap"
+            # the streamed (declared-hash) body on the file upload only
+            assert (require_service_call_stream in deps) == ((method, path) in STREAM_BODY_ROUTES), f"{method} {path}: wrong body cap"
 
 
 def test_every_hq_route_depends_on_the_hq_principal_and_nothing_else_does():

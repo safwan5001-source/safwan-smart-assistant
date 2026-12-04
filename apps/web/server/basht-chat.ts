@@ -25,6 +25,7 @@ import { handleBashtThreads } from "./basht-threads";
 import { deviceKey, handleBashtSync, resetSyncState } from "./basht-sync";
 import { handleBashtViewer } from "./basht-viewer";
 import { handleBashtControl } from "./basht-control";
+import { handleBashtFiles, resetFilesState } from "./basht-files";
 import { MIN_CODE_CHARS, MIN_DISTINCT_CHARS, COOKIE_TTL_S, codeMatches, issueCookieValue, readCookie, verifyCookieValue, type Env, type Gate } from "./assistant-chat-gate";
 import { clientIp } from "./client-ip";
 import { engineStatusWire, parseEngineStatus, unknownEngineStatus } from "@/lib/engine-status";
@@ -45,7 +46,7 @@ const cookie = (value: string, secure: boolean, maxAge = COOKIE_TTL_S) =>
 
 const HEADERS = { "Cache-Control": "no-store", "Content-Type": "application/json; charset=utf-8", "X-Content-Type-Options": "nosniff" } as const;
 const json = (body: unknown, status = 200, extra: Record<string, string> = {}) => new Response(JSON.stringify(body), { status, headers: { ...HEADERS, ...extra } });
-const err = (code: string, status: number) => json({ error: code }, status);
+const err = (code: string, status: number, extra: Record<string, string> = {}) => json({ error: code }, status, extra);
 const RUN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const KEY = /^agent:[a-z0-9_-]{1,64}:\S{1,200}$/i;
 const MSG_ID = /^[A-Za-z0-9_-]{6,100}$/;
@@ -62,13 +63,15 @@ const VOICE_CODES: Record<string, number> = { voice_unavailable: 503, no_speech:
 
 // Polling a live reply costs ~40 reads a minute; writes are rarer. Voice has its own budget (a live voice turn = one transcription,
 // one send, and one spoken chunk per ~1500 characters). The API and the engine limit again on their side.
-const newLimiters = () => ({ unlockFail: createFailureLimiter(5, 60_000), read: createLimiter(240, 60_000), write: createLimiter(30, 60_000), voice: createLimiter(60, 60_000) });
+// B7: document uploads have their own budget (20 a minute: 3 files a message, a retry or two), apart from sends and reads.
+const newLimiters = () => ({ unlockFail: createFailureLimiter(5, 60_000), read: createLimiter(240, 60_000), write: createLimiter(30, 60_000), voice: createLimiter(60, 60_000),
+  upload: createLimiter(20, 60_000) });
 let limiters = newLimiters();
-export const resetBashtLimits = () => { limiters = newLimiters(); resetSyncState(); };
+export const resetBashtLimits = () => { limiters = newLimiters(); resetSyncState(); resetFilesState(); };
 /** B6: POST routes that only READ (or move a read marker forward, idempotently) are counted in the door's READ budget, so a
  *  search typed as you go, the sync long poll and «mark read» never use up the owner's 30-a-minute budget of real writes (sends).
  *  They are still POSTs for the origin check. The sync poll has its own tighter limits (server/basht-sync.ts). */
-const READ_POSTS = new Set(["events", "search", "threads/search", "threads/read"]);
+const READ_POSTS = new Set(["events", "search", "threads/search", "threads/read", "files/list"]);
 
 async function readJson(req: Request): Promise<Record<string, unknown> | undefined> {
   if ((req.headers.get("content-type") ?? "").split(";")[0].trim() !== "application/json") return undefined;
@@ -178,7 +181,11 @@ export async function handleBashtChat(req: Request, path: string[], deps: Deps =
   const write = req.method !== "GET";
   if (write && !sameOrigin(req)) return err("forbidden", 403);
   const voice = route === "speak" || route === "transcribe";
-  if (!(voice ? limiters.voice : write && !READ_POSTS.has(route) ? limiters.write : limiters.read)("owner", now)) return err("rate_limited", 429);
+  const upload = req.method === "POST" && route === "files"; // B7: a document upload (its own budget)
+  if (!(voice ? limiters.voice : upload ? limiters.upload : write && !READ_POSTS.has(route) ? limiters.write : limiters.read)("owner", now)) {
+    if (upload && req.body) await req.body.cancel().catch(() => {});
+    return err("rate_limited", 429, upload ? { "Retry-After": "15" } : {});
+  }
 
   // B4-sec I-3: every API call of this door carries the owner session's account — relays, voice, engine status, media, threads and
   // the control routes (server/basht-control.ts). There is no account only when the request came in on the legacy BASHT code
@@ -202,6 +209,9 @@ export async function handleBashtChat(req: Request, path: string[], deps: Deps =
   // B1/B2: photos on a turn, files out, «محادثة جديدة», search (server/basht-extras.ts)
   const extra = await handleBashtExtras(req, route, { relay, deps, account });
   if (extra) return extra;
+  // B7: documents to BASHT and the files library (server/basht-files.ts); 404 files_unavailable unless the API offers files_v1
+  const files = await handleBashtFiles(req, route, { deps, account, readJsonCapped, signal: req.signal });
+  if (files) return files;
   // B6-2: the live sync long poll (one per device, server/basht-sync.ts); the API answers 404 while its flag is off
   const sync = await handleBashtSync(req, route, { deps, account, device: deviceKey(req, deps.env), readJson });
   if (sync) return sync;

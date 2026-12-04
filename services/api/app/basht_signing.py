@@ -44,26 +44,27 @@ def canonical(method: str, target: str, timestamp: int, nonce: str, content_sha2
 
 
 def sign_headers(method: str, target: str, body: bytes | None = None, *, env: Mapping[str, str] = os.environ,
-                 now: Callable[[], float] = time.time, nonce: str | None = None) -> dict[str, str]:
-    """The four signature headers for one request, or {} when signing is not configured. `target` is the request-target as sent."""
+                 now: Callable[[], float] = time.time, nonce: str | None = None, content_sha256: str | None = None) -> dict[str, str]:
+    """The four signature headers for one request, or {} when signing is not configured. `target` is the request-target as sent.
+    `content_sha256` (B7, the streamed file upload only): the hex sha256 of a body that is streamed and therefore not in hand here."""
     key = _secret(env)
     if key is None:
         return {}
     ts = int(now())
     n = nonce if nonce is not None else secrets.token_urlsafe(18)  # 18 random bytes -> 24 url-safe characters
-    digest = hashlib.sha256(body or b"").hexdigest()
+    digest = content_sha256 if content_sha256 is not None else hashlib.sha256(body or b"").hexdigest()
     sig = hmac.new(key, canonical(method, target, ts, n, digest), hashlib.sha256).hexdigest()
     return {H_TS: str(ts), H_NONCE: n, H_SHA: digest, H_SIG: f"v1={sig}"}
 
 
-def engine_request(base: str, path: str, *, method: str, data: bytes | None, headers: dict[str, str],
-                   env: Mapping[str, str] = os.environ) -> Request:
+def engine_request(base: str, path: str, *, method: str, data, headers: dict[str, str],
+                   env: Mapping[str, str] = os.environ, content_sha256: str | None = None) -> Request:
     """THE way to build a request to the engine's app bridge: URL, headers and (when configured) the signature in one place.
     `path` is appended to `{base}/app/v1` exactly as given (query string included); what is signed is the built request's own target."""
     req = Request(f"{base}{API_PREFIX}{path}", data=data, method=method, headers=headers)
     # sign the request-target actually put on the wire (path + query of the constructed URL), so it stays right even if
     # BASHT_CORE_URL carries a path prefix; never re-derived from `path`
-    for k, v in sign_headers(method, req.selector, data, env=env).items():
+    for k, v in sign_headers(method, req.selector, data if content_sha256 is None else None, env=env, content_sha256=content_sha256).items():
         req.add_header(k, v)
     return req
 

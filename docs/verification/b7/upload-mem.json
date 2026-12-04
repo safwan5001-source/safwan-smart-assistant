@@ -1,0 +1,45 @@
+{
+  "measuredAt": "2026-12-01T19:12:47.535Z",
+  "size": 15000000,
+  "concurrent": 3,
+  "idleRssMB": 224.4,
+  "wallMs": 7832,
+  "peakRssMB": 258.4,
+  "peakDeltaMB": 33.9,
+  "uploads": [
+    {
+      "status": 201,
+      "code": null,
+      "ms": 7820
+    },
+    {
+      "status": 429,
+      "code": "busy",
+      "ms": 298
+    },
+    {
+      "status": 201,
+      "code": null,
+      "ms": 7780
+    }
+  ],
+  "engineUploads": [
+    {
+      "bytes": 14,
+      "status": "complete"
+    },
+    {
+      "bytes": 15000000,
+      "status": "complete"
+    },
+    {
+      "bytes": 15000000,
+      "status": "complete"
+    }
+  ],
+  "note": "RSS of the BFF process (next start). The API allows 2 uploads at once per process (a third is 429 busy, answered early); retried here once it is free.",
+  "retryOfBusy": {
+    "status": 201,
+    "peakRssMB": 269.4
+  }
+}

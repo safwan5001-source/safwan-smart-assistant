@@ -28,7 +28,7 @@ export default function SearchDialog({ open, onClose, initialMode = "app" }: { o
   const [layer, setLayer] = useState({ chats: false, v2: false });
   const searchV2 = layer.v2, chats = layer.chats;
   useEffect(() => { if (!open) setLayer({ chats: false, v2: false }); }, [open]);
-  const openHit = (_h: GlobalHit, href: string) => { onClose(); router.push(href); };
+  const openHit = (_h: GlobalHit | null, href: string) => { onClose(); router.push(href); };
   const [q, setQ] = useState("");
   const [active, setActive] = useState(0);
   const [fileNames, setFileNames] = useState<string[]>([]);

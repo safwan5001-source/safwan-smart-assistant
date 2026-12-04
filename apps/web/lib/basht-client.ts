@@ -7,7 +7,9 @@ import { parseEngineStatus, unknownEngineStatus, type EngineStatus } from "./eng
 export type BashtSession = { key: string; label: string; channel: string; updated_at: number; writable: boolean };
 export type BashtFallback = { from: string | null; to: string | null; reason: string | null; at?: number | null };
 /** B2: an image/file of one engine message. `ref` is opaque (no path ever reaches the app); `link` is a public https URL. */
-export type BashtMedia = { kind: "image" | "file" | "link"; name: string; ref?: string; mime?: string | null; size?: number | null; available?: boolean; url?: string };
+export type BashtMedia = { kind: "image" | "file" | "link"; name: string; ref?: string; mime?: string | null; size?: number | null; available?: boolean; url?: string;
+  /** B7 (files_v1): a document in the owner's library — its id (download/preview through /api/basht/files) and what the extractor read. */
+  fileId?: string; extract?: import("./basht-files").Extract | null };
 /** `provider`/`model`: the model that actually wrote an assistant reply (as the engine recorded it), with any fallback.
  *  `kind: "reset"` (role "system") marks «محادثة جديدة» in the engine's record; `id` is the engine's message id (B1). */
 export type BashtMessage = { role: "user" | "assistant" | "system"; text: string; at: number; provider?: string | null; model?: string | null; fallback?: BashtFallback;

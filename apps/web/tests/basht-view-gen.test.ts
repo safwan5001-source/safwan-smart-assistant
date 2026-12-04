@@ -12,7 +12,7 @@ describe("keyboard send respects the photo-preparation barrier", () => {
     const composer = readFileSync(new URL("../features/chat/composer.tsx", import.meta.url), "utf8");
     expect(composer).toMatch(/=== "send"\) \{ e\.preventDefault\(\); onSend\(\); \}/);
     expect(chat).toMatch(/<Composer [^\n]*onSend=\{\(\) => void send\(\)\}/);
-    const send = body(chat, /const send = async \(\) => \{/, 2400); // (B5 round 2: the tap yields first — a longer head)
+    const send = body(chat, /const send = async \(\) => \{/, 3000); // (B5 round 2: the tap yields first — a longer head; B7: the documents are locked at the tap too)
     const barrier = send.search(/if \(bashtOn && pics\.preparing\) \{ setNotice\([^)]*\); return; \}/);
     const busyLine = send.search(/setBusyFor\(sendKey, true\)/); // (B4: busy per conversation)
     expect(barrier).toBeGreaterThan(-1);

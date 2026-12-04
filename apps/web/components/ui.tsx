@@ -33,9 +33,11 @@ export function Empty({ icon, title, children, action, brand }: { icon: IconName
   );
 }
 
-export function Notice({ tone = "info", children, role }: { tone?: "info" | "warn" | "danger" | "ok"; children: ReactNode; role?: "alert" | "status" }) {
+export function Notice({ tone = "info", children, role, ...rest }: { tone?: "info" | "warn" | "danger" | "ok"; children: ReactNode; role?: "alert" | "status"; "data-doc-guard"?: boolean }) {
+  // only the data-* hooks a screen names are passed on (tests and the page find a notice by them)
+  const hooks = Object.fromEntries(Object.entries(rest).filter(([k]) => k.startsWith("data-")));
   return (
-    <div className={"notice " + (tone === "info" ? "" : tone)} role={role}>
+    <div className={"notice " + (tone === "info" ? "" : tone)} role={role} {...hooks}>
       <Icon name={tone === "ok" ? "check" : tone === "info" ? "info" : "alert"} size={18} />
       <div>{children}</div>
     </div>

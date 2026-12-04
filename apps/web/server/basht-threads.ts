@@ -17,6 +17,7 @@ import { readConfig } from "./backend";
 import { signedHeaders } from "./service-signature";
 import { checkImages, MAX_MEDIA_BYTES, MAX_SEND_MEDIA_BODY, THREAD_MAX_IMAGE_BYTES } from "./basht-extras";
 import type { Deps } from "./basht-chat";
+import { FILE_DEFAULTS, isFileId, parseExtractWire, parseFileHit } from "@/lib/basht-files";
 
 const API = "/internal/v1/basht/threads";
 export const TID = /^(?:legacy|[0-9a-f]{32})$/;
@@ -40,6 +41,10 @@ export const THREAD_CODES: Record<string, number> = {
   link_down: 409, archived: 409, too_large: 413, rate_limited: 429, not_supported: 409,
   unknown_model: 400, model_unavailable: 400, model_not_selectable: 400, unsupported_level: 400, fast_mode_unsupported: 400, rejected: 400,
   model_control_unavailable: 400,
+  // B7: documents on a send (docs/BASHT-B7-API.md §2): all refused before anything is reserved
+  file_not_found: 404, file_unavailable: 409, message_too_long_with_files: 400,
+  // the engine took the turn but did not echo its documents: they did not arrive (the API stages them again)
+  files_not_delivered: 502,
 };
 /** Allow-listed `reason`s (bad_request reasons, resend refusals, send reasons). Anything else is dropped. */
 const REASONS = new Set(["bad_tid", "bad_client_msg_id", "bad_message", "too_many_images", "unsupported_image", "bad_image", "image_too_large",
@@ -49,7 +54,9 @@ const REASONS = new Set(["bad_tid", "bad_client_msg_id", "bad_message", "too_man
   // review b43: B1 «no record of this id in this conversation» (the only proof of "never sent"), m9 a refused title
   "no_send", "bad_title",
   // B4-sec I-1: a refused TCP connection to the engine (nothing written): a definite not_written
-  "connect_refused"]);
+  "connect_refused",
+  // B7: documents on a send (the API's closed list: an id that is not the account's, not staged, expired, or too many / too large together)
+  "too_many_files", "duplicate_file", "bad_file_id", "files_too_large", "files_unavailable", "deleted", "sent", "expired", "failed", "other_send"]);
 const SEND_STATES = new Set(["reserved", "accepted", "rejected", "unknown", "superseded", "done", "failed", "stopped", "interrupted", "abandoned"]);
 
 const HEADERS = { "Cache-Control": "no-store", "Content-Type": "application/json; charset=utf-8", "X-Content-Type-Options": "nosniff" } as const;
@@ -98,9 +105,26 @@ const sendAnswer = (j: Record<string, unknown>) => {
 export function historyRows(v: unknown): unknown[] {
   return (Array.isArray(v) ? v : []).map((m) => {
     if (!m || typeof m !== "object") return m;
-    const { runId, resumed, ...rest } = m as Record<string, unknown>;
-    return { ...rest, ...(idOr(runId) ? { runId } : {}), ...(resumed === true && (m as { role?: unknown }).role === "assistant" ? { resumed: true } : {}) };
+    const { runId, resumed, media, ...rest } = m as Record<string, unknown>;
+    return { ...rest, ...(media !== undefined ? { media: Array.isArray(media) ? media.map(fileMedia) : media } : {}),
+      ...(idOr(runId) ? { runId } : {}), ...(resumed === true && (m as { role?: unknown }).role === "assistant" ? { resumed: true } : {}) };
   });
+}
+/** B7: a document of the owner (or one BASHT made) in a history row: the API adds its library id (`file_id`) and what the extractor read
+ *  (`extract`), re-validated here; every other media item passes as before (nothing is added to it). */
+function fileMedia(v: unknown): unknown {
+  const o = obj(v);
+  if (o.kind !== "file" || (o.file_id === undefined && o.fileId === undefined && o.extract === undefined)) return v;
+  const { file_id, fileId, extract, ...rest } = o;
+  const id = isFileId(fileId) ? fileId : isFileId(file_id) ? file_id : null;
+  const e = parseExtractWire(extract);
+  return { ...rest, ...(id ? { fileId: id } : {}), ...(e ? { extract: e } : {}) };
+}
+/** B7: the documents of a send — at most 3 distinct library ids (the API checks ownership, state, expiry and the 18 MiB total). */
+function filesOf(raw: unknown): string[] | "bad" | null {
+  if (raw === undefined || (Array.isArray(raw) && raw.length === 0)) return null;
+  if (!Array.isArray(raw) || raw.length > FILE_DEFAULTS.maxFiles || !raw.every(isFileId) || new Set(raw).size !== raw.length) return "bad";
+  return raw as string[];
 }
 const steps = (v: unknown) => (Array.isArray(v) ? v : []).filter((s) => s && typeof s === "object" && typeof (s as { tool?: unknown }).tool === "string")
   .slice(0, 8).map((s) => ({ tool: String((s as { tool: string }).tool).slice(0, 64), done: (s as { done?: unknown }).done === true }));
@@ -143,6 +167,10 @@ export function searchHits(v: unknown): Record<string, unknown>[] {
     out.push({ source, tid: source === "app" ? r.tid : null, messageId: r.message_id, role: r.role === "assistant" ? "assistant" : "user", at: num(r.at) ?? 0, snippet: text(r.snippet, 400) });
   }
   return out.slice(0, 25);
+}
+/** B7: the file hits of a search (by name), in the browser's shape; anything else in the list is not a file hit and is skipped. */
+export function fileHits(v: unknown): Record<string, unknown>[] {
+  return (Array.isArray(v) ? v : []).filter((r) => obj(r).type === "file").map(parseFileHit).filter((h): h is NonNullable<typeof h> => !!h).slice(0, 25);
 }
 /** The pre-B6 hit shape (tid, messageId, role, at, snippet): app hits only. */
 const legacyHits = (v: unknown) => searchHits(v).filter((h) => h.source === "app").map(({ source: _s, ...h }) => h);
@@ -205,13 +233,13 @@ export async function handleBashtThreads(req: Request, route: string, ctx: Threa
   /** One signed call WITH the account. `send`: an unreadable outcome is `outcome_unknown` (it may have reached the engine). */
   const api = async (p: string, body: unknown, pick: (j: Record<string, unknown>) => Response, o: { timeoutMs?: number; send?: boolean; signal?: AbortSignal } = {}) => {
     const r = await deps.callBackend({ path: `${API}/${p}`, method: "POST", body, account: ctx.account, env: deps.env, timeoutMs: o.timeoutMs ?? 20_000, maxBytes: 512 * 1024,
-      ...(o.signal ? { signal: o.signal } : {}) });
+      ...(o.signal ? { signal: o.signal } : {}), ...(o.send ? { read502: true } : {}) });
     if (r.kind === "ok" && r.status === 200) return pick(obj(r.json));
     if (r.kind === "ok") {
       const d = obj(obj(r.json).detail);
       const code = typeof d.code === "string" ? d.code : "";
       const status = r.status === 422 ? 400 : THREAD_CODES[code];
-      if (status !== undefined && (r.status === status || r.status === 422 || (r.status === 400 && status === 400))) {
+      if (status !== undefined && (r.status === status || r.status === 422 || (r.status === 400 && status === 400) || (code === "files_not_delivered" && r.status === 409))) {
         const extra: Record<string, unknown> = {};
         if (code === "busy" && tidOr(d.busy_thread)) extra.busyThread = d.busy_thread;
         if (typeof d.reason === "string" && REASONS.has(d.reason)) extra.reason = d.reason;
@@ -221,6 +249,7 @@ export async function handleBashtThreads(req: Request, route: string, ctx: Threa
         return err(r.status === 422 ? "bad_request" : code, status, extra);
       }
       if (r.status === 404) return err("not_found", 404);
+      // (a 502 read for a send: anything but files_not_delivered stays «outcome unknown», as before)
       // B4-sec M-1: the API answers 413 only BEFORE anything is reserved (its body limit, or its photo check): a definite refusal
       if (r.status === 413) return err("too_large", 413);
       return o.send ? err("outcome_unknown", 502) : err("unavailable", 502);
@@ -288,9 +317,17 @@ export async function handleBashtThreads(req: Request, route: string, ctx: Threa
         body[apiKey] = data[k];
       }
       if (typeof body.from_ms === "number" && typeof body.to_ms === "number" && body.from_ms > body.to_ms) return err("bad_request", 400);
+      // B7: `types` (messages / files): files are searched by NAME only; absent = messages, exactly as before
+      const types = data.types;
+      if (types !== undefined) {
+        if (!Array.isArray(types) || types.length === 0 || types.length > 2 || !types.every((x) => x === "messages" || x === "files")) return err("bad_request", 400);
+        body.types = [...new Set(types as string[])];
+      }
     }
     const res = await api("search", body, (j) => ok({ results: legacy ? legacyHits(j.results) : searchHits(j.results), truncated: j.truncated === true,
-      ...(legacy ? {} : { indexing: j.indexing === true }) }), { timeoutMs: 35_000, ...(ctx.signal ? { signal: ctx.signal } : {}) });
+      ...(legacy ? {} : { indexing: j.indexing === true }),
+      // B7: file hits ({type:"file", file_id, name, kind, tid, at}) only when files were asked for; never mixed into `results`
+      ...(Array.isArray(body.types) && body.types.includes("files") ? { files: fileHits([...(Array.isArray(j.results) ? j.results : []), ...(Array.isArray(j.files) ? j.files.map((f) => ({ type: "file", ...obj(f) })) : [])]) } : {}) }), { timeoutMs: 35_000, ...(ctx.signal ? { signal: ctx.signal } : {}) });
     if (legacy) res.headers.set("Deprecation", "true");
     if (res.status === 429) res.headers.set("Retry-After", "15"); // the browser retries once by itself after this (its cap is 60 s)
     return res;
@@ -345,8 +382,10 @@ export async function handleBashtThreads(req: Request, route: string, ctx: Threa
       if ("error" in checked) return imageRefusal(checked.error);
       images = checked.images;
     }
-    if (!message.trim() && !images.length) return err("bad_request", 400);
-    return api("send", { tid, client_msg_id: k, message, ...(images.length ? { images } : {}) }, sendAnswer, { timeoutMs: SEND_MS, send: true });
+    const files = filesOf(data.files);
+    if (files === "bad") return err("bad_request", 400, { reason: "too_many_files" });
+    if (!message.trim() && !images.length && !files) return err("bad_request", 400);
+    return api("send", { tid, client_msg_id: k, message, ...(images.length ? { images } : {}), ...(files ? { files } : {}) }, sendAnswer, { timeoutMs: SEND_MS, send: true });
   }
   const sendRef = /^sends\/([0-9a-f-]{36})(?:\/(resend|abandon))?$/.exec(rest);
   if (sendRef && UUID.test(sendRef[1])) {
@@ -364,7 +403,9 @@ export async function handleBashtThreads(req: Request, route: string, ctx: Threa
         if ("error" in checked) return imageRefusal(checked.error);
         images = checked.images;
       }
-      return api("sends/resend", { tid, client_msg_id: k, message, ...(images.length ? { images } : {}) }, sendAnswer, { timeoutMs: SEND_MS, send: true });
+      const files = filesOf(data.files);
+      if (files === "bad") return err("bad_request", 400, { reason: "too_many_files" });
+      return api("sends/resend", { tid, client_msg_id: k, message, ...(images.length ? { images } : {}), ...(files ? { files } : {}) }, sendAnswer, { timeoutMs: SEND_MS, send: true });
     }
     return err("not_found", 404);
   }

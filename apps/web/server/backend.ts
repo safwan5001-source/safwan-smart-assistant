@@ -67,6 +67,8 @@ export type CallOptions = {
   timeoutMs?: number; maxBytes?: number; env?: Env; fetchImpl?: typeof fetch; now?: () => number;
   /** B6: the caller's own abort (a browser that went away during a long poll): the upstream request is torn down at once. */
   signal?: AbortSignal;
+  /** B7: a 502 is read (capped) and returned as `ok` so the caller can see the API's fixed code (`files_not_delivered`); off by default. */
+  read502?: boolean;
 };
 /** Content types a raw body may carry (the voice note's MIME type, no parameters). */
 const RAW_TYPE = /^audio\/[a-z0-9.+-]{1,40}$/;
@@ -92,7 +94,7 @@ export async function callBackend(opts: CallOptions): Promise<BackendResult> {
     const res = await (opts.fetchImpl ?? fetch)(url, { method, headers, body: body.length ? (body as BodyInit) : undefined, redirect: "manual", cache: "no-store", signal: ctl.signal });
     if (res.status >= 300 && res.status < 400) { await discard(res); return { kind: "rejected", status: res.status }; }
     if (res.status === 401 || res.status === 403) { await discard(res); return { kind: "rejected", status: res.status }; }
-    if (res.status >= 500 || res.status === 429) { await discard(res); return { kind: "unavailable", status: res.status }; }
+    if ((res.status >= 500 && !(opts.read502 && res.status === 502)) || res.status === 429) { await discard(res); return { kind: "unavailable", status: res.status }; }
     const text = await readCapped(res, Math.min(Math.max(opts.maxBytes ?? MAX_RESPONSE_BYTES, 1), MAX_RESPONSE_BYTES_CEILING));
     if (text === null) return { kind: "invalid_response" };
     try { return { kind: "ok", status: res.status, json: text ? JSON.parse(text) : null }; } catch { return { kind: "invalid_response" }; }
@@ -168,4 +170,102 @@ export async function streamBackend(opts: { path: string; body: unknown; account
     cancel() { cleanup(); ctl.abort(); return reader.cancel().catch(() => {}); },
   });
   return { kind: "stream", body: out, contentType };
+}
+
+// ── B7: streamed file bodies (documents to BASHT) ─────────────────────────────────────────────────────────────────────────────
+/** Headers a streamed upload may carry besides the signature (a fixed list; values are checked by the caller). */
+const UPLOAD_HEADERS = new Set(["idempotency-key", "x-file-name"]);
+
+/**
+ * Streaming variant of callBackend for a RAW upload body (B7: one document, ≤ 15 MB). The body is a stream (a web ReadableStream or a
+ * node Readable) that is passed through as it arrives — never read whole into memory. Signed over a body hash fixed before the first
+ * byte: the body's sha256, declared by the browser and checked again here and by the API while the bytes stream, travels in the SIGNED
+ * header `x-svc-content-sha256` (the API's `require_service_call_stream`). `Content-Length` is the declared size. The API may answer
+ * EARLY (an idempotent retry, a refusal, busy) and close: that answer is read and returned like any other. Same fixed /internal/v1/* path, no redirects, a timeout, and the caller's abort
+ * (a browser that went away mid-upload) tears the upstream request down at once. The answer is read capped (JSON), as callBackend does.
+ */
+export async function uploadBackend(opts: {
+  path: string; body: ReadableStream<Uint8Array> | import("node:stream").Readable; size: number; contentSha256: string; headers: Record<string, string>;
+  account?: string | null; timeoutMs?: number; maxBytes?: number; signal?: AbortSignal; env?: Env; fetchImpl?: typeof fetch; now?: () => number;
+}): Promise<BackendResult> {
+  const cfg = readConfig(opts.env);
+  if (!cfg) return { kind: "unconfigured" };
+  if (!PATH.test(opts.path)) throw new Error("backend path must be a fixed /internal/v1/* route");
+  if (!Number.isSafeInteger(opts.size) || opts.size <= 0) throw new Error("upload size must be a positive integer");
+  for (const k of Object.keys(opts.headers)) if (!UPLOAD_HEADERS.has(k)) throw new Error("upload header not allowed");
+  const url = new URL(cfg.base.href.replace(/\/+$/, "") + opts.path);
+  const headers = { accept: "application/json", "content-type": "application/octet-stream", "content-length": String(opts.size), ...opts.headers,
+    "x-svc-content-sha256": opts.contentSha256,
+    ...signedHeaders(cfg.secret, { method: "POST", target: url.pathname + url.search, bodyHash: opts.contentSha256, account: opts.account, now: opts.now }) };
+  const body = opts.body instanceof ReadableStream ? opts.body : ((await import("node:stream")).Readable.toWeb(opts.body) as ReadableStream<Uint8Array>);
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), opts.timeoutMs ?? 280_000);
+  const onAbort = () => ctl.abort();
+  if (opts.signal?.aborted) ctl.abort(); else opts.signal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    const res = await (opts.fetchImpl ?? fetch)(url, { method: "POST", headers, body, redirect: "manual", cache: "no-store", signal: ctl.signal,
+      // undici: a stream body is sent as it is read (half duplex); the declared Content-Length frames it
+      duplex: "half" } as RequestInit & { duplex: "half" });
+    if (res.status >= 300 && res.status < 400) { await discard(res); return { kind: "rejected", status: res.status }; }
+    if (res.status === 401 || res.status === 403) { await discard(res); return { kind: "rejected", status: res.status }; }
+    // every other answer (4xx, 429, 503, 507…) carries the API's fixed refusal code: read capped, like any JSON answer
+    const text = await readCapped(res, Math.min(Math.max(opts.maxBytes ?? MAX_RESPONSE_BYTES, 1), MAX_RESPONSE_BYTES_CEILING));
+    if (text === null) return { kind: "invalid_response" };
+    try { return { kind: "ok", status: res.status, json: text ? JSON.parse(text) : null }; }
+    catch { return res.status >= 500 ? { kind: "unavailable", status: res.status } : { kind: "invalid_response" }; }
+  } catch {
+    return { kind: "unreachable" };
+  } finally {
+    clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", onAbort);
+    ctl.abort(); // no-op once the answer was read; otherwise tears down a body still streaming upstream
+  }
+}
+
+/** A streamed download (B7: one stored document): the 200 body is handed back as a capped stream with the upstream type, length and
+ *  disposition; anything else is the API's fixed code (read ≤ 2 KB) or a generic failure. Cancelled upstream with the consumer/`signal`. */
+export type DownloadResult =
+  | { kind: "stream"; body: ReadableStream<Uint8Array>; contentType: string; length: number | null; disposition: string | null }
+  | { kind: "error"; status: number; code: string }
+  | { kind: "unconfigured" } | { kind: "unreachable" };
+export async function downloadBackend(opts: { path: string; account?: string | null; signal?: AbortSignal; timeoutMs?: number; maxBytes: number; env?: Env; fetchImpl?: typeof fetch; now?: () => number }): Promise<DownloadResult> {
+  const cfg = readConfig(opts.env);
+  if (!cfg) return { kind: "unconfigured" };
+  if (!PATH.test(opts.path)) throw new Error("backend path must be a fixed /internal/v1/* route");
+  const url = new URL(cfg.base.href.replace(/\/+$/, "") + opts.path);
+  const headers = { accept: "*/*", ...signedHeaders(cfg.secret, { method: "GET", target: url.pathname + url.search, body: "", account: opts.account, now: opts.now }) };
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), opts.timeoutMs ?? 120_000);
+  const onAbort = () => ctl.abort();
+  if (opts.signal?.aborted) ctl.abort(); else opts.signal?.addEventListener("abort", onAbort, { once: true });
+  const cleanup = () => { clearTimeout(timer); opts.signal?.removeEventListener("abort", onAbort); };
+  let res: Response;
+  try { res = await (opts.fetchImpl ?? fetch)(url, { method: "GET", headers, redirect: "manual", cache: "no-store", signal: ctl.signal }); }
+  catch { cleanup(); return { kind: "unreachable" }; }
+  if (res.status !== 200 || !res.body) {
+    let code = "unavailable";
+    if (res.status >= 400 && res.status < 500 && res.status !== 401) {
+      try { const t = await readCapped(res, 2048); const d = t ? (JSON.parse(t) as { detail?: { code?: unknown } }).detail : undefined; if (typeof d?.code === "string" && /^[a-z_]{1,40}$/.test(d.code)) code = d.code; } catch { /* generic */ }
+    } else await discard(res);
+    cleanup(); ctl.abort();
+    return { kind: "error", status: res.status, code };
+  }
+  const declared = Number(res.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > opts.maxBytes) { await discard(res); cleanup(); ctl.abort(); return { kind: "error", status: 413, code: "too_large" }; }
+  const reader = res.body.getReader();
+  let total = 0;
+  const out = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) { cleanup(); controller.close(); return; }
+        total += value.byteLength;
+        if (total > opts.maxBytes) { cleanup(); ctl.abort(); controller.error(new Error("download too large")); return; }
+        controller.enqueue(value);
+      } catch (e) { cleanup(); ctl.abort(); controller.error(e); }
+    },
+    cancel() { cleanup(); ctl.abort(); return reader.cancel().catch(() => {}); },
+  });
+  return { kind: "stream", body: out, contentType: (res.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase(),
+    length: Number.isFinite(declared) && declared >= 0 ? declared : null, disposition: res.headers.get("content-disposition") };
 }

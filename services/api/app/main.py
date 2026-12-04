@@ -24,6 +24,7 @@ from .basht_live import router as basht_live_router
 from .basht_media import router as basht_media_router
 from .basht_control import router as basht_control_router
 from .basht_threads import router as basht_threads_router
+from .basht_files import router as basht_files_router
 from .auth.owner import router as owner_auth_router
 from . import hq as _hq
 from .hq import ingress as _hq_ingress
@@ -75,6 +76,13 @@ async def _validation_error(request, exc):
 
 def _thread_photo_cap() -> int:
     return 19 * 1024 * 1024 if get_settings().basht_threads else 1_048_576
+
+
+def _file_upload_cap() -> int:
+    # B7: the ONE streamed route (POST /internal/v1/basht/files: a raw file of up to 15,000,000 bytes + 64 KiB, = service_auth.
+    # MAX_FILE_BODY_BYTES) only while BASHT_FILES (with BASHT_THREADS) is on; off, the generic 1 MiB like every other signed route
+    from .service_auth import MAX_FILE_BODY_BYTES
+    return MAX_FILE_BODY_BYTES if get_settings().files_on else 1_048_576
 register_builtin(registry)
 app.include_router(internal_router)
 app.include_router(browser_tasks_router)
@@ -83,6 +91,7 @@ app.include_router(basht_live_router)
 app.include_router(basht_media_router)
 app.include_router(basht_control_router)
 app.include_router(basht_threads_router)  # B4: 404 for every route unless BASHT_THREADS=on
+app.include_router(basht_files_router)  # B7: 404 for every route unless BASHT_FILES=on (and BASHT_THREADS=on)
 app.include_router(owner_auth_router)
 # BASHT HQ control plane (LOCAL PROTOTYPE, docs/hq/HQ-CONTROL-PLANE-COORDINATION.md): mounted only when HQ_CONTROL_PLANE_ENABLED is
 # set at startup; with the flag off (the default) the module is not even imported and the route table is exactly as before.
@@ -104,6 +113,9 @@ app.add_middleware(BodyLimitMiddleware, limits=[("/internal/browser/", 4096), ("
                                                 ("/internal/v1/basht/threads/send", _thread_photo_cap),
                                                 ("/internal/v1/basht/threads/sends/", 1_048_576),
                                                 ("/internal/v1/basht/threads/sends/resend", _thread_photo_cap),
+                                                # B7: the file upload (exactly ".../files"); its sub-routes (list, delete, download) 1 MiB
+                                                ("/internal/v1/basht/files", _file_upload_cap),
+                                                ("/internal/v1/basht/files/", 1_048_576),
                                                 ("/internal/", 1_048_576)])
 # W3 (review finding 4): with the control plane on, /internal/v1/hq/* without well-formed, fresh signature headers is a uniform 401
 # before any body is read or parsed, and framework 400/404/405/422 answers before a verified signature are the same 401.

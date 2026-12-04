@@ -31,6 +31,10 @@ export type ComposerProps = {
   /** Photos or files wait to go with the next message. */
   hasAttachments: boolean;
   preparing: boolean;
+  /** B7: documents still uploading (the send waits; absent with files off). */
+  uploading?: boolean;
+  /** B7: with documents attached the text is capped (7,000): a counter shows near the cap. Absent = no counter (as before). */
+  limit?: number;
   /** The voice conversation opens from the main button when the composer is empty. */
   voice: boolean; onVoice: () => void;
   /** The button at the start of the pill (attach today, «+» with P2-B5-4). */
@@ -44,11 +48,11 @@ export type ComposerProps = {
   children?: ReactNode;
 };
 
-export default function Composer({ conv, inputRef, onSend, onStop, running, stopping, blocked, hasAttachments, preparing, voice, onVoice, attach, mic, error, children }: ComposerProps) {
+export default function Composer({ conv, inputRef, onSend, onStop, running, stopping, blocked, hasAttachments, preparing, uploading, limit, voice, onVoice, attach, mic, error, children }: ComposerProps) {
   const fine = useMediaQuery(FINE_POINTER_QUERY);
   const { text: draft, set: setDraft, restored } = useDraft(conv);
   const { noteMode, recorder, dictation, noteBusy, live, recordNote } = mic;
-  const primary = composerPrimary({ running, stopping, hasContent: !!draft.trim() || hasAttachments, preparing, blocked, voice });
+  const primary = composerPrimary({ running, stopping, hasContent: !!draft.trim() || hasAttachments, preparing, blocked, voice, ...(uploading ? { uploading } : {}) });
   // the draft grows with its text; CSS field-sizing does it where supported, lib/autosize measures elsewhere (one frame per change)
   useLayoutEffect(() => {
     const el = inputRef.current;
@@ -82,6 +86,10 @@ export default function Composer({ conv, inputRef, onSend, onStop, running, stop
       )}
       {dictation.listening && <small role="status" className="composer-line" style={{ color: "var(--ai-ink)" }}>إملاء المتصفح يستمع الآن (ليس تفريغ باشت)… تحدّث بالعربية ثم راجع النص قبل الإرسال.</small>}
       {error && <small role="alert" className="composer-line composer-error">{error}</small>}
+      {limit !== undefined && draft.length > limit - 500 && (
+        <small className={"composer-line num" + (draft.length > limit ? " composer-error" : "")} role="status">
+          {draft.length.toLocaleString("en-US")} / {limit.toLocaleString("en-US")}{draft.length > limit ? " · مع الملفات يمكن أن تكون رسالتك 7,000 حرف على الأكثر" : ""}</small>
+      )}
       {restored && <small className="composer-line draft-tag"><Icon name="check" size={14} />مسودة محفوظة على هذا الجهاز</small>}
       <div className="composer-row">
         {attach}

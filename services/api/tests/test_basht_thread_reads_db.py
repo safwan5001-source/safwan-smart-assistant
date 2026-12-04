@@ -152,7 +152,7 @@ def test_migration_applies_twice_and_by_hand_without_change():
     dsn = next(gen)
     try:
         with psycopg.connect(dsn, autocommit=True) as c:
-            assert migrate(c)[-1] == "0008"
+            assert "0008" in migrate(c)  # later migrations (0009+) follow it
             assert migrate(c) == []
             before = _catalog(c)
             sql = (MIGRATIONS_DIR / "0008_basht_thread_reads.sql").read_bytes()
@@ -182,7 +182,7 @@ def test_upgrade_from_0007_adds_one_table_and_changes_no_existing_row():
                                      "WHERE l.pid = pg_backend_pid() AND c.relname = ANY(%s)", (tables,)).fetchall())
             assert held <= {("accounts", "ShareRowExclusiveLock"), ("accounts", "AccessShareLock"),
                             ("basht_threads", "ShareRowExclusiveLock"), ("basht_threads", "AccessShareLock")}, held
-            assert migrate(c) == ["0008"]
+            assert migrate(c)[0] == "0008"  # then any later ones
             assert {t: c.execute(f"SELECT md5(coalesce(string_agg(x::text, '|' ORDER BY x::text), '')) FROM {t} x").fetchone()[0] for t in tables} == snap
             assert c.execute("SELECT count(*) FROM basht_thread_reads").fetchone()[0] == 0  # no backfill
     finally:
