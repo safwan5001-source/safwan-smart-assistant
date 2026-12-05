@@ -1,7 +1,7 @@
 "use client";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import Icon from "@/components/icon";
 import { Notice, VoiceOrb } from "@/components/ui";
 import { clock, voicePlayer } from "@/lib/basht-voice";
@@ -10,9 +10,7 @@ import { b8Caps } from "@/lib/engine-status";
 import { useEngineStatus } from "@/lib/engine-status-store";
 import { releaseVoicePress } from "@/lib/voice-launch";
 import type { VoiceState } from "@/lib/voice-state";
-import {
-  CALL_NOTE, INITIAL_VIEW, browserCallDeps, callText, createVoiceCall, createVoiceCallApi, type CallView, type VoiceCall,
-} from "@/lib/voice-call";
+import { CALL_NOTE, INITIAL_VIEW, browserCallDeps, callText, createVoiceCall, createVoiceCallApi, type CallView, type VoiceCall } from "@/lib/voice-call";
 
 /** Where the existing turn-by-turn voice conversation (B8-2) lives: the honest fallback whenever the call is not available. */
 export const FALLBACK_URL = "/chat?voice=1";
@@ -20,22 +18,19 @@ export const FALLBACK_URL = "/chat?voice=1";
 /**
  * B8-3: the realtime voice call screen. Full screen like the voice conversation (same look, same classes), RTL.
  * It starts only inside a tap (microphone, audio session) and only when the engine status says `voice_call` is on; otherwise it says
- * so plainly and offers the existing voice conversation. It never autostarts: a reload or a bookmark opens the start button.
+ * so plainly and offers the existing voice conversation. It never starts by itself: a reload or a bookmark opens the start button.
  */
 export default function CallScreen() {
   const snap = useEngineStatus(true);
-  const cap = b8Caps(snap.status).voiceCall;
-  const asked = snap.at > 0;
-  return <CallPanel available={cap} checking={!asked} />;
+  return <CallPanel available={b8Caps(snap.status).voiceCall} checking={snap.at === 0} />;
 }
 
-/** The screen without the status hook (rendered directly by tests). */
+/** The screen's state and the call object (no engine-status hook: tests give `available` directly). */
 export function CallPanel({ available, checking }: { available: boolean; checking: boolean }) {
   const router = useRouter();
   const [view, setView] = useState<CallView>(INITIAL_VIEW);
   const call = useRef<VoiceCall | null>(null);
   const audio = useRef<HTMLAudioElement | null>(null);
-  const token = useRef<VoiceToken | null>(null);
   const unsub = useRef<(() => void) | null>(null);
 
   const begin = () => {
@@ -44,7 +39,7 @@ export function CallPanel({ available, checking }: { available: boolean; checkin
     unsub.current?.();
     const c = createVoiceCall({
       ...browserCallDeps(createVoiceCallApi(), () => audio.current),
-      enterSession: () => { token.current = enterVoiceSession("play-and-record"); return token.current; },
+      enterSession: () => enterVoiceSession("play-and-record"),
       leaveSession: (t) => leaveVoiceSession(t as VoiceToken),
     });
     call.current = c;
@@ -52,14 +47,26 @@ export function CallPanel({ available, checking }: { available: boolean; checkin
     setView(c.get());
     void c.start();
   };
-  const end = () => { void call.current?.end("user"); };
-  // leaving the screen (any way) ends the call and the engine's slot; a page going away does too, with a request that still completes
+  // leaving the screen (any way) ends the call and frees the engine's slot; a page going away does too, with a request that still completes
   useEffect(() => {
     const away = () => { void call.current?.end("user", { keepalive: true }); };
     window.addEventListener("pagehide", away);
     return () => { window.removeEventListener("pagehide", away); unsub.current?.(); void call.current?.end("user"); };
   }, []);
 
+  return (
+    <CallBody view={view} available={available} checking={checking} audioRef={audio} onStart={begin} onEnd={() => void call.current?.end("user")}
+      onMute={(m) => call.current?.setMuted(m)} onResumeAudio={() => void call.current?.resumeAudio()} onBack={() => router.push("/chat")} />
+  );
+}
+
+export type CallBodyProps = {
+  view: CallView; available: boolean; checking: boolean; audioRef?: RefObject<HTMLAudioElement | null>;
+  onStart: () => void; onEnd: () => void; onMute: (muted: boolean) => void; onResumeAudio: () => void; onBack: () => void;
+};
+
+/** Purely presentational: every state of the call, from the view (rendered directly by tests). */
+export function CallBody({ view, available, checking, audioRef, onStart, onEnd, onMute, onResumeAudio, onBack }: CallBodyProps) {
   const live = view.phase === "listening" || view.phase === "thinking" || view.phase === "speaking";
   const busy = live || view.phase === "connecting";
   const over = view.phase === "ended" || view.phase === "error";
@@ -70,8 +77,8 @@ export function CallPanel({ available, checking }: { available: boolean; checkin
 
   if (!available && !busy && !over) {
     return (
-      <div className="vs call-page" data-phase={checking ? "starting" : "error"}>
-        <Top title="مكالمة فورية مع باشت" onClose={() => router.push("/chat")} label="رجوع إلى المحادثة" />
+      <div className="vs call-page" data-phase={checking ? "starting" : "error"} data-call="unavailable">
+        <Top title="مكالمة فورية مع باشت" onClose={onBack} label="رجوع إلى المحادثة" />
         <div className="vs-stage">
           <div className="vs-face"><span className="vs-ring" aria-hidden="true" /><span className="vs-ring r2" aria-hidden="true" /><VoiceOrb state="ready" /></div>
           <div className="vs-text">
@@ -87,8 +94,8 @@ export function CallPanel({ available, checking }: { available: boolean; checkin
 
   return (
     <div className="vs call-page" data-phase={dataPhase} data-call={view.phase}>
-      <audio ref={audio} autoPlay playsInline hidden />
-      <Top title="مكالمة فورية مع باشت" onClose={() => { if (busy) end(); else router.push("/chat"); }} label={busy ? "إنهاء المكالمة وإغلاقها" : "رجوع إلى المحادثة"} />
+      <audio ref={audioRef} autoPlay playsInline hidden />
+      <Top title="مكالمة فورية مع باشت" onClose={busy ? onEnd : onBack} label={busy ? "إنهاء المكالمة وإغلاقها" : "رجوع إلى المحادثة"} />
       <div className="vs-stage">
         <div className="vs-face"><span className="vs-ring" aria-hidden="true" /><span className="vs-ring r2" aria-hidden="true" /><VoiceOrb state={orb} /></div>
         <div className="vs-text">
@@ -105,7 +112,7 @@ export function CallPanel({ available, checking }: { available: boolean; checkin
         </div>
       </div>
       {view.audioBlocked && live && (
-        <div className="vs-row"><button type="button" className="btn" onClick={() => void call.current?.resumeAudio()}><Icon name="play" size={18} />شغّل الصوت</button></div>
+        <div className="vs-row"><button type="button" className="btn" onClick={onResumeAudio}><Icon name="play" size={18} />شغّل الصوت</button></div>
       )}
       {lines.length > 0 && (
         <ol className="call-strip" aria-label="نص المكالمة">
@@ -116,16 +123,16 @@ export function CallPanel({ available, checking }: { available: boolean; checkin
       <div className="vs-controls">
         {busy ? (
           <>
-            <button type="button" className="vs-side" onClick={() => call.current?.setMuted(!view.muted)} disabled={!live} aria-pressed={view.muted}
+            <button type="button" className="vs-side" onClick={() => onMute(!view.muted)} disabled={!live} aria-pressed={view.muted}
               aria-label={view.muted ? "ألغِ كتم الميكروفون" : "اكتم الميكروفون"}><Icon name={view.muted ? "mic-off" : "mic"} size={22} /><span>{view.muted ? "مكتوم" : "الميكروفون"}</span></button>
             <span className="vs-main-wrap">
-              <button type="button" className="vs-main" data-kind="stop" onClick={end} aria-label="إنهاء المكالمة" autoFocus><Icon name="stop" size={32} /></button>
+              <button type="button" className="vs-main" data-kind="stop" onClick={onEnd} aria-label="إنهاء المكالمة" autoFocus><Icon name="stop" size={32} /></button>
               <span className="vs-main-label" aria-hidden="true">إنهاء المكالمة</span>
             </span>
           </>
         ) : (
           <span className="vs-main-wrap">
-            <button type="button" className="vs-main" data-kind="mic" onClick={begin} aria-label={over ? "ابدأ مكالمة جديدة" : "ابدأ المكالمة (يبدأ التسجيل)"} autoFocus><Icon name="mic" size={32} /></button>
+            <button type="button" className="vs-main" data-kind="mic" onClick={onStart} aria-label={over ? "ابدأ مكالمة جديدة" : "ابدأ المكالمة (يبدأ التسجيل)"} autoFocus><Icon name="mic" size={32} /></button>
             <span className="vs-main-label" aria-hidden="true">{over ? "مكالمة جديدة" : "ابدأ المكالمة"}</span>
           </span>
         )}
@@ -133,7 +140,7 @@ export function CallPanel({ available, checking }: { available: boolean; checkin
       {over && view.error?.fallback !== false && (
         <div className="vs-row"><Link href={FALLBACK_URL} className="btn"><Icon name="mic" size={18} />المحادثة الصوتية بالتناوب</Link></div>
       )}
-      {!busy && <div className="vs-row"><button type="button" className="btn btn-ghost" onClick={() => router.push("/chat")}><Icon name="back" size={18} />رجوع إلى المحادثة</button></div>}
+      {!busy && <div className="vs-row"><button type="button" className="btn btn-ghost" onClick={onBack}><Icon name="back" size={18} />رجوع إلى المحادثة</button></div>}
       <footer className="vs-foot">
         <strong>مكالمة فورية — تجريبية</strong>
         <small>{CALL_NOTE} يُفضّل استخدام سماعة رأس حتى لا يسمع الميكروفون صوت باشت.</small>
