@@ -26,6 +26,7 @@ import { deviceKey, handleBashtSync, resetSyncState } from "./basht-sync";
 import { handleBashtViewer } from "./basht-viewer";
 import { handleBashtControl } from "./basht-control";
 import { handleBashtFiles, resetFilesState } from "./basht-files";
+import { handleBashtVoiceCall } from "./basht-voice-call";
 import { MIN_CODE_CHARS, MIN_DISTINCT_CHARS, COOKIE_TTL_S, codeMatches, issueCookieValue, readCookie, verifyCookieValue, type Env, type Gate } from "./assistant-chat-gate";
 import { clientIp } from "./client-ip";
 import { engineStatusWire, parseEngineStatus, unknownEngineStatus } from "@/lib/engine-status";
@@ -65,7 +66,9 @@ const VOICE_CODES: Record<string, number> = { voice_unavailable: 503, no_speech:
 // one send, and one spoken chunk per ~1500 characters). The API and the engine limit again on their side.
 // B7: document uploads have their own budget (20 a minute: 3 files a message, a retry or two), apart from sends and reads.
 const newLimiters = () => ({ unlockFail: createFailureLimiter(5, 60_000), read: createLimiter(240, 60_000), write: createLimiter(30, 60_000), voice: createLimiter(60, 60_000),
-  upload: createLimiter(20, 60_000) });
+  upload: createLimiter(20, 60_000),
+  // B8-3: the realtime call has its own budget (a call = one start, a consult per question, one end), apart from sends and reads
+  call: createLimiter(40, 60_000) });
 let limiters = newLimiters();
 export const resetBashtLimits = () => { limiters = newLimiters(); resetSyncState(); resetFilesState(); };
 /** B6: POST routes that only READ (or move a read marker forward, idempotently) are counted in the door's READ budget, so a
@@ -182,7 +185,8 @@ export async function handleBashtChat(req: Request, path: string[], deps: Deps =
   if (write && !sameOrigin(req)) return err("forbidden", 403);
   const voice = route === "speak" || route === "transcribe";
   const upload = req.method === "POST" && route === "files"; // B7: a document upload (its own budget)
-  if (!(voice ? limiters.voice : upload ? limiters.upload : write && !READ_POSTS.has(route) ? limiters.write : limiters.read)("owner", now)) {
+  const voiceCall = route.startsWith("voice-call/"); // B8-3: the realtime call (its own budget)
+  if (!(voice ? limiters.voice : voiceCall ? limiters.call : upload ? limiters.upload : write && !READ_POSTS.has(route) ? limiters.write : limiters.read)("owner", now)) {
     if (upload && req.body) await req.body.cancel().catch(() => {});
     return err("rate_limited", 429, upload ? { "Retry-After": "15" } : {});
   }
@@ -222,6 +226,9 @@ export async function handleBashtChat(req: Request, path: string[], deps: Deps =
   // calls these only when the engine offers the thread capabilities; otherwise the API answers 404 and nothing else changes.
   const threads = await handleBashtThreads(req, route, { deps, account: access.account, readJson, readJsonCapped, signal: req.signal });
   if (threads) return threads;
+  // B8-3: the native realtime voice call (server/basht-voice-call.ts); the API answers 404 voice_call_unavailable while its flag is off
+  const voiceCallRes = await handleBashtVoiceCall(req, route, { deps, account, readJson });
+  if (voiceCallRes) return voiceCallRes;
   if (req.method === "GET" && route === "voice-status") {
     // can BASHT speak right now? Same owner session as every read; any failure on the way reads as "unknown", never as an error
     const r = await deps.callBackend({ path: "/internal/v1/basht/voice-status", method: "GET", env: deps.env, timeoutMs: 8_000, ...(account ? { account } : {}) });

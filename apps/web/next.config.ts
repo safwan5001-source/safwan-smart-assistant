@@ -11,14 +11,14 @@ const DEV = process.env.NODE_ENV !== "production";
  * 'wasm-unsafe-eval' lets the HQ decode its KTX2 textures (compiling WebAssembly only, never JS eval).
  * Inline styles: React's server-rendered style attributes. data:/blob: images and media: screenshots, local files, voice audio.
  */
-const CSP = [
+const policy = (connectExtra = "") => [
   "default-src 'self'",
   `script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'${DEV ? " 'unsafe-eval'" : ""}`,
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob:",
   "media-src 'self' data: blob:",
   "font-src 'self' data:",
-  `connect-src 'self'${DEV ? " ws: wss:" : ""}`,
+  `connect-src 'self'${connectExtra}${DEV ? " ws: wss:" : ""}`,
   "worker-src 'self' blob:",
   "frame-src 'self' blob:", // the PDF preview of a local file
   "manifest-src 'self'",
@@ -27,6 +27,14 @@ const CSP = [
   "form-action 'self'",
   "frame-ancestors 'none'",
 ].join("; ");
+const CSP = policy();
+/**
+ * B8-3: the realtime voice call page (and only it) may open ONE more connection: the provider's call endpoint (the SDP exchange with the
+ * ephemeral secret, https://api.openai.com/v1/realtime/calls). Same policy otherwise: no other host, script, frame or font is added, and
+ * every other route keeps the site-wide policy above. The call's audio rides WebRTC (not governed by connect-src).
+ */
+const CALL_CSP = policy(" https://api.openai.com");
+const CALL_ROUTES = ["/chat/call"];
 
 /** The BFF routes that answer with a media file's bytes (server/basht-extras.ts, server/basht-threads.ts): nothing in them may run. */
 const MEDIA_CSP = "default-src 'none'; sandbox";
@@ -69,6 +77,8 @@ const nextConfig: NextConfig = {
       // B4-sec M-2: a BASHT media file (a photo or a file out of a reply) keeps its own sandbox policy. These rules come AFTER the
       // site-wide one on purpose: for the same header key the LAST matching rule wins, and the route's own header loses to config.
       ...MEDIA_ROUTES.map((source) => ({ source, headers: [{ key: "Content-Security-Policy", value: MEDIA_CSP }] })),
+      // B8-3: same rule, same reason for the order (the LAST matching rule wins): the call page's policy, nothing else changes
+      ...CALL_ROUTES.map((source) => ({ source, headers: [{ key: "Content-Security-Policy", value: CALL_CSP }] })),
     ];
   },
 };
