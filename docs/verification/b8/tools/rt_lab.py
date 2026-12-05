@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""B8-1 lab: OpenAI Realtime over WebSocket (Platform key injected by the proxy). Measures turn latency, barge-in, usage tokens and saves the voice output.
+"""B8-1 lab: OpenAI Realtime over WebSocket (Platform key from OPENAI_API_KEY). Measures turn latency, barge-in, usage tokens and saves the voice output.
 No production system is touched; instructions here are a generic lab persona (not the real one)."""
 import asyncio, base64, json, os, ssl, subprocess, sys, time, wave
 import websockets
@@ -9,7 +9,20 @@ MODEL = os.environ.get("RT_MODEL", "gpt-realtime-2.1")
 OUT = f"{D}/rt_out"; os.makedirs(OUT, exist_ok=True)
 INSTR = ("أنت مساعد صوتي اسمه باشت لصاحب شركة خدمات بترولية ولوجستية. أجب بالعربية بإيجاز وبشكل طبيعي، "
          "وأجب بلهجة المتحدث نفسها (سعودية أو يمنية) دون مبالغة. لا تخترع أرقامًا أو حقائق عن الشركة؛ إن لم تعرف قل ذلك.")
-CTX = ssl.create_default_context(cafile="/root/.ccr/ca-bundle.crt")
+# TLS: system trust by default; set RT_CA_BUNDLE only behind an intercepting proxy. Key: OPENAI_API_KEY (never printed).
+CTX = ssl.create_default_context(cafile=os.environ.get("RT_CA_BUNDLE") or None)
+API_KEY = os.environ.get("OPENAI_API_KEY", "")
+if not API_KEY:
+    sys.exit("set OPENAI_API_KEY (a Platform key with Realtime access) to run this lab")
+
+
+def add_usage(acc, u):
+    """Sum numeric usage fields recursively (input/output token details included) across responses."""
+    for k, v in u.items():
+        if isinstance(v, dict):
+            add_usage(acc.setdefault(k, {}), v)
+        elif isinstance(v, (int, float)):
+            acc[k] = acc.get(k, 0) + v
 
 
 def pcm24(path):
@@ -27,7 +40,7 @@ async def session(tag, audio_path, barge_after=None, vad="server_vad", lang=None
            "transcription": {"model": "gpt-4o-transcribe", **({"language": lang} if lang else {})}}
     res = {"tag": tag, "model": MODEL}
     t0 = time.time()
-    async with websockets.connect(url, additional_headers={"Authorization": "Bearer dummy"}, ssl=CTX, max_size=None, open_timeout=30) as ws:
+    async with websockets.connect(url, additional_headers={"Authorization": f"Bearer {API_KEY}"}, ssl=CTX, max_size=None, open_timeout=30) as ws:
         res["connect_s"] = round(time.time() - t0, 2)
         await ws.send(json.dumps({"type": "session.update", "session": {"type": "realtime", "instructions": INSTR,
                                   "audio": {"input": inp, "output": {"format": {"type": "audio/pcm", "rate": 24000}, "voice": "cedar"}}}}))
@@ -35,7 +48,7 @@ async def session(tag, audio_path, barge_after=None, vad="server_vad", lang=None
         silence = b"\x00\x00" * 24000 * 2  # 2 s of silence after speech so VAD closes the turn
         chunk = 24000 * 2 // 10             # 100 ms
         out_pcm = bytearray(); first_delta = None; sent_end = None; events = []; transcripts = {}
-        usage = None; cancelled_at = None; speech_started_at = None; barge_sent = None
+        usage = {}; cancelled_at = None; speech_started_at = None; barge_sent = None
 
         async def sender():
             nonlocal sent_end
@@ -73,7 +86,7 @@ async def session(tag, audio_path, barge_after=None, vad="server_vad", lang=None
                     out_pcm += base64.b64decode(msg["delta"])
                 elif t == "input_audio_buffer.speech_started" and barge_sent and speech_started_at is None:
                     speech_started_at = time.time()
-                elif t in ("response.cancelled",) or (t == "response.done" and msg.get("response", {}).get("status") == "cancelled"):
+                elif t == "response.cancelled":
                     cancelled_at = cancelled_at or time.time()
                 elif t == "conversation.item.input_audio_transcription.completed":
                     transcripts.setdefault("user", []).append(msg.get("transcript", ""))
@@ -81,12 +94,13 @@ async def session(tag, audio_path, barge_after=None, vad="server_vad", lang=None
                     transcripts.setdefault("assistant", []).append(msg.get("transcript", ""))
                 elif t == "response.done":
                     r = msg.get("response", {})
-                    usage = r.get("usage")
-                    if not barge_after or r.get("status") == "cancelled" or len(transcripts.get("assistant", [])) >= 2:
-                        if barge_after and r.get("status") != "cancelled":
-                            continue
-                        if not barge_after or cancelled_at:
-                            await asyncio.sleep(0.5); break
+                    add_usage(usage, r.get("usage") or {})
+                    if r.get("status") == "cancelled":
+                        cancelled_at = cancelled_at or time.time()
+                    elif not barge_after or cancelled_at:
+                        # normal turn finished, or the post-interruption response finished
+                        await asyncio.sleep(0.5)
+                        break
                 elif t == "error":
                     res.setdefault("errors", []).append(msg.get("error", {}).get("message", "")[:160])
         except asyncio.TimeoutError:
