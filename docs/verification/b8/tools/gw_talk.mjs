@@ -124,7 +124,7 @@ async function runVariant(gw, v) {
         if (barge && firstAudio !== null && !bargeSent && now() - firstAudio > 1500) {
           bargeSent = true; bargeAt = now(); audioDone = null;   // an audioDone seen before the interruption belongs to the original response
           void gw.rpc("talk.session.cancelOutput", { sessionId: sid, reason: "b81-barge" }, 10000).then(() => { cancelAt = now(); }).catch((e) => (rec.cancel_error = String(e.message).slice(0, 120)));
-          { const ip = await tts(INTERRUPT); interruptP = send(ip, null).catch((e) => { rec.interrupt_send_error = String(e.message || e).slice(0, 120); }); }
+          { const ip = await tts(INTERRUPT); interruptP = send(ip, null).then(async () => { for (let o = 0; o < 16; o++) { await gw.rpc("talk.session.appendAudio", { sessionId: sid, audioBase64: silence.subarray(0, 4800).toString("base64") }, 10000); await sleep(100); } }).catch((e) => { rec.interrupt_send_error = String(e.message || e).slice(0, 120); }); }
         }
         // a barge-in turn is only complete once the interruption was sent and answered; before that audioDone is the ORIGINAL response ending
         if (audioDone && now() - audioDone > 800 && (!barge || (bargeSent && audioDone > bargeAt))) break;
