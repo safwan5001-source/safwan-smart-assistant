@@ -7,7 +7,7 @@ import {
 
 // B8-3: the whole call, driven with fakes (RTCPeerConnection, microphone, the provider's data channel, the BFF, the clock).
 const SECRET = "ek_SECRET_0123456789abcdefghijklmnop";
-const START: CallStart = { sessionId: "call_0123456789abcdef", clientSecret: SECRET, model: "gpt-realtime-2.1", voice: "cedar", maxDurationSec: 120 };
+const START: CallStart = { sessionId: "call_0123456789abcdef", clientSecret: SECRET, offerUrl: REALTIME_CALLS_URL, model: "gpt-realtime-2.1", voice: "cedar", maxDurationSec: 120 };
 const tick = () => new Promise<void>((r) => setTimeout(r, 0));
 
 class FakeDc implements DataChannelLike {
@@ -408,7 +408,7 @@ describe("B8-3 call: the BFF client", () => {
     expect(await api.tool({ sessionId: "s1", callId: "c1", args: { question: "x" } })).toBe("نتيجة");
     await api.end("s1", { keepalive: true });
     expect(calls.map((c) => c.url)).toEqual(["/api/basht/voice-call/start", "/api/basht/voice-call/tool", "/api/basht/voice-call/end"]);
-    expect(JSON.parse(calls[0].init.body as string)).toEqual({ language: "ar" });
+    expect(JSON.parse(calls[0].init.body as string)).toEqual({});
     expect(JSON.parse(calls[1].init.body as string)).toEqual({ sessionId: "s1", callId: "c1", name: CONSULT_TOOL, args: { question: "x" } });
     expect(calls[2].init.keepalive).toBe(true);
     for (const c of calls) expect(c.init).toMatchObject({ method: "POST", credentials: "same-origin", cache: "no-store" });
@@ -440,6 +440,22 @@ describe("B8-3 call: the provider exchange", () => {
     expect(new URL(String(url)).origin).toBe("https://api.openai.com");
     expect(init).toMatchObject({ method: "POST", body: "v=0 offer", credentials: "omit", cache: "no-store", referrerPolicy: "no-referrer" });
     expect(init!.headers).toEqual({ Authorization: `Bearer ${SECRET}`, "Content-Type": "application/sdp" });
+  });
+  it("uses the engine's offer URL and the one allowed provider header; a foreign URL is refused before ANY request, the secret never leaves", async () => {
+    const f = vi.fn(async (_u: unknown, _i?: RequestInit) => new Response("v=0\r\nanswer", { status: 201 }));
+    const base = { model: "gpt-realtime-2.1", secret: SECRET, sdp: "v=0 offer", signal: new AbortController().signal };
+    await exchangeSdpWithProvider({ ...base, offerUrl: "https://api.openai.com/v1/realtime/calls", offerHeaders: { "OpenAI-Beta": "realtime=v1", Authorization: "Bearer x", "X-Other": "y" } }, f as unknown as typeof fetch);
+    expect(f.mock.calls[0][1]!.headers).toEqual({ "OpenAI-Beta": "realtime=v1", Authorization: `Bearer ${SECRET}`, "Content-Type": "application/sdp" });
+    for (const bad of ["http://api.openai.com/x", "https://evil.example/v1/realtime/calls", "https://api.openai.com.evil.example/x", "https://u:p@api.openai.com/x", "https://api.openai.com:444/x", "not a url", ""]) {
+      const g = vi.fn();
+      expect(await exchangeSdpWithProvider({ ...base, offerUrl: bad }, g as unknown as typeof fetch).catch((e: CallError) => e.code)).toBe("provider_rejected");
+      expect(g).not.toHaveBeenCalled();
+    }
+  });
+  it("the controller hands the engine's offer URL and headers to the exchange", async () => {
+    const r = rig({}, { ...START, offerHeaders: { "OpenAI-Beta": "realtime=v1" } });
+    await r.live();
+    expect(vi.mocked(r.deps.exchangeSdp).mock.calls[0][0]).toMatchObject({ offerUrl: REALTIME_CALLS_URL, offerHeaders: { "OpenAI-Beta": "realtime=v1" } });
   });
   it("a refusal, a network error or a non-SDP answer is provider_rejected, and the provider's text is never read", async () => {
     const body = new Response("provider says: " + SECRET, { status: 401 });

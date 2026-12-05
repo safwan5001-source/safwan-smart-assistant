@@ -25,6 +25,14 @@ export const VOICE_CALL_CODES: Record<string, number> = { voice_call_unavailable
 export const TOOL_NAME = "openclaw_agent_consult";
 const ID = /^[A-Za-z0-9_-]{1,100}$/;
 const SECRET = /^[\x21-\x7e]{16,4096}$/;
+/** https on the provider's own host only (the secret is sent there by the browser): the same rule as the API and the page. */
+const offerUrlOf = (v: unknown): string | null => {
+  if (typeof v !== "string" || v.length > 300 || !/^[\x21-\x7e]+$/.test(v)) return null;
+  try {
+    const u = new URL(v);
+    return u.protocol === "https:" && u.hostname === "api.openai.com" && !u.username && !u.password && !u.port && !u.hash ? v : null;
+  } catch { return null; }
+};
 const MODEL = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,63}$/;
 const VOICE = /^[a-z][a-z0-9_-]{0,31}$/;
 const MAX_ARGS_BYTES = 16 * 1024;
@@ -46,13 +54,17 @@ type ReadJson = (req: Request) => Promise<Record<string, unknown> | undefined>;
 export function startView(j: unknown): Record<string, unknown> | null {
   const o = (j && typeof j === "object" && !Array.isArray(j) ? j : null) as Record<string, unknown> | null;
   if (!o) return null;
-  const { sessionId, clientSecret, model, voice, maxDurationSec, expiresAt } = o;
+  const { sessionId, clientSecret, model, voice, maxDurationSec, expiresAt, offerHeaders } = o;
+  const offerUrl = offerUrlOf(o.offerUrl);
+  if (!offerUrl) return null;
   if (typeof sessionId !== "string" || !ID.test(sessionId) || typeof clientSecret !== "string" || !SECRET.test(clientSecret)) return null;
   if (typeof model !== "string" || !MODEL.test(model) || typeof voice !== "string" || !VOICE.test(voice)) return null;
   if (typeof maxDurationSec !== "number" || !Number.isSafeInteger(maxDurationSec) || maxDurationSec < 10 || maxDurationSec > MAX_DURATION_SEC) return null;
   const exp = typeof expiresAt === "number" && Number.isFinite(expiresAt) && expiresAt > 0 && expiresAt < 1e14 ? expiresAt
     : typeof expiresAt === "string" && expiresAt.length <= 40 && /^[0-9TZ:+.\- ]+$/.test(expiresAt) ? expiresAt : undefined;
-  return { sessionId, clientSecret, model, voice, maxDurationSec, ...(exp !== undefined ? { expiresAt: exp } : {}) };
+  const oh = offerHeaders && typeof offerHeaders === "object" && !Array.isArray(offerHeaders) ? Object.entries(offerHeaders as Record<string, unknown>)
+    .filter(([k, v]) => k.toLowerCase() === "openai-beta" && typeof v === "string" && /^[\x20-\x7e]{1,200}$/.test(v)) : [];
+  return { sessionId, clientSecret, offerUrl, ...(oh.length ? { offerHeaders: Object.fromEntries(oh) } : {}), model, voice, maxDurationSec, ...(exp !== undefined ? { expiresAt: exp } : {}) };
 }
 
 /** Returns a Response for a voice-call route, or null when `route` is not one. */
@@ -76,8 +88,8 @@ export async function handleBashtVoiceCall(req: Request, route: string, ctx: { d
 
   const data = await ctx.readJson(req);
   if (sub === "start") {
-    const language = typeof data?.language === "string" && /^[a-z]{2}$/.test(data.language) ? data.language : undefined;
-    const r = await relay("/internal/v1/basht/voice-call/start", language ? { language } : {}, 35_000);
+    // nothing from the browser is forwarded: the engine fixes the model, the voice, the language and the limits
+    const r = await relay("/internal/v1/basht/voice-call/start", {}, 35_000);
     if (r.fail) return r.fail;
     const view = startView(r.ok);
     return view ? json(view) : callErr("unavailable", undefined, 502);

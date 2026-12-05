@@ -16,7 +16,8 @@ const authed = { headers: { ...same, cookie: `${BASHT_COOKIE}=${issueCookieValue
 const ok = (status: number, body: unknown) => ({ kind: "ok" as const, status, json: body });
 const SECRET = "ek_SECRET_0123456789abcdefghijklmnop";
 const SID = "call_0123456789abcdef";
-const START = { sessionId: SID, clientSecret: SECRET, expiresAt: 1_780_000_000, model: "gpt-realtime-2.1", voice: "cedar", maxDurationSec: 600 };
+const OFFER = "https://api.openai.com/v1/realtime/calls";
+const START = { sessionId: SID, clientSecret: SECRET, offerUrl: OFFER, expiresAt: 1_780_000_000, model: "gpt-realtime-2.1", voice: "cedar", maxDurationSec: 600 };
 const TOOL = { sessionId: SID, callId: "call_abc-1", name: TOOL_NAME, args: { question: "كم فاتورة اليوم؟" } };
 
 const req = (method: string, path: string, init: { headers?: Record<string, string>; body?: unknown } = {}) =>
@@ -45,18 +46,23 @@ describe("B8-3 BFF: the door", () => {
     const c = backend.mock.calls[0][0];
     expect(c.path).toBe("/internal/v1/basht/voice-call/start");
     expect(c.method).toBe("POST");
-    expect(c.body).toEqual({ language: "ar" }); // the browser cannot choose the model, the voice or any limit
+    expect(c.body).toEqual({}); // the browser chooses nothing: not the model, the voice, the language or any limit (the engine refuses any field)
   });
 
   it("start: a malformed API answer is refused whole and never echoed", async () => {
     for (const bad of [{ ...START, clientSecret: "has space 0123456789" }, { ...START, clientSecret: "short" }, { ...START, sessionId: "../x" }, { ...START, maxDurationSec: 99999 },
-      { ...START, model: "a b" }, { ...START, voice: "" }, null, [], "x", {}]) {
+      { ...START, model: "a b" }, { ...START, voice: "" }, null, [], "x", {},
+      ...["http://api.openai.com/x", "https://evil.example/x", "https://api.openai.com.evil.example/x", "https://u:p@api.openai.com/x", "https://api.openai.com:8443/x", "javascript:alert(1)", 7, ""]
+        .map((offerUrl) => ({ ...START, offerUrl })), { sessionId: SID, clientSecret: SECRET, model: "gpt-realtime-2.1", voice: "cedar", maxDurationSec: 600 }]) {
       resetBashtLimits(); backend.mockResolvedValueOnce(ok(200, bad));
       const r = await post("start", {});
       expect(r.status).toBe(502);
       expect(await r.text()).not.toContain("ek_");
     }
     expect(startView(START)).toEqual(START);
+    // the one provider header the engine may ask for passes; anything else it lists does not
+    expect(startView({ ...START, offerHeaders: { "OpenAI-Beta": "realtime=v1", Authorization: "Bearer sk-x", "OpenAI-Organization": "org" } })).toEqual({ ...START, offerHeaders: { "OpenAI-Beta": "realtime=v1" } });
+    expect(startView({ ...START, offerHeaders: { "openai-beta": "a\nb" } })).toEqual(START);
   });
 
   it("start: honest refusals map to fixed codes with an allowlisted reason", async () => {

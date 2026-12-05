@@ -74,7 +74,15 @@ export const callFailure = (code: string, reason?: string): CallFailure => ({
 });
 
 // ── the app's own door (BFF) ─────────────────────────────────────────────────────────────────────────────────────────────────────
-export type CallStart = { sessionId: string; clientSecret: string; model: string; voice: string; maxDurationSec: number; expiresAt?: number | string };
+export type CallStart = { sessionId: string; clientSecret: string; offerUrl: string; offerHeaders?: Record<string, string>; model: string; voice: string; maxDurationSec: number; expiresAt?: number | string };
+/** The one place the SDP offer (and so the ephemeral secret) may go: https on the provider's own host. Anything else is refused (null). */
+export function safeOfferUrl(v: unknown): URL | null {
+  if (typeof v !== "string" || v.length > 300) return null;
+  try {
+    const u = new URL(v);
+    return u.protocol === "https:" && u.hostname === "api.openai.com" && !u.username && !u.password && !u.port && !u.hash ? u : null;
+  } catch { return null; }
+}
 export class CallError extends Error {
   constructor(public code: string, public reason?: string) { super(code); this.name = "CallError"; }
 }
@@ -94,7 +102,7 @@ export function createVoiceCallApi(fetchImpl: Fetch = (...a) => fetch(...a)) {
     return j as T;
   };
   return {
-    start: () => post<CallStart>("start", { language: "ar" }),
+    start: () => post<CallStart>("start", {}), // nothing about the call is the page's to choose: the engine fixes model, voice, language and limits
     /** The provider's consult question -> the real agent's answer text (what the provider then speaks). */
     tool: async (a: { sessionId: string; callId: string; args: Record<string, unknown> }, signal?: AbortSignal): Promise<string> => {
       const r = await post<{ result?: unknown }>("tool", { sessionId: a.sessionId, callId: a.callId, name: CONSULT_TOOL, args: a.args }, { signal });
@@ -133,7 +141,7 @@ export type CallDeps = {
   getMic: () => Promise<StreamLike>;
   createPc: () => PcLike;
   /** POST the offer SDP with the secret; resolves with the answer SDP. Must reject with a CallError. */
-  exchangeSdp: (a: { model: string; secret: string; sdp: string; signal: AbortSignal }) => Promise<string>;
+  exchangeSdp: (a: { model: string; secret: string; sdp: string; signal: AbortSignal; offerUrl?: string; offerHeaders?: Record<string, string> }) => Promise<string>;
   /** Plays the provider's audio; resolves false when the browser blocked it (autoplay). */
   playAudio: (stream: StreamLike | null) => Promise<boolean>;
   stopAudio: () => void;
@@ -310,10 +318,12 @@ export function createVoiceCall(deps: CallDeps) {
       // 2) the engine issues the one-shot secret
       let secret = "";
       let model = "";
+      let offerUrl: string | undefined;
+      let offerHeaders: Record<string, string> | undefined;
       let maxMs = 0;
       try {
         const s = await deps.api.start();
-        secret = s.clientSecret; model = s.model; sessionId = s.sessionId; maxMs = s.maxDurationSec * 1000;
+        secret = s.clientSecret; model = s.model; sessionId = s.sessionId; maxMs = s.maxDurationSec * 1000; offerUrl = s.offerUrl; offerHeaders = s.offerHeaders;
       } catch (e) {
         over = true; cleanup();
         const ce = e instanceof CallError ? e : new CallError("unavailable");
@@ -348,7 +358,7 @@ export function createVoiceCall(deps: CallDeps) {
         });
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
-        const answer = await deps.exchangeSdp({ model, secret, sdp: offer.sdp ?? "", signal: startAbort.signal });
+        const answer = await deps.exchangeSdp({ model, secret, sdp: offer.sdp ?? "", signal: startAbort.signal, offerUrl, offerHeaders });
         secret = ""; // used once; gone
         if (over) return;
         await pc.setRemoteDescription({ type: "answer", sdp: answer });
@@ -389,12 +399,18 @@ export type VoiceCall = ReturnType<typeof createVoiceCall>;
 
 // ── the real browser ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
 /** The OpenAI Realtime SDP exchange: the ephemeral secret goes in ONE Authorization header, to this one host, once. */
-export async function exchangeSdpWithProvider(a: { model: string; secret: string; sdp: string; signal: AbortSignal }, fetchImpl: Fetch = (...x) => fetch(...x)): Promise<string> {
+export async function exchangeSdpWithProvider(a: { model: string; secret: string; sdp: string; signal: AbortSignal; offerUrl?: string; offerHeaders?: Record<string, string> }, fetchImpl: Fetch = (...x) => fetch(...x)): Promise<string> {
+  // the engine names the URL; this page still sends the secret ONLY to the provider's own host (a foreign URL is refused before any request)
+  const url = a.offerUrl === undefined ? safeOfferUrl(REALTIME_CALLS_URL) : safeOfferUrl(a.offerUrl);
+  if (!url) throw new CallError("provider_rejected");
+  url.searchParams.set("model", a.model);
+  const extra: Record<string, string> = {};
+  for (const [k, v] of Object.entries(a.offerHeaders ?? {})) if (k.toLowerCase() === "openai-beta" && typeof v === "string" && /^[\x20-\x7e]{1,200}$/.test(v)) extra[k] = v;
   let res: Response;
   try {
-    res = await fetchImpl(`${REALTIME_CALLS_URL}?model=${encodeURIComponent(a.model)}`, {
+    res = await fetchImpl(url.href, {
       method: "POST", body: a.sdp, signal: a.signal, credentials: "omit", cache: "no-store", referrerPolicy: "no-referrer",
-      headers: { Authorization: `Bearer ${a.secret}`, "Content-Type": "application/sdp" },
+      headers: { ...extra, Authorization: `Bearer ${a.secret}`, "Content-Type": "application/sdp" },
     });
   } catch { throw new CallError("provider_rejected"); }
   if (!res.ok) { await res.body?.cancel().catch(() => {}); throw new CallError("provider_rejected"); } // the provider's text is never read
