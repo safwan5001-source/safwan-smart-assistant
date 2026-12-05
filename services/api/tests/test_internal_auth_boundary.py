@@ -123,6 +123,11 @@ SIGNED_ROUTES = {
     ("POST", "/internal/v1/basht/files/delete"),
     ("POST", "/internal/v1/basht/files/cancel"),
     ("GET", "/internal/v1/basht/files/{file_id}"),
+    # B8-3 native realtime voice call (tests/test_basht_voice_call.py): same signature; 404 unless BASHT_VOICE_CALL=on; the ephemeral secret
+    # is only in the start answer and never logged or audited
+    ("POST", "/internal/v1/basht/voice-call/start"),
+    ("POST", "/internal/v1/basht/voice-call/tool"),
+    ("POST", "/internal/v1/basht/voice-call/end"),
     # A1 one owner session (tests/test_owner_auth.py): same signature; owner code / session secret / passkey proofs in the body
     ("POST", "/internal/v1/auth/config"),
     ("POST", "/internal/v1/auth/login/code"),

@@ -1,0 +1,338 @@
+"""B8-3: the realtime voice call's signed door to the engine (app/basht_voice_call.py), behind BASHT_VOICE_CALL.
+
+The engine is faked at the one network seam (app.basht_chat.urlopen). Covered: off = nothing changes; the capability; signing; payload caps;
+rate limits; honest error mapping; and above all that the ephemeral client secret is in the start answer and NOWHERE else."""
+import hashlib
+import hmac
+import io
+import json
+import logging
+from urllib.error import HTTPError, URLError
+
+import pytest
+
+from app import basht_chat as bc
+from app import basht_voice_call as vc
+from app.audit import audit_log
+from tests.test_basht_voice_status import URL, call, client, env  # noqa: F401  (shared fixtures: signed calls)
+
+SIGNING = "bridge-signing-secret-0123456789abcdef-0123456789"
+SECRET = "ek_SECRET_0123456789abcdefghijklmnop"   # the ephemeral client secret (a test value)
+SID = "call_0123456789abcdef"
+START_OK = {"sessionId": SID, "clientSecret": SECRET, "expiresAt": 1_780_000_000, "model": "gpt-realtime-2.1", "voice": "cedar", "maxDurationSec": 600}
+STATUS_ON = {"ok": True, "features": ["voice.speak.v2", "voice.call.v1"], "voice": {"speak": "ready"}}
+P = "/internal/v1/basht/voice-call"
+
+
+class _Res(io.BytesIO):
+    def __init__(self, data: bytes):
+        super().__init__(data)
+        self.headers = {"Content-Type": "application/json"}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+@pytest.fixture(autouse=True)
+def _reset(monkeypatch, env):
+    vc.reset_limits()
+    monkeypatch.setenv("BASHT_BRIDGE_SIGNING_SECRET", SIGNING)
+
+
+@pytest.fixture
+def on(monkeypatch):
+    monkeypatch.setenv("BASHT_VOICE_CALL", "on")
+
+
+@pytest.fixture
+def eng(monkeypatch):
+    """The faked engine: records every request (path, method, headers, body) and answers from `replies` (a value or an exception)."""
+    class E:
+        calls: list[dict] = []
+        replies: dict = {"/status": STATUS_ON, vc.PATH_START: START_OK, vc.PATH_TOOL: {"result": "الجواب"}, vc.PATH_END: {"ok": True}}
+
+    E.calls, E.replies = [], dict(E.replies)
+
+    def fake(req, timeout):
+        path = req.full_url.removeprefix(URL + "/app/v1")
+        E.calls.append({"path": path, "method": req.get_method(), "timeout": timeout, "headers": {k.lower(): v for k, v in req.header_items()},
+                        "body": req.data, "target": req.selector})
+        r = E.replies[path]
+        if isinstance(r, Exception):
+            raise r
+        return _Res(json.dumps(r).encode())
+
+    monkeypatch.setattr(bc, "urlopen", fake)
+    return E
+
+
+def _err(code, **body):
+    return HTTPError(URL, code, "x", {}, io.BytesIO(json.dumps({"ok": False, **body}).encode()))
+
+
+def post(client, route, body):
+    return call(client, "POST", f"{P}/{route}", body)
+
+
+def engine_calls(eng, path):
+    return [c for c in eng.calls if c["path"] == path]
+
+
+# ── OFF: nothing changes ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+@pytest.mark.parametrize("route,body", [("start", {}), ("tool", {"sessionId": SID, "callId": "c1", "name": vc.TOOL_NAME, "args": {}}), ("end", {"sessionId": SID})])
+def test_flag_off_every_route_is_404_and_the_engine_is_never_called(client, eng, route, body):
+    r = post(client, route, body)
+    assert r.status_code == 404 and r.json()["detail"] == {"code": "voice_call_unavailable"}
+    assert eng.calls == []
+
+
+@pytest.mark.parametrize("value", ["", "1", "true", "ON", "yes", "off"])
+def test_only_the_exact_value_on_turns_the_flag_on(client, eng, monkeypatch, value):
+    monkeypatch.setenv("BASHT_VOICE_CALL", value)
+    assert post(client, "start", {}).status_code == 404
+
+
+def test_unsigned_calls_are_401_with_the_flag_on_or_off(client, eng, monkeypatch):
+    assert client.post(f"{P}/start", json={}).status_code == 401
+    monkeypatch.setenv("BASHT_VOICE_CALL", "on")
+    assert client.post(f"{P}/start", json={}).status_code == 401 and client.post(f"{P}/tool", json={}).status_code == 401
+    assert eng.calls == []
+
+
+def test_engine_status_is_byte_identical_with_the_flag_off_whatever_the_engine_advertises(client, eng, monkeypatch):
+    plain = {"ok": True, "features": ["voice.speak.v2", "signing.v1"], "link": {"state": "up"}, "voice": {"speak": "ready"}}
+    eng.replies["/status"] = plain
+    base = call(client, "GET", "/internal/v1/basht/engine-status").json()
+    bc.reset_limits()
+    eng.replies["/status"] = {**plain, "features": plain["features"] + ["voice.call.v1"], "voiceCall": {"enabled": True}}
+    off = call(client, "GET", "/internal/v1/basht/engine-status").json()
+    assert off == base and "capabilities" not in off and "voice.call.v1" not in off["features"] and "voiceCall" not in off
+
+
+# ── the capability ───────────────────────────────────────────────────────────────────────────────────────────────────────────────
+def test_capability_true_only_with_flag_and_engine_feature(client, eng, on):
+    j = call(client, "GET", "/internal/v1/basht/engine-status").json()
+    assert j["capabilities"] == {"voice_call": True} and "voice.call.v1" in j["features"]
+    bc.reset_limits()
+    eng.replies["/status"] = {"ok": True, "features": ["voice.speak.v2"], "voice": {"speak": "ready"}}  # the engine's own flag is off
+    j = call(client, "GET", "/internal/v1/basht/engine-status").json()
+    assert j["capabilities"] == {"voice_call": False} and "voice.call.v1" not in j["features"]
+
+
+def test_capability_is_independent_of_the_threads_flag_and_adds_to_it(client, eng, on, monkeypatch):
+    j = call(client, "GET", "/internal/v1/basht/engine-status").json()
+    assert set(j["capabilities"]) == {"voice_call"}  # BASHT_THREADS is off: no B6/B7 capability keys appear
+    bc.reset_limits()
+    monkeypatch.setenv("BASHT_THREADS", "on")
+    j = call(client, "GET", "/internal/v1/basht/engine-status").json()
+    assert j["capabilities"]["voice_call"] is True and "search_v2" in j["capabilities"]
+
+
+# ── start ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+def test_start_returns_the_fixed_shape_once_and_signs_the_engine_call(client, eng, on):
+    r = post(client, "start", {})
+    assert r.status_code == 200
+    assert r.json() == START_OK
+    assert r.headers["cache-control"] == "no-store"
+    (c,) = engine_calls(eng, vc.PATH_START)
+    assert c["method"] == "POST" and c["body"] == b"{}" and c["headers"]["authorization"] == "Bearer app-token-0123456789abcdef0123456789abcd"
+    # the bridge signature (basht-bridge-v1) over the exact body and target
+    sha = hashlib.sha256(c["body"]).hexdigest()
+    canon = "\n".join(["basht-bridge-v1", "POST", c["target"], c["headers"]["x-basht-timestamp"], c["headers"]["x-basht-nonce"], sha]).encode()
+    assert c["headers"]["x-basht-content-sha256"] == sha
+    assert c["headers"]["x-basht-signature"] == "v1=" + hmac.new(SIGNING.encode(), canon, hashlib.sha256).hexdigest()
+    assert SIGNING not in json.dumps(r.json())
+
+
+def test_start_passes_only_a_valid_language_hint(client, eng, on):
+    assert post(client, "start", {"language": "ar"}).status_code == 200
+    assert json.loads(engine_calls(eng, vc.PATH_START)[0]["body"]) == {"language": "ar"}
+    assert post(client, "start", {"language": "arabic; drop table"}).status_code == 422
+
+
+def test_the_secret_is_never_logged_audited_or_echoed(client, eng, on, caplog):
+    caplog.set_level(logging.DEBUG)
+    r = post(client, "start", {})
+    assert r.json()["clientSecret"] == SECRET
+    assert SECRET not in json.dumps(audit_log.recent(50)) and SECRET not in caplog.text
+    # not even its length, and nothing of the session id
+    ev = audit_log.recent(1)[0]
+    assert ev["event"] == "basht.voice_call_start" and ev["status"] == "ok" and set(ev) <= {"id", "ts", "event", "status", "ms", "max_s"}
+    # a malformed start answer is refused whole: neither the secret nor the garbage comes back
+    for bad in ({**START_OK, "clientSecret": "has space in it 012345"}, {**START_OK, "clientSecret": "short"}, {**START_OK, "sessionId": "../etc"},
+                {**START_OK, "model": "gpt realtime"}, {**START_OK, "maxDurationSec": 0}, {**START_OK, "maxDurationSec": True}, {**START_OK, "voice": ""},
+                {k: v for k, v in START_OK.items() if k != "clientSecret"}, ["x"]):
+        vc.reset_limits()
+        eng.replies[vc.PATH_START] = bad
+        r = post(client, "start", {})
+        assert r.status_code == 502 and r.json()["detail"] == {"code": "basht_unavailable"} and "ek_" not in r.text
+    assert SECRET not in json.dumps(audit_log.recent(50)) and SECRET not in caplog.text
+
+
+def test_extra_engine_fields_never_pass_through(client, eng, on):
+    eng.replies[vc.PATH_START] = {**START_OK, "providerKey": "sk-LEAK", "internalUrl": "http://10.0.0.5", "debug": {"x": 1}}
+    r = post(client, "start", {})
+    assert r.status_code == 200 and r.json() == START_OK and "sk-LEAK" not in r.text and "10.0.0.5" not in r.text
+
+
+def test_start_needs_the_engine_to_advertise_the_call_before_any_start_request(client, eng, on):
+    eng.replies["/status"] = {"ok": True, "features": ["voice.speak.v2"]}
+    r = post(client, "start", {})
+    assert r.status_code == 400 and r.json()["detail"] == {"code": "voice_call_unavailable", "reason": "disabled"}
+    assert engine_calls(eng, vc.PATH_START) == []
+    assert audit_log.recent(1)[0]["status"] == "voice_call_unavailable"
+
+
+def test_start_with_an_unreadable_engine_status_is_unavailable(client, eng, on):
+    eng.replies["/status"] = URLError("down")
+    r = post(client, "start", {})
+    assert r.status_code == 502 and r.json()["detail"] == {"code": "basht_unavailable"} and engine_calls(eng, vc.PATH_START) == []
+
+
+@pytest.mark.parametrize("reply,status,detail", [
+    (_err(503, error="voice_call_unavailable", reason="provider_error"), 400, {"code": "voice_call_unavailable", "reason": "provider_error"}),
+    (_err(503, error="disabled"), 400, {"code": "voice_call_unavailable", "reason": "disabled"}),
+    (HTTPError(URL, 404, "x", {}, io.BytesIO(b"<html>")), 400, {"code": "voice_call_unavailable", "reason": "unconfigured"}),
+    (_err(404, error="not_found"), 400, {"code": "voice_call_unavailable", "reason": "unconfigured"}),
+    (_err(409, error="busy"), 409, {"code": "busy", "reason": "busy"}),
+    (_err(429, error="rate_limited", reason="daily_limit"), 429, {"code": "rate_limited", "reason": "daily_limit"}),
+    (_err(409, error="limit_reached", reason="budget"), 409, {"code": "limit_reached", "reason": "budget"}),
+    (_err(502, error="engine_unavailable", reason="link_down"), 502, {"code": "basht_unavailable", "reason": "link_down"}),
+    (_err(500, error="boom", message="provider key sk-secret rejected"), 502, {"code": "basht_unavailable"}),
+    (HTTPError(URL, 401, "x", {}, io.BytesIO(b"")), 502, {"code": "basht_unavailable"}),
+    (URLError("down"), 502, {"code": "basht_unavailable"}),
+    (TimeoutError(), 502, {"code": "basht_unavailable"}),
+])
+def test_start_refusals_are_mapped_to_honest_fixed_answers(client, eng, on, reply, status, detail):
+    eng.replies[vc.PATH_START] = reply
+    r = post(client, "start", {})
+    assert r.status_code == status and r.json()["detail"] == detail and "sk-secret" not in r.text
+
+
+@pytest.mark.parametrize("reason", ["/etc/passwd", "provider said sk-abc", "", None, 7, ["busy"], "BUSY", "busy "])
+def test_reasons_outside_the_allowlist_are_dropped(client, eng, on, reason):
+    eng.replies[vc.PATH_START] = _err(503, error="voice_call_unavailable", reason=reason)
+    r = post(client, "start", {})
+    assert r.json()["detail"] == {"code": "voice_call_unavailable", "reason": "disabled"}  # the fixed default, never the engine's text
+
+
+def test_an_oversized_engine_answer_is_refused(client, eng, on):
+    eng.replies[vc.PATH_START] = {**START_OK, "pad": "x" * (vc.MAX_RESPONSE_BYTES + 10)}
+    r = post(client, "start", {})
+    assert r.status_code == 502 and "ek_" not in r.text
+
+
+def test_start_rate_limits_per_minute_and_per_hour(client, eng, on, monkeypatch):
+    for _ in range(vc.START_PER_MINUTE):
+        assert post(client, "start", {}).status_code == 200
+    r = post(client, "start", {})
+    assert r.status_code == 429 and r.json()["detail"]["code"] == "rate_limited"
+    assert len(engine_calls(eng, vc.PATH_START)) == vc.START_PER_MINUTE  # the refused one never reached the engine
+    assert audit_log.recent(1)[0]["status"] == "rate_limited"
+    vc.reset_limits()
+    monkeypatch.setattr(vc, "START_PER_HOUR", 2)
+    assert [post(client, "start", {}).status_code for _ in range(3)] == [200, 200, 429]
+
+
+def test_unconfigured_engine_is_503_not_an_attempt(client, eng, on, monkeypatch):
+    monkeypatch.delenv("BASHT_CORE_URL")
+    r = post(client, "start", {})
+    assert r.status_code == 503 and r.json()["detail"] == {"code": "basht_unconfigured"} and eng.calls == []
+
+
+# ── tool ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+TOOL = {"sessionId": SID, "callId": "call_abc-1", "name": vc.TOOL_NAME, "args": {"question": "كم عدد فواتير اليوم؟"}}
+
+
+def test_tool_forwards_the_consult_and_returns_the_text(client, eng, on):
+    eng.replies[vc.PATH_TOOL] = {"result": "٣ فواتير", "extra": "x"}
+    r = post(client, "tool", TOOL)
+    assert r.status_code == 200 and r.json() == {"result": "٣ فواتير"}
+    (c,) = engine_calls(eng, vc.PATH_TOOL)
+    assert json.loads(c["body"]) == TOOL and c["timeout"] == vc.TOOL_TIMEOUT and c["headers"]["x-basht-signature"].startswith("v1=")
+    ev = audit_log.recent(1)[0]
+    assert ev["event"] == "basht.voice_call_tool" and ev["status"] == "ok" and ev["chars"] == len("٣ فواتير") and "bytes" in ev and "ms" in ev
+    blob = json.dumps(audit_log.recent(50), ensure_ascii=False)  # lengths and durations only: no question, no answer, no ids
+    assert "فواتير" not in blob and SID not in blob and "call_abc" not in blob
+
+
+@pytest.mark.parametrize("name", ["exec", "openclaw_agent_control", "", "OPENCLAW_AGENT_CONSULT", "openclaw_agent_consult "])
+def test_only_the_consult_tool_is_ever_forwarded(client, eng, on, name):
+    r = post(client, "tool", {**TOOL, "name": name})
+    assert r.status_code == 400 and engine_calls(eng, vc.PATH_TOOL) == []
+
+
+@pytest.mark.parametrize("bad", [{"sessionId": ""}, {"sessionId": "../x"}, {"sessionId": "a" * 101}, {"callId": ""}, {"callId": "a b"}, {"args": "text"}, {"args": [1]}])
+def test_tool_ids_and_args_are_validated(client, eng, on, bad):
+    assert post(client, "tool", {**TOOL, **bad}).status_code == 422 and engine_calls(eng, vc.PATH_TOOL) == []
+
+
+def test_oversized_args_are_refused_before_the_engine(client, eng, on):
+    r = post(client, "tool", {**TOOL, "args": {"question": "ا" * vc.MAX_ARGS_BYTES}})
+    assert r.status_code == 413 and engine_calls(eng, vc.PATH_TOOL) == []
+
+
+def test_a_huge_result_is_cut_and_a_non_text_result_is_refused(client, eng, on):
+    eng.replies[vc.PATH_TOOL] = {"result": "x" * (vc.MAX_RESULT_CHARS + 500)}
+    assert len(post(client, "tool", TOOL).json()["result"]) == vc.MAX_RESULT_CHARS
+    for bad in ({"result": {"a": 1}}, {"result": None}, {}, {"text": "x"}):
+        eng.replies[vc.PATH_TOOL] = bad
+        r = post(client, "tool", TOOL)
+        assert r.status_code == 502 and r.json()["detail"] == {"code": "basht_unavailable"}
+
+
+def test_tool_errors_are_mapped_and_a_gone_session_is_session_ended(client, eng, on):
+    for reply, status, detail in [
+        (_err(404, error="unknown_session"), 409, {"code": "session_ended", "reason": "session_unknown"}),
+        (_err(410, error="expired"), 409, {"code": "session_ended", "reason": "session_expired"}),
+        (_err(429, error="rate_limited"), 429, {"code": "rate_limited", "reason": "per_minute"}),
+        (_err(502, error="engine_unavailable", reason="tool_failed"), 502, {"code": "basht_unavailable", "reason": "tool_failed"}),
+        (URLError("down"), 502, {"code": "basht_unavailable"}),
+    ]:
+        vc.reset_limits()
+        eng.replies[vc.PATH_TOOL] = reply
+        r = post(client, "tool", TOOL)
+        assert (r.status_code, r.json()["detail"]) == (status, detail), reply
+
+
+def test_tool_rate_limit(client, eng, on):
+    for _ in range(vc.TOOL_PER_MINUTE):
+        assert post(client, "tool", TOOL).status_code == 200
+    assert post(client, "tool", TOOL).status_code == 429 and len(engine_calls(eng, vc.PATH_TOOL)) == vc.TOOL_PER_MINUTE
+
+
+# ── end ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+def test_end_frees_the_call_and_audits_a_duration_only(client, eng, on):
+    post(client, "start", {})
+    r = post(client, "end", {"sessionId": SID})
+    assert r.status_code == 200 and r.json() == {"ok": True}
+    (c,) = engine_calls(eng, vc.PATH_END)
+    assert json.loads(c["body"]) == {"sessionId": SID}
+    ev = audit_log.recent(1)[0]
+    assert ev["event"] == "basht.voice_call_end" and ev["status"] == "ok" and isinstance(ev["call_ms"], int)
+    assert SID not in json.dumps(audit_log.recent(50)) and SECRET not in json.dumps(audit_log.recent(50))
+
+
+def test_ending_an_already_ended_call_is_ok(client, eng, on):
+    eng.replies[vc.PATH_END] = _err(404, error="unknown_session")
+    assert post(client, "end", {"sessionId": SID}).json() == {"ok": True}
+    eng.replies[vc.PATH_END] = _err(502, error="engine_unavailable")
+    assert post(client, "end", {"sessionId": SID}).status_code == 502
+
+
+def test_end_validates_and_limits(client, eng, on):
+    assert post(client, "end", {"sessionId": "bad id"}).status_code == 422 and engine_calls(eng, vc.PATH_END) == []
+    for _ in range(vc.END_PER_MINUTE):
+        assert post(client, "end", {"sessionId": SID}).status_code == 200
+    assert post(client, "end", {"sessionId": SID}).status_code == 429
+
+
+def test_the_call_state_is_bounded(client, eng, on):
+    for i in range(80):
+        vc.reset_limits() if i % 4 == 0 else None
+        eng.replies[vc.PATH_START] = {**START_OK, "sessionId": f"call_{i:04d}"}
+        post(client, "start", {})
+    assert len(vc._calls) <= 51  # noqa: SLF001

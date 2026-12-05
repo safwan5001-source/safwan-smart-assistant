@@ -36,6 +36,9 @@ class Settings:
     # BASHT batch 7: documents and the file library (app/basht_files.py, migration 0009). ON only for the exact value "on", default OFF,
     # and only together with BASHT_THREADS (see `files_on`). Off: every /files route is 404 and table basht_files is never read or written.
     basht_files: bool = False
+    # BASHT batch 8 (B8-3): the native realtime voice call (app/basht_voice_call.py). ON only for the exact value "on", default OFF. Off: every
+    # /voice-call route is 404 right after the signature and the engine status is exactly what it was (no `voice_call` capability).
+    basht_voice_call: bool = False
 
     @property
     def files_on(self) -> bool:
@@ -80,4 +83,5 @@ def get_settings() -> Settings:
         basht_search_v2=os.environ.get("BASHT_SEARCH_V2") == "on",
         basht_sync=os.environ.get("BASHT_SYNC") == "on",
         basht_files=os.environ.get("BASHT_FILES") == "on",
+        basht_voice_call=os.environ.get("BASHT_VOICE_CALL") == "on",
     )

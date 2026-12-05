@@ -25,6 +25,7 @@ from .basht_media import router as basht_media_router
 from .basht_control import router as basht_control_router
 from .basht_threads import router as basht_threads_router
 from .basht_files import router as basht_files_router
+from .basht_voice_call import router as basht_voice_call_router
 from .auth.owner import router as owner_auth_router
 from . import hq as _hq
 from .hq import ingress as _hq_ingress
@@ -92,6 +93,7 @@ app.include_router(basht_media_router)
 app.include_router(basht_control_router)
 app.include_router(basht_threads_router)  # B4: 404 for every route unless BASHT_THREADS=on
 app.include_router(basht_files_router)  # B7: 404 for every route unless BASHT_FILES=on (and BASHT_THREADS=on)
+app.include_router(basht_voice_call_router)  # B8-3: 404 for every route unless BASHT_VOICE_CALL=on
 app.include_router(owner_auth_router)
 # BASHT HQ control plane (LOCAL PROTOTYPE, docs/hq/HQ-CONTROL-PLANE-COORDINATION.md): mounted only when HQ_CONTROL_PLANE_ENABLED is
 # set at startup; with the flag off (the default) the module is not even imported and the route table is exactly as before.
