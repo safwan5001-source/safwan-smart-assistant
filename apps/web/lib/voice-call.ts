@@ -354,15 +354,21 @@ export function createVoiceCall(deps: CallDeps) {
         const opened = new Promise<void>((resolve, reject) => {
           dc!.onopen = () => resolve();
           dc!.onerror = () => reject(new CallError("connection_lost"));
-          connectTimer = deps.setTimeout(() => reject(new CallError("connect_timeout")), CONNECT_TIMEOUT_MS);
         });
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
-        const answer = await deps.exchangeSdp({ model, secret, sdp: offer.sdp ?? "", signal: startAbort.signal, offerUrl, offerHeaders });
-        secret = ""; // used once; gone
-        if (over) return;
-        await pc.setRemoteDescription({ type: "answer", sdp: answer });
-        await opened;
+        // ONE deadline for the WHOLE connection (offer, the provider's SDP request, the answer, the data channel): a stalled SDP request must
+        // end the call too. The failure path below aborts that request, stops the mic, closes the peer connection and ends the engine session.
+        const deadline = new Promise<never>((_, reject) => { connectTimer = deps.setTimeout(() => reject(new CallError("connect_timeout")), CONNECT_TIMEOUT_MS); });
+        const sequence = (async () => {
+          const offer = await pc!.createOffer();
+          await pc!.setLocalDescription(offer);
+          const answer = await deps.exchangeSdp({ model, secret, sdp: offer.sdp ?? "", signal: startAbort!.signal, offerUrl, offerHeaders });
+          secret = ""; // used once; gone
+          if (over) return;
+          await pc!.setRemoteDescription({ type: "answer", sdp: answer });
+          await opened;
+        })();
+        opened.catch(() => {}); sequence.catch(() => {}); deadline.catch(() => {}); // the race below is the one place these are handled
+        await Promise.race([sequence, deadline]);
         if (over) return;
         deps.clearTimeout(connectTimer); connectTimer = null;
       } catch (e) {

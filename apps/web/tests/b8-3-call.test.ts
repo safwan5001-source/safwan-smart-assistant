@@ -162,6 +162,29 @@ describe("B8-3 call: start", () => {
     expect(r.api.end).toHaveBeenCalledTimes(1);
   });
 
+  it("a stalled SDP request is under the same deadline: aborted, mic stopped, peer closed, engine session ended, no unhandled rejection", async () => {
+    const unhandled: unknown[] = [];
+    const on = (e: unknown) => { unhandled.push(e); };
+    process.on("unhandledRejection", on);
+    try {
+      let sig: AbortSignal | undefined;
+      const r = rig({ exchangeSdp: vi.fn((a: { signal: AbortSignal }) => new Promise<string>((_, rej) => { sig = a.signal; a.signal.addEventListener("abort", () => rej(new CallError("provider_rejected"))); })) });
+      const p = r.call.start();
+      await tick(); await tick();
+      expect(r.call.get().phase).toBe("connecting");
+      expect(sig?.aborted).toBe(false);
+      r.fire(CONNECT_TIMEOUT_MS);
+      await p; await tick(); await tick();
+      expect(sig?.aborted).toBe(true);
+      expect(r.call.get()).toMatchObject({ phase: "error", error: { code: "connect_timeout" } });
+      expect(r.mic.stopped).toBe(true); expect(r.pc.closed).toBe(true);
+      expect(r.api.end).toHaveBeenCalledTimes(1); expect(r.api.end).toHaveBeenCalledWith(START.sessionId, {});
+      expect(r.deps.leaveSession).toHaveBeenCalledWith("tok");
+      await new Promise((res) => setTimeout(res, 10));
+      expect(unhandled).toEqual([]);
+    } finally { process.off("unhandledRejection", on); }
+  });
+
   it("ending while still connecting frees the slot once the engine answers, and never builds the call", async () => {
     let release!: (s: CallStart) => void;
     const r = rig();

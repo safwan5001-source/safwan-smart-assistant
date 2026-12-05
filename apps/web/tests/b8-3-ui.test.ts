@@ -103,9 +103,21 @@ describe("B8-3: the entry point exists only while the capability is true", () =>
     const panel = src("features/calls/calls-screen.tsx");
     expect(panel).toMatch(/\{onCall && !active && <button[^>]*onClick=\{onCall\}/);
     const chat = src("features/chat/chat-screen.tsx");
-    expect(chat).toMatch(/onCall=\{voiceOn && b8Caps\(engineSnap\.status\)\.voiceCall \? \(\) => \{ closeVoice\(\); router\.push\("\/chat\/call"\); \} : undefined\}/);
+    expect(chat).toMatch(/onCall=\{voiceOn && b8Caps\(engineSnap\.status\)\.voiceCall \? \(\) => \{ closeVoice\(\); window\.location\.assign\("\/chat\/call"\); \} : undefined\}/);
     // nothing else links to the call page
     for (const f of ["components/app-shell.tsx", "lib/nav.ts", "features/dashboard/dashboard-screen.tsx", "features/settings/settings-screen.tsx", "lib/commands.ts"]) expect(src(f), f).not.toContain("/chat/call");
+  });
+  it("the entry and every exit of the call page are FULL document navigations (the page-scoped CSP follows the document, not the client router)", () => {
+    const chat = src("features/chat/chat-screen.tsx");
+    expect(chat).not.toMatch(/router\.(push|replace)\(\s*["'`]\/chat\/call/);
+    expect(chat.match(/window\.location\.assign\("\/chat\/call"\)/g)).toHaveLength(1);
+    const screen = src("features/call/call-screen.tsx");
+    expect(screen).not.toMatch(/next\/link|useRouter|router\./); // leaving /chat/call reloads the document: no relaxed CSP left behind
+    expect(screen).toContain('window.location.assign("/chat")');
+    expect(screen).toMatch(/<a href=\{FALLBACK_URL\}/);
+    // closing the page ends the call best-effort (the request outlives the page) and releases the mic
+    expect(screen).toMatch(/addEventListener\("pagehide", away\)/);
+    expect(screen).toContain('end("user", { keepalive: true })');
   });
   it("the call page is its own route and the middleware gate covers it like every page", () => {
     expect(src("app/chat/call/page.tsx")).toContain("CallScreen");

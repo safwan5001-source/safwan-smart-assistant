@@ -1,6 +1,4 @@
 "use client";
-import Link from "next/link";
-import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState, type RefObject } from "react";
 import Icon from "@/components/icon";
 import { Notice, VoiceOrb } from "@/components/ui";
@@ -27,7 +25,6 @@ export default function CallScreen() {
 
 /** The screen's state and the call object (no engine-status hook: tests give `available` directly). */
 export function CallPanel({ available, checking }: { available: boolean; checking: boolean }) {
-  const router = useRouter();
   const [view, setView] = useState<CallView>(INITIAL_VIEW);
   const call = useRef<VoiceCall | null>(null);
   const audio = useRef<HTMLAudioElement | null>(null);
@@ -56,7 +53,7 @@ export function CallPanel({ available, checking }: { available: boolean; checkin
 
   return (
     <CallBody view={view} available={available} checking={checking} audioRef={audio} onStart={begin} onEnd={() => void call.current?.end("user")}
-      onMute={(m) => call.current?.setMuted(m)} onResumeAudio={() => void call.current?.resumeAudio()} onBack={() => router.push("/chat")} />
+      onMute={(m) => call.current?.setMuted(m)} onResumeAudio={() => void call.current?.resumeAudio()} onBack={() => window.location.assign("/chat")} />
   );
 }
 
@@ -86,7 +83,7 @@ export function CallBody({ view, available, checking, audioRef, onStart, onEnd, 
             <p className="vs-sub">{checking ? "لا يبدأ أي تسجيل قبل ذلك." : "غير مفعّلة في المحرك أو لا يمكن قراءة حالته. المحادثة الصوتية بالتناوب تعمل كالمعتاد."}</p>
           </div>
         </div>
-        {!checking && <div className="vs-row"><Link href={FALLBACK_URL} className="btn btn-primary"><Icon name="mic" size={18} />المحادثة الصوتية بالتناوب</Link></div>}
+        {!checking && <div className="vs-row"><a href={FALLBACK_URL} className="btn btn-primary"><Icon name="mic" size={18} />المحادثة الصوتية بالتناوب</a></div>}
         <footer className="vs-foot"><strong>مكالمة فورية — تجريبية</strong></footer>
       </div>
     );
@@ -138,7 +135,7 @@ export function CallBody({ view, available, checking, audioRef, onStart, onEnd, 
         )}
       </div>
       {over && view.error?.fallback !== false && (
-        <div className="vs-row"><Link href={FALLBACK_URL} className="btn"><Icon name="mic" size={18} />المحادثة الصوتية بالتناوب</Link></div>
+        <div className="vs-row"><a href={FALLBACK_URL} className="btn"><Icon name="mic" size={18} />المحادثة الصوتية بالتناوب</a></div>
       )}
       {!busy && <div className="vs-row"><button type="button" className="btn btn-ghost" onClick={onBack}><Icon name="back" size={18} />رجوع إلى المحادثة</button></div>}
       <footer className="vs-foot">
