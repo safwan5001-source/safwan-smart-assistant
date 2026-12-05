@@ -170,7 +170,8 @@ describe("one conversation, one mic", () => {
     // self-contained: the button reads the shared player and the engine's availability itself (safe inside a memoized timeline)
     const btn = src("features/chat/listen-button.tsx");
     expect(btn).toMatch(/usePlayer\(\)/); expect(btn).toMatch(/speakGate\(avail, status\)\.show/);
-    expect(chat).toMatch(/const id = await basht\.send\(text, \[\], threadsOn \? \{ tid: voiceKey\.current \} : \{\}\);\s*const end = await basht\.waitRun\(id\);/); // B4: its own conversation
+    expect(chat).toMatch(/const id = await basht\.send\(text, \[\], threadsOn \? \{ tid: voiceKey\.current \} : \{\}\);[\s\S]{0,100}?const end = await basht\.waitRun\(id\);/); // B4: its own conversation (B8-2: + the partial-text sink between send and wait)
+    expect(chat).toMatch(/askStream: \(text: string, onPartial: \(cumulative: string\) => void\) => askVoice\(text, \{ id: null, cb: onPartial \}\)/); // B8-2: the same turn, with partials
     const panel = src("features/calls/calls-screen.tsx");
     expect(panel).toMatch(/ask: \(text\) => latest\.current\.live\.ask\(text\)/);
     expect(panel).toMatch(/play: \(text, onPlayer\) => voicePlayer\(\)\.play\("live", text, \{ onPhase: onPlayer \}\)/);

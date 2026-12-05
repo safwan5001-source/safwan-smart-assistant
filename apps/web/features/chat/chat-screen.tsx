@@ -614,16 +614,35 @@ export default function ChatScreen() {
     if (!r.audio) return; // cancelled, or the mic could not start (recorder.error says why)
     await notes.current?.run(r.audio, r.ended);
   };
-  /** The live voice session: one owner turn (a voice note) and BASHT's finished reply, in this same conversation. */
-  const liveVoice = {
-    ready: voiceOn && engineUp,
-    ask: async (text: string) => {
-      if (basht.live) throw new Error("باشت ينفّذ طلبًا سابقًا الآن؛ انتظر حتى يكتمل.");
+  /**
+   * The live voice session: one owner turn (a voice note) and BASHT's finished reply, in this same conversation.
+   * B8-2: `askStream` also forwards the reply as it is being written (the poller's live bubble text, cumulative) so BASHT's voice
+   * can start on the first sentence. Partials arrive only while the voice conversation is the one on screen; otherwise the whole
+   * reply arrives at the end and is spoken then (still with the short first chunk).
+   */
+  const liveRef = useRef(basht.live);
+  liveRef.current = basht.live;
+  const partialSink = useRef<{ id: string | null; cb: (text: string) => void } | null>(null);
+  const deliverPartial = () => {
+    const s = partialSink.current, l = liveRef.current;
+    if (s?.id && l && l.runId === s.id && l.text) s.cb(l.text);
+  };
+  useEffect(deliverPartial, [basht.live?.text, basht.live?.runId]);
+  const askVoice = async (text: string, sink: { id: string | null; cb: (text: string) => void } | null) => {
+    if (basht.live) throw new Error("باشت ينفّذ طلبًا سابقًا الآن؛ انتظر حتى يكتمل.");
+    if (sink) partialSink.current = sink;
+    try {
       const id = await basht.send(text, [], threadsOn ? { tid: voiceKey.current } : {});
+      if (sink) { sink.id = id; deliverPartial(); }
       const end = await basht.waitRun(id);
       if (end.status === "done" && end.text.trim()) return end.text;
       throw new Error(end.status === "stopped" ? "أُوقف الرد." : "تعذّر الحصول على رد باشت.");
-    },
+    } finally { if (sink && partialSink.current === sink) partialSink.current = null; }
+  };
+  const liveVoice = {
+    ready: voiceOn && engineUp,
+    ask: (text: string) => askVoice(text, null),
+    askStream: (text: string, onPartial: (cumulative: string) => void) => askVoice(text, { id: null, cb: onPartial }),
   };
 
   const unlock = async (e: FormEvent) => {
