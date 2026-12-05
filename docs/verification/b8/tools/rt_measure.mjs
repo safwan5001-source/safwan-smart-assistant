@@ -122,11 +122,12 @@ async function oneSessionImpl({ tag, model, c, barge }, h) {
       await sleep(100);
     }
   };
+  let failed = false;
   const feeder = (async () => {
     await sleep(500);
     await sendAudio(inPcm, () => { speechEnd = now(); });
     await sendAudio(silence, null);
-  })();
+  })().catch((e) => { errors.push("feeder: " + String(e?.message || e).slice(0, 160)); failed = true; });
   let over = false;
   const bargeTask = barge ? (async () => {
     while (firstAudio === null && !over) await sleep(50);
@@ -136,10 +137,10 @@ async function oneSessionImpl({ tag, model, c, barge }, h) {
     bargeStart = now();
     await sendAudio(await tts(INTERRUPT), () => { interruptEnd = now(); });
     await sendAudio(silence, null);
-  })() : null;
+  })().catch((e) => { errors.push("barge: " + String(e?.message || e).slice(0, 160)); failed = true; }) : null;
   const deadline = now() + (barge ? 40000 : 25000);
   let settled = false;
-  while (now() < deadline && !settled && !w.closed) {
+  while (now() < deadline && !settled && !failed && !w.closed) {
     if (spent + sessCost() > CAP_USD) { errors.push("cost cap reached"); break; }
     const m = await w.next(500);
     if (!m) continue;

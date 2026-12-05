@@ -133,7 +133,7 @@ try {
           for (const e of gw.events.slice(cur2, end2)) { const p = e.payload || {}; if (e.event !== "talk.event" || (p.relaySessionId && p.relaySessionId !== rid)) continue;
             if (p.type === "audio" && p.audioBase64) { const b = Buffer.from(p.audioBase64, "base64"); bufs.push(b); outS += b.length / 48000; first ??= e.t; }
             else if (p.type === "audioDone" && first) done = true; }
-          cur2 = end2; await sleep(120);
+          cur2 = end2; if (costNow() > CAP) { T.cap_hit = true; break; } await sleep(120);
         }
         const pcm = Buffer.concat(bufs); T.spoken_audio_s = +(pcm.length / 48000).toFixed(2); T.first_audio_after_result_ms = first ? Math.round(first - a0) : null;
         T.assistant_transcripts = tev().filter((e) => e.payload?.type === "transcript" && e.payload.final && e.payload.role === "assistant").slice(-1).map((e) => cut(e.payload.text, 300));
