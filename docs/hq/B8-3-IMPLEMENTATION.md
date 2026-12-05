@@ -47,7 +47,7 @@ Behaviour:
 
 Capability `voice_call` = API flag on **and** the engine's `/status` features contains `voice.call.v1` (the engine adds it only while a
 call could start now: its flag on, gateway voice link configured, signing active, no standing scope problem, budget left). Both are required.
-Nothing is guessed. No new Vercel/Railway variables were set; none are needed to merge.
+Nothing is guessed. No new environment variables were set anywhere; none are needed to merge (activation needs the engine variables in §9).
 
 ## 3. Security properties (and where they are enforced)
 
@@ -63,12 +63,12 @@ Nothing is guessed. No new Vercel/Railway variables were set; none are needed to
 - **CSP**: the call page alone is loosened to `connect-src … https://api.openai.com`; every other route's policy is unchanged (tested: no other
   route contains `openai`).
 - **Bounded**: one call at a time, a hard maximum duration, a daily budget and the start rate limit: **the engine is the real limiter**.
-  The API and BFF rate limits (in-memory, per instance) are only a courtesy against accidental loops: on serverless every instance has its
-  own counters, so they are **not** a protection and must not be relied on. The BFF gives `end` its own bucket so tool traffic can never block a hang-up.
+  The API and BFF rate limits (in-memory, per process) are only a courtesy against accidental loops: with more than one replica each has its
+  own counters, and a restart clears them, so they are **not** a protection and must not be relied on. The BFF gives `end` its own bucket so tool traffic can never block a hang-up.
 - **No orphan calls**: if the engine opens a call whose answer the API refuses (bad shape, foreign offer URL), the API hangs that call up
   (`/voice/call/end`, best effort) before answering the error. `start` waits 45 s in the API and 50 s in the BFF (the engine may spend 10 s
-  linking + 30 s creating); `app/api/basht/[...path]/route.ts` sets `maxDuration = 120` (a consult `tool` waits up to 105 s). **This needs a platform
-  plan that allows a 120 s function** (Fluid compute / Pro); on a plan capped lower (e.g. 60 s) lower the BFF timeouts and `maxDuration` together.
+  linking + 30 s creating); a consult `tool` waits up to 100 s (API) / 105 s (BFF). Both services run on Railway (long-lived processes, no
+  per-function duration cap); see §9.1 for the proxy limit.
 - **Hang-up time**: the page fixes it when the engine answers (`min(endsAt, now + maxDurationSec)`, `endsAt` forwarded only when inside the call
   window, else ignored), not when the data channel opens; a tool answer `session_ended` closes the peer connection and microphone locally.
 
@@ -129,19 +129,23 @@ from the engine (re-validated). The engine's `daily_budget_exhausted` is a 429 a
 1. **Real-browser CSP check** (Playwright, a real document load): `/chat` → tap the call entry → `/chat/call` loads with the call-page CSP and the SDP
    request to `api.openai.com` is allowed; after leaving the page `/chat` has its original CSP again. Unit tests only prove the header rules and
    that the entry/exits are full navigations.
-2. **Canary on the exact production configuration**: `commands.ownerAllowFrom` must **not** contain `gateway-client`; the voice link must use a
-   `read` + `talk`-only `BASHT_VOICE_GATEWAY_TOKEN` (the engine fails closed on a wider grant: prove it on the real gateway).
-3. **Taint / exfiltration decision**: whether the consult may use `web_fetch` / `web_search` while a call is open (data read from the owner's
-   business could be sent out through a fetched URL) — a written decision, and the matching tool restriction if the answer is no.
+2. **Canary on the exact production configuration**: `commands.ownerAllowFrom` must **not** contain `gateway-client`; the voice link uses the
+   **dedicated `read` + `talk`-only `BASHT_VOICE_GATEWAY_TOKEN`, which is a HARD prerequisite**: the engine has no fallback to the shared gateway
+   token and reports `no_voice_token` (shown as the fixed reason `token_missing`) while it is missing; it also fails closed on a wider grant: prove it on the real gateway.
+3. **Taint / exfiltration** (owner decisions): sticky taint is approved ON; `web_fetch` / `web_search` / `x_search` stay blocked or approval-gated in
+   calls unless the approval guard is proven on the live canary; `consultRouting: force-agent-consult` is approved (HQ applies it in the gateway
+   config). Still to be proven on the canary, not assumed.
 4. **OpenAI project spend cap** set on the project that owns the realtime key (the engine's daily budget limits seconds, not money).
 5. **B8-1 approvals end-to-end test**: a consult that needs an approval answers by pointing to the text card; nothing is approved by voice.
 6. **iPhone test list** (see §8).
 
+(The earlier hosting-platform item was dropped: hosting is Railway only.)
+
 ### 9.1 Deploy-time checks and known limitations (reviewer notes)
 
-- **`maxDuration = 120` ships with the merge** (`app/api/basht/[...path]/route.ts`). It must be checked on a **preview deploy for BOTH** the web
-  function (start waits 50 s, a consult `tool` up to 105 s) **and the Python backend service** (API `start` 45 s, `tool` 100 s): if either platform
-  limit is lower, the call's start or a long consult is cut by the platform and the engine slot is held until its deadline.
+- **Hosting: Railway only** (owner decision). The web (`@safwan/web`) and the API (`safwan-api`) run as Railway services deploying from `main`; there
+  is no per-function duration limit and no `maxDuration` export (an earlier draft had one; it was removed as inert here). Railway's HTTP
+  proxy has its own request limit; the longest calls here (start 45-50 s, tool 100-105 s) are conservatively far below it. HQ verifies it on the Railway canary.
 - The engine's tool timeout (`BASHT_VOICE_CALL_TOOL_TIMEOUT_SEC`) can be configured **up to 300 s**, while the API and BFF cut a tool call at
   100 s / 105 s (the page then tells the provider the truth: it could not reach BASHT). The default of 60 s is fine; do not raise it without raising these.
 - **Chrome off on `/chat/call`**: the app shell (tabs, brand, settings: all soft links) is not rendered on the call page, and the page's own exits are
@@ -152,4 +156,4 @@ from the engine (re-validated). The engine's `daily_budget_exhausted` is a 429 a
   route and none was invented. Mitigations: the single concurrent slot, the maximum duration, the daily budget; a follow-up on the engine side
   (an id-less end, or an end by owner) would close it.
 - Engine activation-guard reasons (`resume_guard_missing`, `taint_unavailable`, `owner_allow_from`, `config_unreadable`, `taint_failed`) are shown as
-  the fixed reasons `guards_missing` / `guard_failed`; the engine's text is never relayed.
+  the fixed reasons `guards_missing` / `guard_failed`, and the engine's `no_voice_token` as `token_missing`; the engine's text is never relayed.

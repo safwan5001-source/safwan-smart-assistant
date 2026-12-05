@@ -55,6 +55,7 @@ export const CALL_REASON_TEXT: Record<string, string> = {
   bad_request: "طلب غير صالح.",
   guards_missing: "ضمانات أمان المكالمة غير مكتملة الإعداد في المحرك، فلا تبدأ المكالمة.",
   guard_failed: "تعذّر تفعيل حماية المكالمة، فلم تبدأ. أعد المحاولة لاحقًا.",
+  token_missing: "مفتاح الصوت المخصّص للمكالمات (للقراءة والتحدّث فقط) غير مضبوط في المحرك، فلا تبدأ المكالمة.",
 };
 export const CALL_ERROR_TEXT: Record<string, string> = {
   voice_call_unavailable: "المكالمة الفورية غير متاحة الآن.",

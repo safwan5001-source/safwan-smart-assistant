@@ -50,7 +50,7 @@ MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,63}$")
 VOICE_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 # Why a call could not start or continue, from a fixed list (anything else is dropped; engine text is never passed on). Additive to `code`.
 VOICE_CALL_REASONS = ("disabled", "unconfigured", "provider_error", "timeout", "link_down", "busy", "per_minute", "daily_limit", "budget",
-                      "session_unknown", "session_expired", "tool_failed", "engine_error", "bad_request", "guards_missing", "guard_failed")
+                      "session_unknown", "session_expired", "tool_failed", "engine_error", "bad_request", "guards_missing", "guard_failed", "token_missing")
 
 # ── limits ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 START_PER_MINUTE = 5
@@ -80,6 +80,8 @@ ENGINE_REASONS = {
     # the engine's activation guards (docs/B8-3-VOICE-CALL.md): not configured / not provable (a standing setup problem) vs a failed attempt
     "resume_guard_missing": "guards_missing", "taint_unavailable": "guards_missing", "owner_allow_from": "guards_missing", "config_unreadable": "guards_missing",
     "taint_failed": "guard_failed",
+    # BASHT_VOICE_GATEWAY_TOKEN (the dedicated read+talk-only gateway credential) is mandatory in the engine: no fallback to the shared token
+    "no_voice_token": "token_missing",
     "bad_session_id": "bad_request", "bad_tool_call_id": "bad_request", "unexpected_field": "bad_request",
 }
 SECRET_RE = re.compile(r"^[\x21-\x7e]{16,%d}$" % MAX_SECRET_CHARS)  # printable, no whitespace

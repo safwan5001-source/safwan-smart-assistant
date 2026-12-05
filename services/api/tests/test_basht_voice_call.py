@@ -469,6 +469,8 @@ def test_the_engine_status_lookup_never_runs_on_the_event_loop(client, eng, on, 
     (404, "voice_call_unavailable", "owner_allow_from", 400, "voice_call_unavailable", "guards_missing"),
     (404, "voice_call_unavailable", "config_unreadable", 400, "voice_call_unavailable", "guards_missing"),
     (503, "voice_unavailable", "taint_failed", 502, "basht_unavailable", "guard_failed"),
+    (404, "voice_call_unavailable", "no_voice_token", 400, "voice_call_unavailable", "token_missing"),
+    (503, "voice_unavailable", "no_voice_token", 502, "basht_unavailable", "token_missing"),
     (429, "daily_budget_exhausted", "daily_budget_exhausted", 409, "limit_reached", "daily_limit"),
 ])
 def test_the_engines_activation_guard_reasons_map_to_fixed_user_facing_ones(client, eng, on, status, error, reason, want_status, want_code, want_reason):

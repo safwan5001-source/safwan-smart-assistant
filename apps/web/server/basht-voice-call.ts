@@ -19,7 +19,7 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
 
 /** Must equal services/api/app/basht_voice_call.py VOICE_CALL_REASONS (a test compares). */
 export const VOICE_CALL_REASONS = ["disabled", "unconfigured", "provider_error", "timeout", "link_down", "busy", "per_minute", "daily_limit", "budget",
-  "session_unknown", "session_expired", "tool_failed", "engine_error", "bad_request", "guards_missing", "guard_failed"] as const;
+  "session_unknown", "session_expired", "tool_failed", "engine_error", "bad_request", "guards_missing", "guard_failed", "token_missing"] as const;
 /** Refusals the browser may see as they are (never upstream text). Value: the HTTP status the browser gets. */
 export const VOICE_CALL_CODES: Record<string, number> = { voice_call_unavailable: 400, busy: 409, session_ended: 409, limit_reached: 409, rate_limited: 429, bad_request: 400, too_large: 413 };
 export const TOOL_NAME = "openclaw_agent_consult";
@@ -41,7 +41,7 @@ const VOICE = /^[a-z][a-z0-9_-]{0,31}$/;
 const MAX_ARGS_BYTES = 16 * 1024;
 const MAX_RESULT_CHARS = 12_000;
 const MAX_DURATION_SEC = 3600;
-/** The API waits 45 s for the engine (10 s link + 30 s provider create); this must outlast it, and the route's maxDuration (app/api/basht/[...path]/route.ts) must outlast this. */
+/** The API waits 45 s for the engine (10 s link + 30 s provider create); this must outlast it. (Railway runs the web as a long-lived Node server: no per-function duration cap, only the proxy's request limit.) */
 export const START_TIMEOUT_MS = 50_000;
 
 const reasonOf = (v: unknown) => ((VOICE_CALL_REASONS as readonly unknown[]).includes(v) ? (v as (typeof VOICE_CALL_REASONS)[number]) : undefined);
