@@ -104,7 +104,7 @@ async function runVariant(gw, v) {
       const pcm = await tts(t); let endAt = null; const spStart = now();
       await send(pcm, () => { endAt = now(); });
       let firstAudio = null, lastAudio = 0, out = [], audioDone = null; const tr = [], types = new Set(), tools = [];
-      const barge = t.id === "long"; let bargeAt = null, clearedAt = null, cancelAt = null, bargeSent = false;
+      const barge = t.id === "long"; let bargeAt = null, clearedAt = null, cancelAt = null, bargeSent = false, interruptP = null;
       const deadline = now() + Number(process.env.GW_DEADLINE||30000);
       // keep feeding silence so the provider's VAD closes the user turn; poll events
       const sil = (async () => { for (let o = 0; o < silence.length && now() < deadline && !audioDone; o += 4800) { try { await gw.rpc("talk.session.appendAudio", { sessionId: sid, audioBase64: silence.subarray(o, o + 4800).toString("base64") }, 10000); } catch { break; } await sleep(100); } })();
@@ -122,16 +122,18 @@ async function runVariant(gw, v) {
           else if (p.type === "close") { rec.session_closed = { reason: String(p.reason || p.code || "").slice(0, 100), at_ms_from_turn_start: Math.round(e.t - (rec.t0 || e.t)) }; }
         }
         if (barge && firstAudio !== null && !bargeSent && now() - firstAudio > 1500) {
-          bargeSent = true; bargeAt = now();
+          bargeSent = true; bargeAt = now(); audioDone = null;   // an audioDone seen before the interruption belongs to the original response
           void gw.rpc("talk.session.cancelOutput", { sessionId: sid, reason: "b81-barge" }, 10000).then(() => { cancelAt = now(); }).catch((e) => (rec.cancel_error = String(e.message).slice(0, 120)));
-          { const ip = await tts(INTERRUPT); send(ip, null).catch((e) => { rec.interrupt_send_error = String(e.message || e).slice(0, 120); }); }
+          { const ip = await tts(INTERRUPT); interruptP = send(ip, null).catch((e) => { rec.interrupt_send_error = String(e.message || e).slice(0, 120); }); }
         }
-        if (audioDone && now() - audioDone > 800) break;
+        // a barge-in turn is only complete once the interruption was sent and answered; before that audioDone is the ORIGINAL response ending
+        if (audioDone && now() - audioDone > 800 && (!barge || (bargeSent && audioDone > bargeAt))) break;
         if (!barge && firstAudio !== null && now() - lastAudio > Number(process.env.GW_IDLE||3000)) break;
         if (barge && bargeSent && clearedAt !== null && now() - bargeAt > 9000) break;
         await sleep(40);
       }
       await Promise.race([sil, sleep(500)]);
+      if (interruptP) await Promise.race([interruptP, sleep(8000)]);   // do not abort the interrupting utterance by closing the session
       const pcmOut = Buffer.concat(out);
       if (pcmOut.length) fs.writeFileSync(path.join(OUT, `${v.model}_${v.voice}_${t.id}.wav`), wav(pcmOut));
       rec.ttfa_from_speech_end_ms = firstAudio !== null && endAt !== null ? Math.round(firstAudio - endAt) : null;

@@ -17,6 +17,8 @@ fs.mkdirSync(OUT, { recursive: true });
 // conservative (upper-bound) price table, USD per 1M tokens — the real bill is read from the dashboard, this is only a brake
 const RATE = { audio_in: 40, audio_out: 80, text_in: 5, text_out: 20 };
 let spent = 0;
+const RESERVE_USD = Number(process.env.RT_RESERVE_USD || 0.08);          // headroom kept before starting any paid session
+const TTS_EST_USD = 0.005;                                                // synthesized test prompt (gpt-4o-mini-tts), conservative
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const now = () => performance.now();
 
@@ -40,7 +42,7 @@ async function tts(c) {
       instructions: `Speak Arabic in a ${c.accent} accent, like a person talking on a voice note. Normal pace.` }),
   });
   if (!r.ok) throw new Error(`tts ${r.status}`);
-  const b = Buffer.from(await r.arrayBuffer());
+  const b = Buffer.from(await r.arrayBuffer()); spent += TTS_EST_USD;
   fs.writeFileSync(f, b);
   return b;
 }
@@ -89,6 +91,7 @@ async function openWs(model) {
 }
 
 async function oneSession({ tag, model, c, barge }) {
+  let sentS = 0, recvS = 0;                                                // audio seconds sent / received: in-flight cost accounting
   const res = { tag, model, voice: VOICE, case: c.id, dialect: c.dialect, ref: c.text };
   const t0 = now();
   const w = await openWs(model);
@@ -104,8 +107,11 @@ async function oneSession({ tag, model, c, barge }) {
   const chunk = 4800;                                                       // 100 ms @ 24 kHz mono 16-bit
   const out = []; const outTimes = []; let firstAudio = null, speechEnd = null, bargeStart = null, speechStartedAfterBarge = null,
     cancelledAt = null, secondFirstAudio = null, interruptEnd = null, responses = 0, usage = [], tUser = [], tAsst = [], errors = [];
+  // in-flight estimate: the larger of the audio-seconds estimate and the reported usage (usage only arrives at response.done)
+  const sessCost = () => Math.max(sentS / 60 * 0.03 + recvS / 60 * 0.12, usage.reduce((a, u) => a + costOf(u), 0));
   const sendAudio = async (buf, mark) => {
     for (let o = 0; o < buf.length; o += chunk) {
+      sentS += Math.min(chunk, buf.length - o) / 48000;
       w.send({ type: "input_audio_buffer.append", audio: buf.subarray(o, o + chunk).toString("base64") });
       if (mark && o + chunk >= buf.length) mark();
       await sleep(100);
@@ -129,12 +135,12 @@ async function oneSession({ tag, model, c, barge }) {
   const deadline = now() + (barge ? 40000 : 25000);
   let settled = false;
   while (now() < deadline && !settled && !w.closed) {
-    if (spent + costOf(usage.at(-1)) > CAP_USD) { errors.push("cost cap reached"); break; }
+    if (spent + sessCost() > CAP_USD) { errors.push("cost cap reached"); break; }
     const m = await w.next(500);
     if (!m) continue;
     const t = m.type || "";
     if (/audio\.delta$/.test(t) && /output/.test(t)) {
-      const b = Buffer.from(m.delta, "base64"); out.push(b); outTimes.push(now());
+      const b = Buffer.from(m.delta, "base64"); out.push(b); outTimes.push(now()); recvS += b.length / 48000;
       if (firstAudio === null) firstAudio = now();
       else if (barge && cancelledAt !== null && secondFirstAudio === null) secondFirstAudio = now();
     } else if (t === "input_audio_buffer.speech_started" && bargeStart && speechStartedAfterBarge === null) speechStartedAfterBarge = now();
@@ -143,13 +149,14 @@ async function oneSession({ tag, model, c, barge }) {
     else if (t === "response.done") {
       responses++;
       const r = m.response || {};
-      if (r.usage) { usage.push(r.usage); spent += costOf(r.usage); }
+      if (r.usage) usage.push(r.usage);
       if (r.status === "cancelled" && cancelledAt === null) cancelledAt = now();
       if (!barge || responses >= 2) settled = true;     // a barge-in run waits for the interrupting turn's own answer
     } else if (t === "error") errors.push(String(m.error?.message || "").slice(0, 160));
   }
   over = true;
   w.close();
+  spent += sessCost();                                                     // charge the session (TTS prompts were charged when synthesized)
   await Promise.race([Promise.allSettled([feeder, bargeTask]), sleep(3000)]);
   const pcm = Buffer.concat(out);
   if (pcm.length) fs.writeFileSync(path.join(OUT, `${tag}.wav`), wav(pcm));
@@ -169,12 +176,12 @@ const results = [];
 const save = () => { fs.writeFileSync(path.join(OUT, "results.json"), JSON.stringify(results, null, 1)); console.error(`[progress] ${results.length} sessions, est $${spent.toFixed(3)}`); };
 for (const model of MODELS) {
   for (const c of CASES) {
-    if (spent > CAP_USD) break;
+    if (spent + RESERVE_USD > CAP_USD) break;
     try { results.push(await oneSession({ tag: `${model}_${VOICE}_${c.id}`, model, c, barge: false })); }
     catch (e) { results.push({ tag: `${model}_${c.id}`, model, error: String(e.message || e).slice(0, 200) }); }
     save();
   }
-  if (spent <= CAP_USD) {
+  if (spent + RESERVE_USD <= CAP_USD) {
     try { results.push(await oneSession({ tag: `${model}_${VOICE}_barge`, model, c: LONG, barge: true })); }
     catch (e) { results.push({ tag: `${model}_barge`, model, error: String(e.message || e).slice(0, 200) }); }
     save();
