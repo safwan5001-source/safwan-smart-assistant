@@ -15,9 +15,13 @@ import { bashtClient, BashtError, bashtErrorText, voiceReasonText, type VoiceRea
 import { enterVoiceSession, type VoiceToken } from "./audio";
 import { audioContext, closeAudioContext, primeAudioContext, resumeAudioContext, suspendAudioContext } from "./audio-context";
 import { speakableText } from "./speakable";
+import { createStreamChunker, MAX_SPEAK_CHARS, splitForLatency, splitForSpeech } from "./speech-stream";
+import { createMediaSessionBinder, browserMediaMetadata, browserMediaSession } from "./media-session";
+import { fastStartEnabled } from "./voice-prefs";
 import { isDurableVoiceFailure } from "./voice-status";
 
-export const MAX_SPEAK_CHARS = 1500;
+/** The chunking lives in lib/speech-stream (pure, tested); re-exported here for the existing imports. */
+export { MAX_SPEAK_CHARS, splitForSpeech };
 export const MAX_NOTE_MS = 3 * 60_000;
 /** How a voice note is marked in the conversation (BASHT sees it too: the text is a transcript and may contain mishearings). */
 export const VOICE_NOTE_PREFIX = "[رسالة صوتية] ";
@@ -29,41 +33,6 @@ export function parseVoiceNote(text: string): { voice: boolean; text: string } {
 
 /** m:ss for the recording timer. */
 export const clock = (ms: number) => { const s = Math.max(0, Math.floor(ms / 1000)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
-
-// ── chunking ───────────────────────────────────────────────────────────────────────────────────────────────────────────
-const SENTENCE_END = /(?<=[.!?؟…。\n])\s+/u;
-const CLAUSE_END = /(?<=[،؛,;:])\s+/u;
-
-/** Pieces of `s` no longer than `max`: by clause, then by word, then (a single overlong word) by length. */
-function pieces(s: string, max: number): string[] {
-  if (s.length <= max) return [s];
-  const out: string[] = [];
-  for (const level of [CLAUSE_END, /\s+/u]) {
-    const parts = s.split(level).filter(Boolean);
-    if (parts.length > 1) { for (const p of pack(parts, max, " ")) out.push(...pieces(p, max)); return out; }
-  }
-  for (let i = 0; i < s.length; i += max) out.push(s.slice(i, i + max));
-  return out;
-}
-function pack(parts: string[], max: number, sep: string): string[] {
-  const out: string[] = [];
-  let cur = "";
-  for (const p of parts) {
-    if (!cur) cur = p;
-    else if (cur.length + sep.length + p.length <= max) cur += sep + p;
-    else { out.push(cur); cur = p; }
-  }
-  if (cur) out.push(cur);
-  return out;
-}
-
-/** A reply as speakable chunks of ≤ `max` characters, cut on sentence boundaries (then clauses, then words). Order preserved. */
-export function splitForSpeech(text: string, max = MAX_SPEAK_CHARS): string[] {
-  const clean = text.replace(/\r\n?/g, "\n").trim();
-  if (!clean) return [];
-  const sentences = clean.split(SENTENCE_END).map((s) => s.trim()).filter(Boolean).flatMap((s) => pieces(s, max));
-  return pack(sentences, max, " ").map((c) => c.trim()).filter(Boolean);
-}
 
 // ── recording format ────────────────────────────────────────────────────────────────────────────────────────────────────
 /** The first container the browser can record that the engine accepts (Safari: mp4/AAC; Chrome/Firefox: webm or ogg Opus). */
@@ -140,6 +109,15 @@ export type PlayerState = {
   canResume: boolean;
 };
 export type PlayResult = "done" | "stopped" | "error";
+/** B8-2: a reply spoken while it is still being written (see createVoicePlayer().playStream). */
+export type StreamSpeaker = {
+  /** the first chunk has been pushed (the player is busy with it) */
+  started: () => boolean;
+  push: (text: string) => void;
+  end: () => void;
+  abort: () => void;
+  result: Promise<PlayResult>;
+};
 /** The part of HTMLAudioElement the player uses (a fake in tests). */
 export type MediaLike = {
   src: string; currentTime: number; muted: boolean; ended?: boolean; duration?: number;
@@ -164,6 +142,10 @@ type PlayerDeps = {
   startMs?: number;
   /** a `pause` not followed by `ended` within this time is an interruption by the OS (default 300 ms) */
   pauseGraceMs?: number;
+  /** B8-2: the first chunk of a reply is short (≈ one sentence) so the first sound comes sooner. Default off (the classic chunking). */
+  fastStart?: () => boolean;
+  /** B8-2: the lock-screen / control-centre controls (MediaSession); fed the player's phase. Optional. */
+  mediaSession?: (phase: PlayerPhase) => void;
 };
 export const PLAYER_EVENTS = ["loadstart", "canplay", "playing", "timeupdate", "stalled", "waiting", "pause", "ended", "error", "emptied"] as const;
 
@@ -204,7 +186,15 @@ export const PLAYER_ERRORS: Record<string, string> = {
 };
 const IDLE: PlayerState = { id: null, phase: "idle", error: "", code: "", errorKind: "", errorReason: "", canResume: false };
 
-type Job = { id: string; chunks: string[]; ctl: AbortController; index: number; url: string; onPhase?: (p: PlayerPhase) => void };
+type Job = {
+  id: string; chunks: string[]; ctl: AbortController; index: number; url: string; onPhase?: (p: PlayerPhase) => void;
+  /** a streamed job: more chunks may still be appended (until `end()`); a plain job is fixed */
+  open?: boolean;
+  /** resolves the loop waiting for the next chunk of an open job */
+  wake?: (() => void) | null;
+  /** asks for the next chunk's audio while the current one plays (set only while a chunk is audible) */
+  hook?: (() => void) | null;
+};
 type Suspended = { job: Job; next: Promise<Blob> | null };
 
 export function createVoicePlayer(deps: PlayerDeps) {
@@ -217,6 +207,7 @@ export function createVoicePlayer(deps: PlayerDeps) {
     const before = state.phase;
     state = { ...state, ...s };
     if (job && state.phase !== before && (state.id === job.id)) job.onPhase?.(state.phase);
+    if (state.phase !== before) { try { deps.mediaSession?.(state.phase); } catch { /* optional */ } }
     subs.forEach((f) => f());
   };
   // playback progress (0..1 over the whole reply): its own tiny store, so the many «استمع» buttons do not re-render 4× a second
@@ -301,7 +292,14 @@ export function createVoicePlayer(deps: PlayerDeps) {
     const a = element();
     let next: Promise<Blob> | null = nextIn;
     try {
-      for (let i = from; i < j.chunks.length; i++) {
+      for (let i = from; ; i++) {
+        if (i >= j.chunks.length) {
+          if (!j.open) break;
+          // a streamed reply: the next chunk has not been written yet — wait for it (or for the end / a stop)
+          await untilAborted(new Promise<void>((r) => { j.wake = r; }), j.ctl.signal);
+          if (my !== gen) return "stopped";
+          i--; continue;
+        }
         let u: string;
         if (i === from && typeof first === "string") u = first;
         else {
@@ -313,17 +311,19 @@ export function createVoicePlayer(deps: PlayerDeps) {
         }
         j.index = i; j.url = u;
         const prefetch = () => { if (!next && i + 1 < j.chunks.length) next = fetchChunk(j, i + 1); };
-        await playOne(a, u, my, j, () => { if (my !== gen) return; set({ phase: "playing" }); prefetch(); }); // the next chunk is asked for while this one plays
+        await playOne(a, u, my, j, () => { if (my !== gen) return; set({ phase: "playing" }); prefetch(); j.hook = prefetch; }); // the next chunk is asked for while this one plays
+        j.hook = null;
         if (my !== gen) return "stopped";
         voiceAvailability.set("speak", "yes"); // the voice is proven only once its audio really played through, not when the blob arrived
         url.revoke(u); urls = urls.filter((x) => x !== u);
-        if (i + 1 < j.chunks.length) { prefetch(); set({ phase: "preparing" }); }
+        if (i + 1 < j.chunks.length || j.open) { prefetch(); set({ phase: "preparing" }); }
       }
       job = null;
       setProgress(0);
       set({ ...IDLE });
       return "done";
     } catch (e) {
+      j.hook = null;
       if (my !== gen) return "stopped";
       const f = classify(e);
       const resumable = f.kind === "playback_blocked" || f.kind === "interrupted";
@@ -370,12 +370,54 @@ export function createVoicePlayer(deps: PlayerDeps) {
     play(id: string, text: string, opts: { onPhase?: (p: PlayerPhase) => void } = {}): Promise<PlayResult> {
       gen++; cleanup();
       const my = gen;
-      const chunks = splitForSpeech(speakableText(text));
+      const clean = speakableText(text);
+      const chunks = deps.fastStart?.() ? splitForLatency(clean) : splitForSpeech(clean);
       if (!chunks.length) { set({ ...IDLE }); return Promise.resolve("done"); }
       const j: Job = { id, chunks, ctl: new AbortController(), index: 0, url: "", onPhase: opts.onPhase };
       job = j;
       set({ ...IDLE, id, phase: "preparing" });
       return run(my, j, 0, fetchChunk(j, 0));
+    },
+    /**
+     * B8-2: speaks a reply that is still being written. Chunks (already speakable, each ≤ MAX_SPEAK_CHARS) are `push`ed as they
+     * complete; `end()` says no more are coming; `result` settles like `play()`'s. The job starts at the FIRST push (nothing is
+     * touched before: the caller may still decide not to speak), the next chunk is asked for while the current one plays, and
+     * pushes after a stop/failure are ignored. `abort()` stops it (and settles "stopped" when it never started).
+     */
+    playStream(id: string, opts: { onPhase?: (p: PlayerPhase) => void } = {}): StreamSpeaker {
+      let j: Job | null = null, my = 0, finished = false;
+      let settle!: (r: PlayResult) => void;
+      const result = new Promise<PlayResult>((r) => { settle = r; });
+      const alive = () => !!j && job === j && !j.ctl.signal.aborted;
+      const start = (first: string) => {
+        gen++; cleanup();
+        my = gen;
+        j = { id, chunks: [first], ctl: new AbortController(), index: 0, url: "", onPhase: opts.onPhase, open: true, wake: null, hook: null };
+        job = j;
+        set({ ...IDLE, id, phase: "preparing" });
+        void run(my, j, 0, fetchChunk(j, 0)).then((r) => { finished = true; settle(r); });
+      };
+      return {
+        started: () => !!j,
+        push(text: string) {
+          if (j ? !alive() : finished) return; // (a blocked job is still alive: it keeps taking chunks for the tap that resumes it)
+          for (const c of splitForSpeech(text, MAX_SPEAK_CHARS)) {
+            if (!j) start(c);
+            else if (j.open) { j.chunks.push(c); const w = j.wake; j.wake = null; w?.(); j.hook?.(); }
+          }
+        },
+        end() {
+          if (!j) { if (!finished) { finished = true; settle("done"); } return; }
+          if (!alive()) return;
+          j.open = false;
+          const w = j.wake; j.wake = null; w?.();
+        },
+        abort() {
+          if (!j) { if (!finished) { finished = true; settle("stopped"); } return; }
+          if (job === j) { gen++; cleanup(); set({ ...IDLE }); }
+        },
+        result,
+      };
     },
     /**
      * Continues a blocked/interrupted playback with the SAME audio (call inside the new tap). Never asks /speak again. Returns
@@ -412,10 +454,19 @@ let shared: VoicePlayer | null = null;
 /** The ONE player of the app (one playback at a time, everywhere). Leaving the page stops it. */
 export function voicePlayer(): VoicePlayer {
   if (shared) return shared;
+  let self: VoicePlayer | null = null;
+  const ms = createMediaSessionBinder(browserMediaSession, browserMediaMetadata, {
+    stop: () => self?.stop(),
+    canResume: () => !!self?.getSnapshot().canResume,
+    resume: () => { void self?.resume(); },
+  });
   shared = createVoicePlayer({
     speak: (t, s) => bashtClient.speak(t, s),
     audio: () => { const a = new Audio(); a.preload = "auto"; return a as unknown as MediaLike; },
+    fastStart: fastStartEnabled,
+    mediaSession: (p) => ms.update(p),
   });
+  self = shared;
   if (typeof window !== "undefined") window.addEventListener("pagehide", () => shared?.stop());
   return shared;
 }
@@ -474,9 +525,11 @@ export async function settleAfterCapture(d: SettleDeps): Promise<void> {
   try { d.enter(); } catch { /* best effort */ }
 }
 /** The browser's settle step for the owner `token`. */
-export const browserSettle = (token: () => VoiceToken | null, live: () => boolean, park = true) => settleAfterCapture({
+export const browserSettle = (token: () => VoiceToken | null, live: () => boolean, park = true, playback = true) => settleAfterCapture({
   suspend: () => suspendAudioContext(), wait: (ms) => new Promise((r) => setTimeout(r, ms)), live, park,
-  enter: () => { const t = token(); if (t) enterVoiceSession("playback", t); },
+  // `playback: false` (barge-in is on): the page stays in "play-and-record" while BASHT speaks, so the microphone can be watched
+  // without a second route switch (louder speaker or interruptible — iOS offers one of the two; see docs/verification/b8/B8-2-NOTES.md)
+  enter: () => { if (!playback) return; const t = token(); if (t) enterVoiceSession("playback", t); },
 });
 /** Before a microphone turn: the record-capable session (owner `token` only) and the probe's context running again (best effort). */
 export async function prepareCapture(token: VoiceToken | null, live: () => boolean = () => true): Promise<void> {
@@ -662,6 +715,23 @@ export type LiveDeps = {
   transcribe: (audio: Blob, signal: AbortSignal) => Promise<string>;
   /** sends one owner turn (already marked as a voice note) and resolves with BASHT's finished reply */
   ask: (text: string) => Promise<string>;
+  /**
+   * B8-2: like `ask`, but also reports the reply as it is being written (`onPartial` gets the CUMULATIVE text). Together with
+   * `speakStream` and `fastStart` the first sentence is spoken while the rest is still arriving. Absent → the classic path.
+   */
+  askStream?: (text: string, onPartial: (cumulative: string) => void) => Promise<string>;
+  /** B8-2: a speaker for a reply that is still being written (the player's `playStream`) */
+  speakStream?: (onPlayer: (p: PlayerPhase) => void) => StreamSpeaker;
+  /** B8-2: the fast-start flag, read at each turn (default: on when `askStream` and `speakStream` exist) */
+  fastStart?: () => boolean;
+  /**
+   * B8-2 barge-in: while BASHT speaks, watches for the owner's voice. Resolves with a stop function, or null when it could not
+   * start (the loop then works as before). Read at each reply; `bargeEnabled` is the switch.
+   */
+  bargeIn?: (onBarge: () => void, live: () => boolean) => Promise<(() => void) | null> | (() => void) | null;
+  bargeEnabled?: () => boolean;
+  /** barge-in could not start this time (no microphone / context): say so once */
+  onBargeOff?: () => void;
   /** speaks the reply; `onPlayer` reports the player's real phases (preparing / playing) */
   play: (text: string, onPlayer: (p: PlayerPhase) => void) => Promise<PlayResult>;
   stopPlay: () => void;
@@ -713,15 +783,44 @@ export function createLiveSession(d: LiveDeps) {
   let resumeReq: ((p: Promise<PlayResult> | null) => void) | null = null;
   let onPlayerNow: ((p: PlayerPhase) => void) | null = null;
   let turn: AbortController | null = null;
+  /** B8-2: the session generation whose `ask` is in flight (-1: none) — an interrupt then waits for the reply instead of dropping it */
+  let askGen = -1;
+  /** B8-2 barge-in: the running monitor's stop function (a placeholder while it is starting), its token, and the last-turn flags */
+  let stopBarge: (() => void) | null = null, bargeTok = 0, bargedLast = false, bargeOffSaid = false;
   const wait = d.wait ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const to = (p: LivePhase, step: LiveStep = "") => { phase = p; d.onPhase(p, step); };
   /** stops everything of the current session (no onEnd: used by start() inside the owner's gesture) */
+  const disarmBarge = () => { bargeTok++; const f = stopBarge; stopBarge = null; try { f?.(); } catch { /* best effort */ } };
+  /** Stop BASHT (speaking or fetching its voice) and listen again — the button, the interrupt and a barge-in all come here. */
+  const doInterrupt = () => {
+    disarmBarge();
+    if (phase === "thinking") skipVoice = true; // remembered: no playback job may exist yet (the route is still settling)
+    if (phase === "speaking" && askGen === gen) skipVoice = true; // B8-2: the reply is still being written — the rest stays text
+    if (phase === "speaking" || phase === "thinking") d.stopPlay();
+    if (phase === "speaking" && askGen === gen) to("thinking", "waiting"); // (nothing is audible any more; the reply is awaited)
+  };
   const halt = () => {
-    gen++; muteCancel = false; d.cancelRecord(); d.stopPlay(); turn?.abort(); turn = null;
+    gen++; muteCancel = false; disarmBarge(); askGen = -1; d.cancelRecord(); d.stopPlay(); turn?.abort(); turn = null;
     wake?.(); wake = null; resumeReq?.(null); resumeReq = null; onPlayerNow = null;
     if (phase !== "idle") to("idle");
   };
   const end = (msg = "") => { const was = phase !== "idle"; halt(); if (msg) d.onError(msg); if (was || msg) d.onEnd?.(); };
+
+  /** Starts watching for the owner's voice while BASHT speaks (once per reply; null from the monitor = it could not start, say so once). */
+  const armBarge = (live: () => boolean) => {
+    if (stopBarge || !d.bargeIn || !d.bargeEnabled?.()) return;
+    const tok = ++bargeTok;
+    stopBarge = () => {}; // "starting": a second «playing» does not start a second monitor
+    const mine = () => tok === bargeTok && live();
+    void Promise.resolve()
+      .then(() => d.bargeIn!(() => { if (!mine()) return; bargedLast = true; doInterrupt(); }, mine))
+      .then((stop) => {
+        if (tok !== bargeTok) { try { stop?.(); } catch { /* best effort */ } return; } // the reply ended while the microphone was opening
+        if (!stop) { stopBarge = null; if (!bargeOffSaid) { bargeOffSaid = true; d.onBargeOff?.(); } return; }
+        stopBarge = stop;
+      })
+      .catch(() => { if (tok === bargeTok) stopBarge = null; });
+  };
 
   async function run(my: number) {
     const live = () => my === gen;
@@ -745,7 +844,8 @@ export function createLiveSession(d: LiveDeps) {
       if (!mayRecord()) { muteCancel = false; continue; }
       to("starting");
       // the start cue plays BEFORE the microphone opens (never into the recording)
-      if (d.cue?.("start")) { await wait(EARCON_MS); if (!live()) return; }
+      const quick = bargedLast; bargedLast = false; // after a barge-in the owner is already talking: no cue, no delay
+      if (!quick && d.cue?.("start")) { await wait(EARCON_MS); if (!live()) return; }
       if (!mayRecord()) { muteCancel = false; continue; }
       // the page itself is the last word: hidden right before the microphone opens → the session ends, nothing is recorded
       if (d.isHidden?.()) return fail(BACKGROUND_TEXT);
@@ -781,28 +881,66 @@ export function createLiveSession(d: LiveDeps) {
       if (d.isHidden?.()) return fail(BACKGROUND_TEXT); // never send a transcript from a hidden page
       d.onHeard(text);
       to("thinking", "waiting");
-      let reply: string;
-      try { reply = await d.ask(voiceNoteText(text)); }
-      catch (e) { if (!live()) return; return fail(errText(e, "تعذّر الإرسال إلى باشت.")); }
-      if (!live()) return;
-      d.onReply?.(reply);
-      if (speakerMuted || skipVoice || hidden) continue; // muted / skipped / backgrounded: the reply stays text, no voice is requested
-      to("thinking", "voice");
-      await settled;
-      if (!live()) return;
-      if (speakerMuted || skipVoice || hidden) continue; // muted, skipped or backgrounded while the route was settling: still no voice is requested (the reply is shown as text)
       const onPlayer = (p: PlayerPhase) => {
         if (!live()) return;
-        if (p === "playing") to("speaking");
+        if (p === "playing") { to("speaking"); armBarge(live); }
         else if (p === "preparing" && phase !== "thinking") to("thinking", "voice");
       };
-      onPlayerNow = onPlayer;
-      let played = await d.play(reply, onPlayer);
+      // B8-2: with a streaming ask and a stream speaker the first sentence is spoken while the rest of the reply is still arriving
+      const streaming = !!d.askStream && !!d.speakStream && (d.fastStart?.() ?? true);
+      const chunker = streaming ? createStreamChunker() : null;
+      const sp: { v: StreamSpeaker | null } = { v: null };
+      const queue: string[] = [];
+      let ready = false;
+      const mayVoice = () => live() && !speakerMuted && !skipVoice && !hidden;
+      const pump = () => {
+        if (!ready || !mayVoice()) return;
+        while (queue.length) {
+          if (!sp.v) { sp.v = d.speakStream!(onPlayer); onPlayerNow = onPlayer; if (phase === "thinking") to("thinking", "voice"); }
+          sp.v.push(queue.shift()!);
+        }
+      };
+      if (streaming) void settled.then(() => { ready = true; pump(); }); // the route switch after the microphone turn is over first
+      let reply: string;
+      askGen = my;
+      try {
+        reply = streaming
+          ? await d.askStream!(voiceNoteText(text), (cum) => { if (!live() || !mayVoice()) return; queue.push(...chunker!.feed(cum)); pump(); })
+          : await d.ask(voiceNoteText(text));
+      }
+      catch (e) { if (askGen === my) askGen = -1; sp.v?.abort(); if (!live()) return; return fail(errText(e, "تعذّر الإرسال إلى باشت.")); }
+      if (askGen === my) askGen = -1;
+      if (!live()) return;
+      d.onReply?.(reply);
+      if (speakerMuted || skipVoice || hidden) { sp.v?.abort(); continue; } // muted / skipped / backgrounded: the reply stays text, no voice is requested
+      let diverged = false;
+      if (chunker) {
+        const fin = chunker.finish(reply);
+        diverged = fin.diverged;
+        // the final text no longer extends what was already spoken (the engine rewrote it): speak the final text from its start
+        if (diverged) { sp.v?.abort(); sp.v = null; queue.length = 0; } else queue.push(...fin.chunks);
+      }
+      if (phase === "thinking") to("thinking", "voice");
+      await settled;
+      if (!live()) return;
+      if (speakerMuted || skipVoice || hidden) { sp.v?.abort(); continue; } // muted, skipped or backgrounded while the route was settling: still no voice is requested (the reply is shown as text)
+      let played: PlayResult;
+      if (chunker && !diverged) {
+        ready = true; pump();
+        if (!sp.v) continue; // nothing speakable in the reply
+        sp.v.end();
+        played = await sp.v.result;
+      } else {
+        onPlayerNow = onPlayer;
+        played = await d.play(reply, onPlayer);
+      }
+      disarmBarge();
       while (live() && played === "error" && d.canResume?.() && d.resume) {
         to("blocked"); // waits for the owner's tap (resumePlayback) — never retried on its own
         const again = await new Promise<Promise<PlayResult> | null>((r) => { resumeReq = r; });
         if (!again || !live()) return;
         played = await again;
+        disarmBarge();
       }
       onPlayerNow = null;
       if (!live()) return;
@@ -815,17 +953,14 @@ export function createLiveSession(d: LiveDeps) {
     start() {
       halt(); // a previous session (if any) is over: its recorder and playback stop, its pending awaits are now stale
       d.onError(""); d.onHeard("");
-      hidden = false;
+      hidden = false; bargeOffSaid = false; bargedLast = false;
       const my = ++gen;
       to("starting"); // synchronously: a hidden event right after the tap already sees a running session
       void run(my).catch(() => { if (my === gen) end("تعذّر إكمال الجلسة الصوتية."); });
     },
     end,
     /** Stop BASHT speaking (or fetching its voice) now and listen again. */
-    interrupt() {
-      if (phase === "thinking") skipVoice = true; // remembered: no playback job may exist yet (the route is still settling)
-      if (phase === "speaking" || phase === "thinking") d.stopPlay();
-    },
+    interrupt() { doInterrupt(); },
     /** Mute the microphone: a turn being recorded is discarded and the loop waits; unmuting (a tap) listens again. */
     setMicMuted(m: boolean) {
       micMuted = m;
