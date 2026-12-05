@@ -74,7 +74,7 @@ export const callFailure = (code: string, reason?: string): CallFailure => ({
 });
 
 // ── the app's own door (BFF) ─────────────────────────────────────────────────────────────────────────────────────────────────────
-export type CallStart = { sessionId: string; clientSecret: string; offerUrl: string; offerHeaders?: Record<string, string>; model: string; voice: string; maxDurationSec: number; expiresAt?: number | string };
+export type CallStart = { sessionId: string; clientSecret: string; offerUrl: string; offerHeaders?: Record<string, string>; model: string; voice: string; maxDurationSec: number; expiresAt?: number | string; /** the engine's hard end, epoch ms */ endsAt?: number };
 /** The one place the SDP offer (and so the ephemeral secret) may go: https on the provider's own host. Anything else is refused (null). */
 export function safeOfferUrl(v: unknown): URL | null {
   if (typeof v !== "string" || v.length > 300) return null;
@@ -155,6 +155,7 @@ export type CallDeps = {
 export const CONNECT_TIMEOUT_MS = 20_000;
 export const DISCONNECT_GRACE_MS = 6_000;
 export const WARN_BEFORE_END_MS = 30_000;
+const MIN_CALL_MS = 10_000, END_SLACK_MS = 30_000;
 export const MAX_LINES = 40, MAX_LINE_CHARS = 2000, MAX_ARGS_CHARS = 16_000;
 /** What the provider is told when the app cannot get an answer from BASHT: honest, spoken, never invented. */
 export const TOOL_FAILURE_OUTPUT = "تعذّر الوصول إلى باشت الآن، فلا أستطيع التأكد من هذه المعلومة. أخبر المستخدم بذلك بصراحة واقترح عليه إعادة المحاولة.";
@@ -186,7 +187,7 @@ export function createVoiceCall(deps: CallDeps) {
   const set = (patch: Partial<CallView>) => { view = { ...view, ...patch }; subs.forEach((f) => f()); };
 
   let pc: PcLike | null = null, dc: DataChannelLike | null = null, mic: StreamLike | null = null, remote: StreamLike | null = null;
-  let sessionId = "", startedAt = 0, ticker: unknown = null, connectTimer: unknown = null, graceTimer: unknown = null, sessionToken: unknown = null;
+  let sessionId = "", startedAt = 0, deadlineAt = 0, ticker: unknown = null, connectTimer: unknown = null, graceTimer: unknown = null, sessionToken: unknown = null;
   let begun = false, over = false, startAbort: AbortController | null = null;
   const toolAborts = new Set<AbortController>();
   const handled = new Set<string>();   // provider call ids already answered (the same call arrives in two events)
@@ -223,9 +224,11 @@ export function createVoiceCall(deps: CallDeps) {
         if (!isObj(args) || rawArgs.length > MAX_ARGS_CHARS) output = TOOL_FAILURE_OUTPUT;
         else output = (await deps.api.tool({ sessionId, callId, args }, ctl.signal)) || TOOL_FAILURE_OUTPUT;
       }
-    } catch {
+    } catch (e) {
       // honest by design: the provider is told the truth (it could not reach BASHT) and says so; never a guess
       output = TOOL_FAILURE_OUTPUT;
+      // the engine says the call is over (its deadline, a drop): hang up here too (peer connection, mic) instead of talking into nothing
+      if (e instanceof CallError && e.code === "session_ended" && !over) void finish("error", callFailure("session_ended", e.reason));
     } finally { toolAborts.delete(ctl); }
     pendingTools = Math.max(0, pendingTools - 1);
     consulting = pendingTools > 0; if (!over) set({ consulting });
@@ -307,14 +310,20 @@ export function createVoiceCall(deps: CallDeps) {
       set({ ...INITIAL_VIEW, phase: "connecting" });
       try { sessionToken = deps.enterSession?.() ?? null; } catch { sessionToken = null; }
       // 1) the microphone FIRST (a permission prompt can take long; the secret lives only 60 s and is not requested yet)
-      try { mic = await deps.getMic(); }
+      let late: StreamLike;
+      try { late = await deps.getMic(); }
       catch (e) {
+        if (over) return; // cancelled meanwhile: finish() already cleaned this call up, and nothing here may touch a newer call's shared audio
         const name = isObj(e) ? String(e.name ?? "") : "";
         over = true; cleanup();
         set({ phase: "error", error: callFailure(name === "NotFoundError" || name === "OverconstrainedError" ? "mic_missing" : "mic_denied") });
         return;
       }
-      if (over) { cleanup(); return; }
+      if (over) { // cancelled while the permission prompt / device was pending: release ONLY this stream (never the shared playback of a newer call)
+        for (const t of late.getTracks()) { try { t.stop(); } catch { /* ended */ } }
+        return;
+      }
+      mic = late;
       // 2) the engine issues the one-shot secret
       let secret = "";
       let model = "";
@@ -324,14 +333,22 @@ export function createVoiceCall(deps: CallDeps) {
       try {
         const s = await deps.api.start();
         secret = s.clientSecret; model = s.model; sessionId = s.sessionId; maxMs = s.maxDurationSec * 1000; offerUrl = s.offerUrl; offerHeaders = s.offerHeaders;
+        // the hang-up time is fixed HERE (not when the data channel opens, up to 20 s later): the engine's `endsAt` when it is plausible, never later than maxDurationSec from now
+        const got = deps.now();
+        deadlineAt = got + maxMs;
+        if (typeof s.endsAt === "number" && Number.isFinite(s.endsAt)) {
+          const left = s.endsAt - got;
+          if (left >= MIN_CALL_MS && left <= maxMs + END_SLACK_MS) deadlineAt = Math.min(deadlineAt, s.endsAt); // a skewed clock cannot end the call at once
+        }
       } catch (e) {
+        if (over) return;
         over = true; cleanup();
         const ce = e instanceof CallError ? e : new CallError("unavailable");
         set({ phase: "error", error: callFailure(ce.code, ce.reason) });
         return;
       }
       if (over) { secret = ""; await deps.api.end(sessionId); return; }
-      set({ maxMs });
+      set({ maxMs: deadlineAt - deps.now() });
       // 3) the WebRTC call to the provider
       startAbort = new AbortController();
       try {
@@ -380,12 +397,12 @@ export function createVoiceCall(deps: CallDeps) {
       }
       // 4) live
       startedAt = deps.now();
-      set({ phase: "listening", elapsedMs: 0 });
+      set({ phase: "listening", elapsedMs: 0, maxMs: Math.max(0, deadlineAt - startedAt) });
       ticker = deps.setInterval(() => {
         if (over) return;
-        const elapsed = deps.now() - startedAt;
-        set({ elapsedMs: elapsed, nearLimit: maxMs > 0 && maxMs - elapsed <= WARN_BEFORE_END_MS });
-        if (maxMs > 0 && elapsed >= maxMs) void finish("limit", null);
+        const t = deps.now(), elapsed = t - startedAt, left = deadlineAt - t;
+        set({ elapsedMs: elapsed, nearLimit: left <= WARN_BEFORE_END_MS });
+        if (left <= 0) void finish("limit", null);
       }, 1000);
     },
 

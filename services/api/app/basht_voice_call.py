@@ -25,6 +25,7 @@ import json
 import re
 import threading
 import time
+from datetime import datetime
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -56,7 +57,8 @@ START_PER_MINUTE = 5
 START_PER_HOUR = 30
 TOOL_PER_MINUTE = 30
 END_PER_MINUTE = 20
-START_TIMEOUT = 25.0          # the engine asks the provider for one ephemeral session
+START_TIMEOUT = 45.0          # the engine may spend up to 10 s connecting its gateway link + 30 s on the provider's create: this must outlast both,
+                              # or a call the engine opened is left running with nobody holding its id (the BFF waits longer still)
 TOOL_TIMEOUT = 100.0          # a consult can take 10-15 s and more (B8-1 §9); the engine bounds it itself
 END_TIMEOUT = 10.0
 MAX_ARGS_BYTES = 16 * 1024    # the provider's consult arguments are a short question; anything bigger is not one
@@ -64,7 +66,10 @@ MAX_RESULT_CHARS = 12_000     # what is handed back to the provider as the tool 
 MAX_RESPONSE_BYTES = 64 * 1024
 MAX_SECRET_CHARS = 4096
 MAX_DURATION_SEC = 3600       # an upper bound on what the app accepts as `maxDurationSec` (the engine's own cap is what applies)
-ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
+# the same shapes the engine accepts (VOICE_SESSION_ID_RE / TOOL_CALL_ID_RE in src/app-bridge-voice-call.js, src/gateway-voice-link.js)
+ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")          # a call (session) id
+CALL_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")   # a provider tool-call id
+END_SLACK_MS = 30_000         # clock skew allowed between the engine's `endsAt` and this service's clock
 OFFER_HOST = "api.openai.com"             # the only host the page may send its SDP offer (and so the secret) to; re-checked by the BFF and the page
 OFFER_HEADER_ALLOW = ("openai-beta",)     # the only provider header the engine may ask the page to add to the offer
 # The engine's own reason words (docs/B8-3-VOICE-CALL.md) -> this app's fixed list. A word that is in neither is dropped.
@@ -110,7 +115,9 @@ def flag_on(settings: Settings) -> bool:
     return settings.basht_voice_call
 
 
-def _require_on(settings: Settings) -> None:
+def _require_on(settings: Settings = Depends(get_settings)) -> None:
+    """Also a dependency of every route (listed right after the signature check): flag off = 404 BEFORE the body is validated, so an invalid
+    body never gets a 422 that tells a caller more than 'not here'."""
     if not settings.basht_voice_call:
         raise _no(404, "voice_call_unavailable")
 
@@ -218,6 +225,23 @@ def _guard_http(e: CallError) -> HTTPException:
 
 
 # ── routes ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+def _ends_at(v: Any, max_s: int) -> int | None:
+    """The engine's `endsAt` (epoch ms, or seconds, or an ISO time) as epoch ms, only when it is within [now, now + maxDurationSec] (+ slack).
+    Anything else is dropped (the page then counts maxDurationSec from the answer): a wrong value must never end a call early or late."""
+    ms: float | None = None
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        ms = float(v) * 1000 if 0 < v < 1e11 else float(v)
+    elif isinstance(v, str) and 0 < len(v) <= 40:
+        try:
+            ms = datetime.fromisoformat(v.replace("Z", "+00:00")).timestamp() * 1000
+        except ValueError:
+            return None
+    if ms is None or ms != ms:
+        return None
+    now_ms = time.time() * 1000
+    return int(ms) if now_ms - END_SLACK_MS <= ms <= now_ms + max_s * 1000 + END_SLACK_MS else None
+
+
 def _session_id(v: Any) -> str | None:
     return v if isinstance(v, str) and ID_RE.fullmatch(v) else None
 
@@ -256,6 +280,9 @@ def _start_view(j: dict[str, Any]) -> dict[str, Any] | None:
         out["expiresAt"] = exp
     elif isinstance(exp, str) and 0 < len(exp) <= 40 and re.fullmatch(r"[0-9TZ:+.\- ]+", exp):
         out["expiresAt"] = exp
+    ends = _ends_at(j.get("endsAt"), maxd)
+    if ends is not None:
+        out["endsAt"] = ends
     return out
 
 
@@ -271,7 +298,7 @@ def _fail_start(e: CallError, started: float) -> HTTPException:
 
 
 @router.post("/start")
-async def start(body: StartBody, _: ServiceCall = Depends(owner_service_call), settings: Settings = Depends(get_settings)):
+async def start(body: StartBody, _: ServiceCall = Depends(owner_service_call), settings: Settings = Depends(get_settings), __: None = Depends(_require_on)):
     """Starts one call: the engine issues the one-shot ephemeral client secret. The secret is in THIS answer only."""
     _require_on(settings)
     now = time.monotonic()
@@ -280,7 +307,8 @@ async def start(body: StartBody, _: ServiceCall = Depends(owner_service_call), s
         raise _no(429, "rate_limited", reason="per_minute")
     if not bc.configured():
         raise _fail_start(CallError(503, "basht_unconfigured"), now)
-    raw, failed, _fresh, _age = bc._engine_status_raw()  # noqa: SLF001 - the shared cached read (30 s)
+    # the shared cached read (30 s); a miss is a blocking network read, so never on the event loop
+    raw, failed, _fresh, _age = await run_in_threadpool(bc._engine_status_raw)  # noqa: SLF001
     if failed:
         raise _fail_start(CallError(502, "basht_unavailable"), now)
     if not advertised(raw):  # an engine without the call (or with its flag off): honest, before any call that could cost money
@@ -291,6 +319,13 @@ async def start(body: StartBody, _: ServiceCall = Depends(owner_service_call), s
         raise _fail_start(e, now) from None
     view = _start_view(j)
     if view is None:
+        # the engine opened a call we will not hand out: hang it up (best effort) so its one slot and budget are not held until its deadline
+        orphan = _session_id(j.get("sessionId"))
+        if orphan is not None:
+            try:
+                await run_in_threadpool(_engine_post, PATH_END, {"sessionId": orphan}, timeout=END_TIMEOUT)
+            except CallError:
+                pass
         raise _fail_start(CallError(502, "basht_unavailable"), now)
     with _lock:
         if len(_calls) > 50:
@@ -304,13 +339,13 @@ async def start(body: StartBody, _: ServiceCall = Depends(owner_service_call), s
 
 class ToolBody(BaseModel):
     sessionId: str = Field(pattern=ID_RE.pattern)
-    callId: str = Field(pattern=ID_RE.pattern)
+    callId: str = Field(pattern=CALL_ID_RE.pattern)
     name: str
     args: dict[str, Any] = Field(default_factory=dict)
 
 
 @router.post("/tool")
-async def tool(body: ToolBody, _: ServiceCall = Depends(owner_service_call), settings: Settings = Depends(get_settings)):
+async def tool(body: ToolBody, _: ServiceCall = Depends(owner_service_call), settings: Settings = Depends(get_settings), __: None = Depends(_require_on)):
     """Forwards the provider's `openclaw_agent_consult` call to the engine and returns its result text (what the provider speaks)."""
     _require_on(settings)
     if body.name != TOOL_NAME:  # only the one read-only consult tool is ever forwarded
@@ -344,7 +379,7 @@ class EndBody(BaseModel):
 
 
 @router.post("/end")
-async def end(body: EndBody, _: ServiceCall = Depends(owner_service_call), settings: Settings = Depends(get_settings)):
+async def end(body: EndBody, _: ServiceCall = Depends(owner_service_call), settings: Settings = Depends(get_settings), __: None = Depends(_require_on)):
     """Ends the call on the engine (frees the one concurrent slot). Idempotent for the app: an already-ended session is `ok` too."""
     _require_on(settings)
     now = time.monotonic()

@@ -95,6 +95,12 @@ def test_flag_off_every_route_is_404_and_the_engine_is_never_called(client, eng,
     assert eng.calls == []
 
 
+@pytest.mark.parametrize("route,body", [("start", {"language": "arabic; drop"}), ("tool", {"sessionId": "bad id", "name": 1}), ("tool", {}), ("end", {"sessionId": ""}), ("end", {})])
+def test_flag_off_an_invalid_body_is_404_not_422(client, eng, route, body):
+    r = post(client, route, body)
+    assert r.status_code == 404 and r.json()["detail"] == {"code": "voice_call_unavailable"} and eng.calls == []
+
+
 @pytest.mark.parametrize("value", ["", "1", "true", "ON", "yes", "off"])
 def test_only_the_exact_value_on_turns_the_flag_on(client, eng, monkeypatch, value):
     monkeypatch.setenv("BASHT_VOICE_CALL", value)
@@ -296,7 +302,7 @@ def test_only_the_consult_tool_is_ever_forwarded(client, eng, on, name):
     assert r.status_code == 400 and engine_calls(eng, vc.PATH_TOOL) == []
 
 
-@pytest.mark.parametrize("bad", [{"sessionId": ""}, {"sessionId": "../x"}, {"sessionId": "a" * 101}, {"callId": ""}, {"callId": "a b"}, {"args": "text"}, {"args": [1]}])
+@pytest.mark.parametrize("bad", [{"sessionId": ""}, {"sessionId": "../x"}, {"sessionId": "a" * 129}, {"sessionId": "a.b"}, {"callId": "a" * 129}, {"callId": ""}, {"callId": "a b"}, {"args": "text"}, {"args": [1]}])
 def test_tool_ids_and_args_are_validated(client, eng, on, bad):
     assert post(client, "tool", {**TOOL, **bad}).status_code == 422 and engine_calls(eng, vc.PATH_TOOL) == []
 
@@ -377,3 +383,81 @@ def test_the_call_state_is_bounded(client, eng, on):
         eng.replies[vc.PATH_START] = {**START_OK, "sessionId": f"call_{i:04d}"}
         post(client, "start", {})
     assert len(vc._calls) <= 51  # noqa: SLF001
+
+
+# ── review fixes: timeouts, orphans, endsAt, ids, event loop ─────────────────────────────────────────────────────────────────────
+def test_start_outlasts_the_engines_own_worst_case():
+    assert vc.START_TIMEOUT >= 45.0  # engine: 10 s connect + 30 s create (the BFF waits longer still)
+
+
+def test_start_timeout_reaches_the_engine_call(client, eng, on):
+    post(client, "start", {})
+    assert engine_calls(eng, vc.PATH_START)[0]["timeout"] == vc.START_TIMEOUT
+
+
+@pytest.mark.parametrize("bad", [{"sessionId": "a" * 129}, {"model": "gpt realtime"}, {"voice": ""}, {"maxDurationSec": 5}, {"maxDurationSec": 4000},
+                                 {"clientSecret": "has space 0123456789"}, {"offerUrl": "https://evil.example/x"}])
+def test_a_refused_start_answer_hangs_the_engines_call_up_when_its_id_can_be_read(client, eng, on, bad):
+    eng.replies[vc.PATH_START] = {**START_OK, **bad}
+    r = post(client, "start", {})
+    assert r.status_code == 502 and "ek_" not in r.text
+    ends = engine_calls(eng, vc.PATH_END)
+    if len(bad.get("sessionId", "")) > 128:
+        assert ends == []  # not an id the engine could hold either
+    else:
+        assert [json.loads(c["body"]) for c in ends] == [{"sessionId": SID}]
+    assert SID not in json.dumps(audit_log.recent(50))
+
+
+def test_a_failing_cleanup_end_does_not_change_the_answer(client, eng, on):
+    eng.replies[vc.PATH_START] = {**START_OK, "model": "a b"}
+    eng.replies[vc.PATH_END] = URLError("down")
+    r = post(client, "start", {})
+    assert r.status_code == 502 and r.json()["detail"] == {"code": "basht_unavailable"}
+
+
+def test_ids_follow_the_engines_shapes(client, eng, on):
+    ok = {**TOOL, "sessionId": "s" * 128, "callId": "call_a.b:c-1" + "x" * 100}
+    assert post(client, "tool", ok).status_code == 200
+    assert json.loads(engine_calls(eng, vc.PATH_TOOL)[0]["body"])["toolCallId"] == ok["callId"]
+    assert post(client, "end", {"sessionId": "s" * 128}).status_code == 200
+    assert post(client, "end", {"sessionId": "a.b"}).status_code == 422  # a session id has no '.' or ':'
+
+
+def test_ends_at_is_forwarded_only_inside_the_call_window(client, eng, on):
+    import time as _t
+    now = _t.time() * 1000
+    good = int(now + 590_000)
+    eng.replies[vc.PATH_START] = {**START_OK, "endsAt": good}
+    assert post(client, "start", {}).json()["endsAt"] == good
+    for bad in (now - 120_000, now + 600_000 + 120_000, "soon", None, True, 0, -5, float("inf") if False else 1e18):
+        vc.reset_limits()
+        eng.replies[vc.PATH_START] = {**START_OK, "endsAt": bad}
+        r = post(client, "start", {})
+        assert r.status_code == 200 and "endsAt" not in r.json(), bad
+    from datetime import datetime, timezone
+    iso = datetime.fromtimestamp((now + 300_000) / 1000, timezone.utc).isoformat().replace("+00:00", "Z")
+    vc.reset_limits()
+    eng.replies[vc.PATH_START] = {**START_OK, "endsAt": iso}
+    assert abs(post(client, "start", {}).json()["endsAt"] - (now + 300_000)) < 5_000
+    vc.reset_limits()
+    eng.replies[vc.PATH_START] = {k: v for k, v in START_OK.items() if k != "endsAt"}
+    assert "endsAt" not in post(client, "start", {}).json()
+
+
+def test_the_engine_status_lookup_never_runs_on_the_event_loop(client, eng, on, monkeypatch):
+    import asyncio
+    seen = {}
+    real = bc._engine_status_raw
+
+    def spy():
+        try:
+            asyncio.get_running_loop()
+            seen["on_loop"] = True
+        except RuntimeError:
+            seen["on_loop"] = False
+        return real()
+
+    monkeypatch.setattr(bc, "_engine_status_raw", spy)
+    assert post(client, "start", {}).status_code == 200
+    assert seen == {"on_loop": False}

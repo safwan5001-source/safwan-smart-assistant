@@ -28,7 +28,7 @@ Behaviour:
 
 - **API** (owner-authenticated, signed): `start` asks the engine for one ephemeral Realtime session and returns it once; `tool` forwards
   `openclaw_agent_consult` only (any other name is refused before the engine); `end` frees the call and is idempotent. Rate limits
-  (start 5/min and 30/h, tool 30/min, end 20/min), payload caps (args 16 KiB, result 12 000 chars, engine answer 64 KiB), honest error mapping
+  (start 5/min and 30/h, tool 30/min, end 20/min; best-effort only, see §3), payload caps (args 16 KiB, result 12 000 chars, engine answer 64 KiB), honest error mapping
   to fixed codes + an allowlisted `reason` (engine text never reaches the app). `start` first checks that the engine advertises `voice.call.v1`.
 - **UI** (`/chat/call`, RTL Arabic): states connecting, listening, thinking, speaking, ended, error. End button, timer (with a near-limit
   warning and an automatic end at the maximum duration), mute, transcript strip. The microphone is requested inside the tap, before the engine
@@ -62,7 +62,15 @@ Nothing is guessed. No new Vercel/Railway variables were set; none are needed to
   scopes only and fails closed on a wider grant (an owner/write scope would open owner tools). Approvals stay in text cards, never voice.
 - **CSP**: the call page alone is loosened to `connect-src … https://api.openai.com`; every other route's policy is unchanged (tested: no other
   route contains `openai`).
-- **Bounded**: one call at a time, a hard maximum duration, a daily budget (engine), start/tool/end limits in API and BFF.
+- **Bounded**: one call at a time, a hard maximum duration, a daily budget and the start rate limit: **the engine is the real limiter**.
+  The API and BFF rate limits (in-memory, per instance) are only a courtesy against accidental loops: on serverless every instance has its
+  own counters, so they are **not** a protection and must not be relied on. The BFF gives `end` its own bucket so tool traffic can never block a hang-up.
+- **No orphan calls**: if the engine opens a call whose answer the API refuses (bad shape, foreign offer URL), the API hangs that call up
+  (`/voice/call/end`, best effort) before answering the error. `start` waits 45 s in the API and 50 s in the BFF (the engine may spend 10 s
+  linking + 30 s creating); `app/api/basht/[...path]/route.ts` sets `maxDuration = 120` (a consult `tool` waits up to 105 s). **This needs a platform
+  plan that allows a 120 s function** (Fluid compute / Pro); on a plan capped lower (e.g. 60 s) lower the BFF timeouts and `maxDuration` together.
+- **Hang-up time**: the page fixes it when the engine answers (`min(endsAt, now + maxDurationSec)`, `endsAt` forwarded only when inside the call
+  window, else ignored), not when the data channel opens; a tool answer `session_ended` closes the peer connection and microphone locally.
 
 ## 4. Rollback
 
@@ -82,8 +90,8 @@ with the capability false there is no way to reach the call page except typing t
 
 | Suite | Result |
 |---|---|
-| API `uv run --frozen pytest -q` | 1295 passed, 1203 skipped (skips = PostgreSQL-only tests); 83 are B8-3 |
-| Web `vitest run` | 111 files, 2138 tests passed; 68 are B8-3 (`b8-3-bff` 11, `b8-3-call` 40, `b8-3-ui` 17) |
+| API `uv run --frozen pytest -q` | see the PR (skips = PostgreSQL-only tests); `test_basht_voice_call.py` has 103 tests |
+| Web `vitest run` | all pass; B8-3: `b8-3-bff` 15, `b8-3-call` 47, `b8-3-ui` 18 |
 | Web `tsc --noEmit` | clean |
 | Web `eslint` | 0 errors (3 pre-existing warnings in other files) |
 | Web `pnpm build` | OK |
@@ -115,3 +123,16 @@ from the engine (re-validated). The engine's `daily_budget_exhausted` is a 429 a
 4. **Owner acceptance**, including the voice difference (Cedar is not BASHT's approved voice: decision D-B8-2) and an end-to-end approvals
    test (a consult that needs an approval must answer by pointing to the text card, never approve by voice).
 5. Setting `BASHT_VOICE_CALL=on` on the engine **and** the API, only after items 1-4; the web needs no variable.
+
+## 9. Before activation: the independent review's prerequisites (NOT done; listed so nobody assumes they are)
+
+1. **Real-browser CSP check** (Playwright, a real document load): `/chat` → tap the call entry → `/chat/call` loads with the call-page CSP and the SDP
+   request to `api.openai.com` is allowed; after leaving the page `/chat` has its original CSP again. Unit tests only prove the header rules and
+   that the entry/exits are full navigations.
+2. **Canary on the exact production configuration**: `commands.ownerAllowFrom` must **not** contain `gateway-client`; the voice link must use a
+   `read` + `talk`-only `BASHT_VOICE_GATEWAY_TOKEN` (the engine fails closed on a wider grant: prove it on the real gateway).
+3. **Taint / exfiltration decision**: whether the consult may use `web_fetch` / `web_search` while a call is open (data read from the owner's
+   business could be sent out through a fetched URL) — a written decision, and the matching tool restriction if the answer is no.
+4. **OpenAI project spend cap** set on the project that owns the realtime key (the engine's daily budget limits seconds, not money).
+5. **B8-1 approvals end-to-end test**: a consult that needs an approval answers by pointing to the text card; nothing is approved by voice.
+6. **iPhone test list** (see §8).

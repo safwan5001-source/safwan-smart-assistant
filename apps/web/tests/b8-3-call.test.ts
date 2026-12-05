@@ -490,3 +490,83 @@ describe("B8-3 call: the provider exchange", () => {
     expect(await exchangeSdpWithProvider(a, (async () => new Response("<html>", { status: 200 })) as unknown as typeof fetch).catch((e: CallError) => e.code)).toBe("provider_rejected");
   });
 });
+
+describe("B8-3 call: review fixes (hang-up time, a session the engine ended, a cancelled call never touches a newer one)", () => {
+  it("the hang-up time is fixed when the engine answers, not when the data channel opens", async () => {
+    const r = rig(); r.pc.autoOpen = false;
+    const p = r.call.start();
+    await tick(); await tick();
+    r.advance(15_000);            // the provider connection took 15 s
+    r.pc.dc.open(); await p; await tick();
+    expect(r.call.get()).toMatchObject({ phase: "listening", maxMs: 105_000 }); // 120 s from the engine's answer, not from the open
+    r.advance(104_000); await tick();
+    expect(r.call.get().phase).toBe("listening");
+    r.advance(1_000); await tick();
+    expect(r.call.get()).toMatchObject({ phase: "ended", endedBy: "limit" });
+    expect(r.api.end).toHaveBeenCalledWith(START.sessionId, {});
+  });
+
+  it("hangs up at the engine's endsAt when that is earlier, and ignores an implausible one", async () => {
+    const early = rig({}, { ...START, endsAt: 1_000_000 + 60_000 }); await early.live();
+    expect(early.call.get().maxMs).toBe(60_000);
+    early.advance(60_000); await tick();
+    expect(early.call.get()).toMatchObject({ phase: "ended", endedBy: "limit" });
+    for (const endsAt of [1_000_000 - 5_000, 1_000_000 + 3_000, 1_000_000 + 120_000 + 31_000, Number.NaN, 5]) {
+      const r = rig({}, { ...START, endsAt }); await r.live();
+      expect(r.call.get().maxMs, String(endsAt)).toBe(120_000); // a skewed clock cannot end the call at once or stretch it
+    }
+  });
+
+  it("a tool answer saying the session is over hangs up locally: peer closed, mic stopped, engine told", async () => {
+    const r = rig(); await r.live();
+    r.api.tool.mockRejectedValue(new CallError("session_ended", "session_expired"));
+    r.pc.dc.emit({ type: "response.function_call_arguments.done", call_id: "call_x", name: CONSULT_TOOL, arguments: JSON.stringify({ question: "س" }) });
+    await tick(); await tick();
+    expect(r.call.get()).toMatchObject({ phase: "error", error: { code: "session_ended" } });
+    expect(r.pc.closed).toBe(true); expect(r.mic.stopped).toBe(true);
+    expect(r.api.end).toHaveBeenCalledWith(START.sessionId, {});
+    expect(r.pc.dc.sent).toEqual([]); // nothing is said into a dead call
+  });
+  it("any other tool failure keeps the call going", async () => {
+    const r = rig(); await r.live();
+    r.api.tool.mockRejectedValue(new CallError("unavailable"));
+    r.pc.dc.emit({ type: "response.function_call_arguments.done", call_id: "call_y", name: CONSULT_TOOL, arguments: JSON.stringify({ question: "س" }) });
+    await tick(); await tick();
+    expect(r.call.get().phase).not.toBe("error"); expect(r.pc.closed).toBe(false);
+  });
+
+  it("a call ended while its microphone is pending releases ONLY that stream and never the playback of a newer call", async () => {
+    const stopAudio = vi.fn();
+    let grant!: (s: StreamLike) => void;
+    const lateMic = track();
+    const first = rig({ stopAudio, getMic: () => new Promise<StreamLike>((res) => { grant = res; }) });
+    const p1 = first.call.start();
+    await tick();
+    await first.call.end(); // the user cancelled while the permission prompt was open
+    expect(first.call.get().phase).toBe("ended");
+    const second = rig({ stopAudio }); await second.live();   // a NEW call starts and plays audio
+    stopAudio.mockClear();
+    grant(stream(lateMic));                                    // the first prompt resolves late
+    await p1; await tick();
+    expect(lateMic.stopped).toBe(true);                        // its own microphone is released
+    expect(stopAudio).not.toHaveBeenCalled();                  // the shared audio element is not touched
+    expect(second.call.get().phase).toBe("listening");
+    expect(second.mic.stopped).toBe(false); expect(second.pc.closed).toBe(false);
+    expect(first.call.get().phase).toBe("ended");              // the cancelled call is not turned into an error either
+    expect(first.api.start).not.toHaveBeenCalled();
+  });
+  it("a late microphone refusal or engine refusal of a cancelled call changes nothing", async () => {
+    const stopAudio = vi.fn();
+    let deny!: (e: unknown) => void;
+    const a = rig({ stopAudio, getMic: () => new Promise<StreamLike>((_, rej) => { deny = rej; }) });
+    const pa = a.call.start(); await tick(); await a.call.end();
+    stopAudio.mockClear();
+    deny({ name: "NotAllowedError" }); await pa; await tick();
+    expect(a.call.get()).toMatchObject({ phase: "ended", error: null }); expect(stopAudio).not.toHaveBeenCalled();
+    let fail!: (e: unknown) => void;
+    const b = rig({ stopAudio }); b.api.start.mockImplementation(() => new Promise<CallStart>((_, rej) => { fail = rej; }));
+    const pb = b.call.start(); await tick(); await b.call.end(); stopAudio.mockClear();
+    fail(new CallError("busy")); await pb; await tick();
+    expect(b.call.get()).toMatchObject({ phase: "ended", error: null }); expect(stopAudio).not.toHaveBeenCalled();
+  });
+});

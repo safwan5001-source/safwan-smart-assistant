@@ -116,8 +116,8 @@ describe("B8-3 BFF: the door", () => {
 
   it("the call has its own budget and never uses the send/read budgets", async () => {
     backend.mockResolvedValue(ok(200, { ok: true }));
-    for (let i = 0; i < 40; i++) expect((await post("end", { sessionId: SID })).status).toBe(200);
-    expect((await post("end", { sessionId: SID })).status).toBe(429);
+    for (let i = 0; i < 40; i++) expect((await post("tool", TOOL)).status).not.toBe(429);
+    expect((await post("tool", TOOL)).status).toBe(429);
     // sends are still possible: their own budget was not touched
     backend.mockResolvedValueOnce(ok(200, { run_id: "d65fc949-4113-4cbe-a1a1-29f47545d14c" }));
     expect((await handleBashtChat(req("POST", "send", { ...authed, body: { message: "x" } }), ["send"], deps())).status).toBe(200);
@@ -152,5 +152,36 @@ describe("B8-3 BFF: flag off = nothing else changed", () => {
     backend.mockResolvedValueOnce(ok(404, { detail: { code: "voice_call_unavailable" } }));
     const r = await post("start", {});
     expect([r.status, await r.json()]).toEqual([400, { error: "voice_call_unavailable", reason: "disabled" }]);
+  });
+});
+
+describe("B8-3 BFF: review fixes", () => {
+  it("start waits longer than the API does for the engine, and the route may live that long", async () => {
+    backend.mockResolvedValueOnce(ok(200, START));
+    await post("start", {});
+    expect(backend.mock.calls[0][0].timeoutMs).toBeGreaterThanOrEqual(50_000);
+    expect(readFileSync(join(__dirname, "..", "app/api/basht/[...path]/route.ts"), "utf8")).toMatch(/export const maxDuration = (1[0-9]{2}|[2-9][0-9]{2});/);
+    expect(backend.mock.calls[0][0].timeoutMs).toBeLessThan(120_000);
+  });
+  it("ids follow the engine: a call id up to 128 chars, a provider tool-call id with '.' and ':'", async () => {
+    backend.mockResolvedValue(ok(200, { result: "x" }));
+    expect((await post("tool", { ...TOOL, sessionId: "s".repeat(128), callId: "call_a.b:c-" + "x".repeat(100) })).status).toBe(200);
+    for (const bad of [{ sessionId: "s".repeat(129) }, { sessionId: "a.b" }, { callId: "c".repeat(129) }, { callId: "a b" }]) expect((await post("tool", { ...TOOL, ...bad })).status, JSON.stringify(bad)).toBe(400);
+    expect((await post("end", { sessionId: "s".repeat(128) })).status).toBe(200);
+    expect((await post("end", { sessionId: "a.b" })).status).toBe(400);
+  });
+  it("start forwards the engine's endsAt only inside the call window", () => {
+    const now = Date.now();
+    expect(startView({ ...START, endsAt: now + 590_000 })).toMatchObject({ endsAt: now + 590_000 });
+    for (const endsAt of [now - 120_000, now + 600_000 + 120_000, "soon", null, Number.NaN, 0]) expect(startView({ ...START, endsAt }), String(endsAt)).not.toHaveProperty("endsAt");
+  });
+  it("end has its own budget: tool traffic can never rate-limit an end", async () => {
+    backend.mockResolvedValue(ok(200, { result: "x" }));
+    let limited = 0;
+    for (let i = 0; i < 60; i++) if ((await post("tool", TOOL)).status === 429) limited++;
+    expect(limited).toBeGreaterThan(0); // the shared budget is spent
+    backend.mockResolvedValue(ok(200, { ok: true }));
+    const r = await post("end", { sessionId: SID });
+    expect(r.status).toBe(200); expect(await r.json()).toEqual({ ok: true });
   });
 });

@@ -68,7 +68,7 @@ const VOICE_CODES: Record<string, number> = { voice_unavailable: 503, no_speech:
 const newLimiters = () => ({ unlockFail: createFailureLimiter(5, 60_000), read: createLimiter(240, 60_000), write: createLimiter(30, 60_000), voice: createLimiter(60, 60_000),
   upload: createLimiter(20, 60_000),
   // B8-3: the realtime call has its own budget (a call = one start, a consult per question, one end), apart from sends and reads
-  call: createLimiter(40, 60_000) });
+  call: createLimiter(40, 60_000), callEnd: createLimiter(30, 60_000) });
 let limiters = newLimiters();
 export const resetBashtLimits = () => { limiters = newLimiters(); resetSyncState(); resetFilesState(); };
 /** B6: POST routes that only READ (or move a read marker forward, idempotently) are counted in the door's READ budget, so a
@@ -186,7 +186,7 @@ export async function handleBashtChat(req: Request, path: string[], deps: Deps =
   const voice = route === "speak" || route === "transcribe";
   const upload = req.method === "POST" && route === "files"; // B7: a document upload (its own budget)
   const voiceCall = route.startsWith("voice-call/"); // B8-3: the realtime call (its own budget)
-  if (!(voice ? limiters.voice : voiceCall ? limiters.call : upload ? limiters.upload : write && !READ_POSTS.has(route) ? limiters.write : limiters.read)("owner", now)) {
+  if (!(voice ? limiters.voice : voiceCall ? (route === "voice-call/end" ? limiters.callEnd : limiters.call) : upload ? limiters.upload : write && !READ_POSTS.has(route) ? limiters.write : limiters.read)("owner", now)) {
     if (upload && req.body) await req.body.cancel().catch(() => {});
     return err("rate_limited", 429, upload ? { "Retry-After": "15" } : {});
   }
