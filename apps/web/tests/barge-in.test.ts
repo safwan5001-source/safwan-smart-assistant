@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { BARGE_DEFAULTS, BARGE_TICK_MS, createBargeInDetector, startBargeMonitor, type BargeEnv, type LevelSource } from "@/lib/barge-in";
 import { createMediaSessionBinder, type MediaSessionLike } from "@/lib/media-session";
+import { routeMediaResume, setVoiceResumeRoute } from "@/lib/basht-voice";
 
 /** Drives a detector with a scripted level (one value per 50 ms tick) and returns the state after each tick. */
 const run = (levels: number[], o = {}) => {
@@ -26,7 +27,7 @@ describe("barge-in detector (state machine)", () => {
     expect(d.threshold()).toBeLessThanOrEqual(BARGE_DEFAULTS.maxOn);
   });
 
-  it("the bar only rises while armed: a louder passage of BASHT's reply does not become a false trigger", () => {
+  it("the bar only rises while armed: a SLOWLY rising echo (a ramp) of BASHT's reply does not become a false trigger", () => {
     const d = createBargeInDetector();
     d.start(0);
     let t = 0;
@@ -37,6 +38,44 @@ describe("barge-in detector (state machine)", () => {
     for (let v = 0.025; v <= 0.055; v += 0.005) feed(v, 400); // the echo grows slowly, still below the bar
     expect(d.threshold()).toBeGreaterThanOrEqual(bar0); // never lower
     expect(d.state()).toBe("armed");
+  });
+
+  it("a STEP change (a sudden jump above the bar) is the owner's speech to the detector — unless it lands on a chunk boundary, where the bar is re-measured", () => {
+    const mk = () => {
+      const d = createBargeInDetector(); d.start(0);
+      let t = 0;
+      const feed = (v: number, ms: number) => { let s = ""; for (let i = 0; i < ms / BARGE_TICK_MS; i++) { t += BARGE_TICK_MS; s = d.tick(v, t); } return s; };
+      return { d, feed, now: () => t };
+    };
+    // inside one chunk: the echo jumps from 0.02 (bar 0.06) to 0.1 and stays — indistinguishable from speech; this is the documented limit
+    const inChunk = mk();
+    inChunk.feed(0.02, 650);
+    expect(inChunk.feed(0.1, 500)).toBe("triggered");
+    // the same jump, but it is the next chunk starting (a louder passage / file): recalibrate first, and it never triggers
+    const boundary = mk();
+    boundary.feed(0.02, 650);
+    boundary.d.recalibrate(boundary.now());
+    expect(boundary.d.state()).toBe("calibrating");
+    expect(boundary.feed(0.1, 600)).toBe("armed"); // calibrated on the louder chunk: bar = 3 × 0.1
+    expect(boundary.d.threshold()).toBeCloseTo(0.3, 3);
+    expect(boundary.feed(0.1, 5000)).toBe("armed"); // and stays quiet for as long as that chunk plays
+    expect(boundary.feed(0.6, 500)).toBe("triggered"); // the owner talking over it still counts
+  });
+
+  it("recalibrate does nothing while calibrating, while the owner is speaking, after a trigger or when stopped", () => {
+    const d = createBargeInDetector();
+    d.recalibrate(0); expect(d.state()).toBe("idle"); // not started
+    d.start(0);
+    let t = 0;
+    const feed = (v: number, ms: number) => { let s = ""; for (let i = 0; i < ms / BARGE_TICK_MS; i++) { t += BARGE_TICK_MS; s = d.tick(v, t); } return s; };
+    feed(0.02, 300);
+    d.recalibrate(t); // still calibrating: the first window is not restarted
+    expect(feed(0.02, 350)).toBe("armed"); // (calibrated 650 ms after the start, not 650 after the call)
+    feed(0.3, 150);
+    expect(d.state()).toBe("speech");
+    d.recalibrate(t); expect(d.state()).toBe("speech"); // the owner's voice is not absorbed into the bar
+    expect(feed(0.3, 300)).toBe("triggered");
+    d.recalibrate(t); expect(d.state()).toBe("triggered");
   });
 
   it("the owner talking over BASHT triggers after the sustain time, not before", () => {
@@ -165,6 +204,24 @@ describe("barge-in monitor (fake analyser)", () => {
     expect(r.stats()).toEqual({ cleared: 1, closed: 1, ticking: false });
   });
 
+  it("recalibrate() at a chunk boundary: the louder next chunk does not trigger; without it the same step does", async () => {
+    const script = (t: number) => (t < 20 ? 0.02 : 0.1); // the echo steps up at tick 20 (the next chunk is louder)
+    const plain = monitorRig(script);
+    const onPlain = vi.fn();
+    await startBargeMonitor(plain.env, onPlain);
+    plain.step(50);
+    expect(onPlain).toHaveBeenCalledTimes(1); // the step alone is taken for the owner (documented limit)
+    const r = monitorRig(script);
+    const onBarge = vi.fn();
+    const m = await startBargeMonitor(r.env, onBarge);
+    r.step(19); m!.recalibrate(); // the new chunk starts just before the step
+    r.step(60);
+    expect(onBarge).not.toHaveBeenCalled();
+    expect(r.stats().ticking).toBe(true); // still watching
+    m!.stop(); m!.recalibrate(); // after stop it is inert
+    expect(r.stats()).toEqual({ cleared: 1, closed: 1, ticking: false });
+  });
+
   it("an onBarge that throws does not break the monitor's cleanup", async () => {
     const r = monitorRig((t) => (t < 14 ? 0.02 : 0.25));
     await startBargeMonitor(r.env, () => { throw new Error("boom"); });
@@ -200,6 +257,22 @@ describe("MediaSession binder", () => {
     r.b.update("idle");
     expect(r.s.metadata).toBeNull(); expect(r.s.playbackState).toBe("none");
     expect(r.handlers.get("stop")).toBeNull();
+  });
+
+  it("the «play» action goes to the live session first (its loop waits for its own resume); with none, to the player directly", () => {
+    const direct = vi.fn();
+    routeMediaResume(direct); expect(direct).toHaveBeenCalledTimes(1); // no route registered
+    const route = vi.fn(() => true);
+    const off = setVoiceResumeRoute(route);
+    routeMediaResume(direct);
+    expect(route).toHaveBeenCalledTimes(1); expect(direct).toHaveBeenCalledTimes(1); // the route took the press
+    route.mockReturnValueOnce(false); routeMediaResume(direct); expect(direct).toHaveBeenCalledTimes(2); // it declined
+    route.mockImplementationOnce(() => { throw new Error("boom"); }); routeMediaResume(direct); expect(direct).toHaveBeenCalledTimes(3); // it threw
+    const other = vi.fn(() => true);
+    const off2 = setVoiceResumeRoute(other);
+    off(); // a stale unregister (an older screen closing) must not remove the newer route
+    routeMediaResume(direct); expect(other).toHaveBeenCalledTimes(1); expect(direct).toHaveBeenCalledTimes(3);
+    off2(); routeMediaResume(direct); expect(direct).toHaveBeenCalledTimes(4);
   });
 
   it("is a no-op where MediaSession does not exist or throws", () => {

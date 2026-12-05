@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  createStreamChunker, cutAt, FIRST_CHUNK_MAX, LATER_CHUNK_MAX, MAX_SPEAK_CHARS, SECOND_CHUNK_MAX, SOFT_FIRST_AT, splitForLatency, splitForSpeech,
+  createStreamChunker, cutAt, FIRST_CHUNK_MAX, LATER_CHUNK_MAX, MAX_SPEAK_CHARS, SECOND_CHUNK_MAX, SECOND_MIN_EMIT, SOFT_FIRST_AT, splitForLatency, splitForSpeech,
 } from "@/lib/speech-stream";
 
 const words = (n: number, w = "كلمة") => Array.from({ length: n }, () => w).join(" ");
@@ -44,6 +44,32 @@ describe("splitForLatency: the first chunk is short, the text is the same", () =
     expect(huge.join("").length).toBe(4000);
   });
 
+  it("later chunks are longer (fewer /speak requests): first ≤ 120, second ≤ 400, then up to the 1500 hard cap", () => {
+    expect(SECOND_CHUNK_MAX).toBe(400);
+    expect(LATER_CHUNK_MAX).toBe(MAX_SPEAK_CHARS);
+    const text = Array.from({ length: 40 }, () => sentence(95)).join(" "); // ≈ 3900 characters
+    const c = splitForLatency(text);
+    expect(c[0].length).toBeLessThanOrEqual(FIRST_CHUNK_MAX);
+    expect(c[1].length).toBeGreaterThan(260); // the old second-chunk cap
+    expect(c[1].length).toBeLessThanOrEqual(SECOND_CHUNK_MAX);
+    expect(c[2].length).toBeGreaterThan(600); // the old later cap
+    expect(c.every((x) => x.length <= MAX_SPEAK_CHARS)).toBe(true);
+    expect(c.length).toBeLessThanOrEqual(6); // was 9+ with the old caps
+    expect(c.join(" ")).toBe(text);
+  });
+
+  it("a reply of unpunctuated lines (a bullet list) is split at the line breaks, not left to wait for a clause", () => {
+    const lines = ["الشحنة الأولى وصلت إلى جدة", "الشحنة الثانية في الطريق إلى الرياض", "الشحنة الثالثة تنتظر التحميل في المستودع"];
+    const c = splitForLatency(lines.join("\n"));
+    expect(c[0].length).toBeLessThanOrEqual(FIRST_CHUNK_MAX);
+    expect(c[0]).toContain(lines[0]);
+    expect(c.join(" ")).toBe(lines.join(" "));
+    // numbers are never split: a decimal point or a thousands separator is not a boundary
+    const n = splitForLatency("السعر 12.5 ريال للتر و1,243 ريالًا للبرميل\nوالمجموع 3.14 مليون");
+    expect(n.join(" ")).toBe("السعر 12.5 ريال للتر و1,243 ريالًا للبرميل والمجموع 3.14 مليون");
+    expect(n.some((x) => /\d$/.test(x.split(" ")[0]) && /^[.,]/.test(x))).toBe(false);
+  });
+
   it("empty text → nothing; the classic splitter is untouched (≤ 1500 per chunk, one chunk for a short reply)", () => {
     expect(splitForLatency("  \n ")).toEqual([]);
     expect(splitForSpeech("مرحبا. كيف حالك؟")).toEqual(["مرحبا. كيف حالك؟"]);
@@ -79,6 +105,31 @@ describe("stream chunker: speaks a sentence only once it is confirmed", () => {
     expect(fin.diverged).toBe(false);
     expect(got.join(" ")).toBe(`${A} ${B} ${C}`);
     expect(got[0]).toBe(A);
+  });
+
+  it("unpunctuated lines: the first chunk goes out as soon as two lines are confirmed — it does not wait for 150 characters", () => {
+    const k = createStreamChunker();
+    const l1 = "- الشحنة الأولى وصلت إلى جدة صباح اليوم", l2 = "- الشحنة الثانية في الطريق إلى الرياض", l3 = "- الشحنة الثالثة تنتظر";
+    expect(k.feed(l1)).toEqual([]); // one unfinished line: nothing yet
+    expect(k.feed(l1 + "\n" + l2.slice(0, 8))).toEqual([]); // (the line after the break is not confirmed, and the first alone is below the minimum)
+    const out = k.feed(l1 + "\n" + l2 + "\n" + l3.slice(0, 6));
+    expect(out).toHaveLength(1);
+    expect(out[0]).toBe("الشحنة الأولى وصلت إلى جدة صباح اليوم الشحنة الثانية في الطريق إلى الرياض");
+    expect(out[0].length).toBeLessThanOrEqual(FIRST_CHUNK_MAX);
+    const fin = k.finish(l1 + "\n" + l2 + "\n" + l3 + "\n- والرابعة غدًا");
+    expect(fin.diverged).toBe(false);
+    expect([out[0], ...fin.chunks].join(" ")).toBe("الشحنة الأولى وصلت إلى جدة صباح اليوم الشحنة الثانية في الطريق إلى الرياض الشحنة الثالثة تنتظر والرابعة غدًا");
+  });
+
+  it("while streaming, the second and later groups wait for a worthwhile size (fewer, longer chunks); the final text flushes the rest", () => {
+    const k = createStreamChunker();
+    const first = sentence(70), s2 = sentence(50), s3 = sentence(50), s4 = sentence(60);
+    expect(k.feed(first + " " + s2.slice(0, 5))).toEqual([first]);
+    // 50 + 50 characters is below the second chunk's minimum: held, not requested one sentence at a time
+    expect(SECOND_MIN_EMIT).toBeGreaterThan(110);
+    expect(k.feed(first + " " + s2 + " " + s3 + " " + s4.slice(0, 5))).toEqual([]);
+    const fin = k.finish(first + " " + s2 + " " + s3 + " " + s4);
+    expect(fin.chunks).toEqual([[s2, s3, s4].join(" ")]);
   });
 
   it("a first sentence that keeps going is cut at a clause so the voice can start", () => {

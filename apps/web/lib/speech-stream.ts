@@ -3,7 +3,8 @@
  *
  *  - `splitForSpeech` (unchanged behaviour): sentence-aligned chunks of ≤ MAX_SPEAK_CHARS, for the classic path.
  *  - `splitForLatency`: the same text, but the FIRST chunk is short (≈ one sentence, ≤ 120 chars) so the first sound arrives after a
- *    short TTS call instead of a long one; later chunks are sentence-grouped (≤ 260, then ≤ 600). Hard cap stays MAX_SPEAK_CHARS.
+ *    short TTS call instead of a long one; later chunks are sentence-grouped (second ≤ 400, then up to MAX_SPEAK_CHARS) so a live
+ *    reply costs few /speak requests (engine limit 30/min, BFF 60/min). Hard cap stays MAX_SPEAK_CHARS.
  *  - `createStreamChunker`: the same policy over a reply that is still being written. It is fed the CUMULATIVE partial text, hands out
  *    a chunk only once its sentence is confirmed (something follows it), and at the end reports whether the final text still extends
  *    what was already handed out ("diverged" otherwise — the caller then falls back to speaking the final text from the start).
@@ -15,14 +16,25 @@ export const MAX_SPEAK_CHARS = 1500;
 /** First chunk: ≈ one short sentence. Smaller than this is merged with the next sentence when it is already there. */
 export const FIRST_CHUNK_MAX = 120;
 export const FIRST_CHUNK_MIN = 40;
-export const SECOND_CHUNK_MAX = 260;
-export const LATER_CHUNK_MAX = 600;
-/** A later group is handed out as soon as it reaches this size (never waits to fill up while the reply streams). */
-export const MIN_EMIT = 60;
+export const SECOND_CHUNK_MAX = 400;
+export const LATER_CHUNK_MAX = MAX_SPEAK_CHARS;
+/**
+ * While a reply streams, a later group waits until it holds at least this much (or the reply is final): the second chunk
+ * `SECOND_MIN_EMIT`, the others `MIN_EMIT`. Fewer, longer chunks = fewer /speak requests per reply; the player simply waits
+ * («يجهّز الصوت») if the audio runs out before the next chunk is written.
+ */
+export const SECOND_MIN_EMIT = 120;
+export const MIN_EMIT = 200;
 /** A first sentence still unfinished after this many characters is cut at its last clause/word so the voice can start. */
 export const SOFT_FIRST_AT = 150;
 
 const SENTENCE_END = /(?<=[.!?؟…。\n])\s+/u;
+/**
+ * Boundaries for the latency-first grouping: the same, plus a single line break (speakableText already dropped list markers and empty
+ * lines, so a bullet list without punctuation is one item per line instead of one 150-character run). Never splits inside a number:
+ * a break needs a newline or whitespace AFTER sentence punctuation, so "12.5" and "1,243" are untouched.
+ */
+const BOUNDARY = /(?<=[.!?؟…。])\s+|\n\s*/u;
 const CLAUSE_END = /(?<=[،؛,;:])\s+/u;
 
 /** Pieces of `s` no longer than `max`: by clause, then by word, then (a single overlong word) by length. */
@@ -81,7 +93,7 @@ function plan(items: Item[], emitted: number, final: boolean): { chunks: string[
   while (i < q.length) {
     const first = n === 0;
     const cap = Math.min(MAX_SPEAK_CHARS, first ? FIRST_CHUNK_MAX : n === 1 ? SECOND_CHUNK_MAX : LATER_CHUNK_MAX);
-    const min = first ? FIRST_CHUNK_MIN : MIN_EMIT;
+    const min = first ? FIRST_CHUNK_MIN : n === 1 ? SECOND_MIN_EMIT : MIN_EMIT;
     const it = q[i];
     if (it.t.length > cap) {
       const cut = cutAt(it.t, cap, Math.min(min, cap));
@@ -108,7 +120,7 @@ function itemsOf(rest: string, final: boolean): { items: Item[]; tail: Item | nu
     const t = raw.trim();
     if (t) items.push({ t, s: at + (raw.length - raw.trimStart().length) });
   };
-  const re = new RegExp(SENTENCE_END.source, "gu");
+  const re = new RegExp(BOUNDARY.source, "gu");
   let start = 0, m: RegExpExecArray | null;
   while ((m = re.exec(rest))) { add(rest.slice(start, m.index), start); start = m.index + m[0].length; }
   const raw = rest.slice(start), t = raw.trim();

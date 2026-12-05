@@ -7,9 +7,11 @@
  *
  *  calibrating → armed → speech → triggered
  *   - calibrating: the first ~0.6 s of playback. The level seen here is the echo of BASHT's own voice (plus the room): it sets the
- *     bar. Nothing can trigger during it.
+ *     bar. Nothing can trigger during it. It runs AGAIN at the start of every chunk of the reply (`recalibrate`): chunks are separate
+ *     audio files and can be louder than the first one — a step like that would otherwise look like speech.
  *   - armed: waits for a level above the bar (`on`). The bar only ever rises while armed (slow average of what stays below it), so
- *     a louder passage of BASHT's reply does not become a false trigger.
+ *     a slowly louder passage of BASHT's reply does not become a false trigger. (A SUDDEN jump inside one chunk is
+ *     indistinguishable from the owner's voice; that is the known limit — see the notes.)
  *   - speech: hysteresis — it stays while the level is above `off` (= 60 % of `on`); a dip longer than `hangMs` falls back to armed.
  *   - triggered: speech lasted `sustainMs` (default 350 ms) — a click, a cough or a door does not interrupt BASHT.
  *
@@ -49,9 +51,15 @@ export function createBargeInDetector(o: Partial<BargeOpts> = {}) {
   let t0 = 0, sum = 0, n = 0, peak = 0;
   let on = c.minOn, floor = 0, speechAt = 0, lastLoud = 0;
   const off = () => on * c.offRatio;
+  const start = (now: number) => { state = "calibrating"; t0 = now; sum = 0; n = 0; peak = 0; on = c.minOn; floor = 0; speechAt = 0; lastLoud = 0; };
   return {
     /** (Re)starts from calibration. */
-    start(now: number) { state = "calibrating"; t0 = now; sum = 0; n = 0; peak = 0; on = c.minOn; floor = 0; speechAt = 0; lastLoud = 0; },
+    start,
+    /**
+     * A new chunk of BASHT's voice began: calibrate again over its first moments. Only from `armed`: while calibrating it is already
+     * doing that, and while the owner is speaking (or has triggered) their voice must not be absorbed into the bar.
+     */
+    recalibrate(now: number) { if (state === "armed") start(now); },
     stop() { state = "idle"; },
     tick(level: number, now: number): BargeState {
       if (state === "idle" || state === "triggered") return state;
@@ -94,7 +102,7 @@ export type BargeEnv = {
   now: () => number;
 };
 export const BARGE_TICK_MS = 50;
-export type BargeMonitor = { stop: () => void };
+export type BargeMonitor = { stop: () => void; recalibrate: () => void };
 
 /**
  * Starts watching. Resolves with a handle (`stop()` is idempotent and releases the microphone), or null when it could not start —
@@ -122,7 +130,7 @@ export async function startBargeMonitor(env: BargeEnv, onBarge: () => void, opts
     if (s === "triggered") { stop(); try { onBarge(); } catch { /* the caller's problem, not the monitor's */ } }
   }, BARGE_TICK_MS);
   if (done) cancel?.(); // stopped synchronously before `every` returned
-  return { stop };
+  return { stop, recalibrate: () => { if (!done) det.recalibrate(env.now()); } };
 }
 
 /** The browser's environment: getUserMedia with echo cancellation/noise suppression, and an AnalyserNode on the page's audio context. */

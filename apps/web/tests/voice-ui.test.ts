@@ -91,7 +91,7 @@ describe("voice-status gating", () => {
 });
 
 describe("«استمع»: states, labels and a stable id", () => {
-  const base: PlayerState = { id: null, phase: "idle", error: "", code: "", errorKind: "", errorReason: "", canResume: false };
+  const base: PlayerState = { id: null, phase: "idle", error: "", code: "", errorKind: "", errorReason: "", canResume: false, spoke: false };
   it("maps the player's honest phases for THIS reply only", () => {
     expect(listenState(base, "a")).toBe("ready");
     expect(listenState({ ...base, id: "a", phase: "preparing" }, "a")).toBe("preparing");

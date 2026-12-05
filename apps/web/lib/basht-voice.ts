@@ -107,6 +107,8 @@ export type PlayerState = {
   errorReason: VoiceReason | "";
   /** the same audio can continue with a fresh tap (blocked autoplay, an OS interruption) — no new /speak request */
   canResume: boolean;
+  /** B8-2: at least one chunk of this reply really played through (so an error now struck a LATER chunk, and the rest can stay text) */
+  spoke: boolean;
 };
 export type PlayResult = "done" | "stopped" | "error";
 /** B8-2: a reply spoken while it is still being written (see createVoicePlayer().playStream). */
@@ -184,10 +186,23 @@ export const PLAYER_ERRORS: Record<string, string> = {
   timeout: "تأخّر تجهيز صوت باشت طويلًا فأُوقف الطلب. اضغط «أعد المحاولة».",
   playback: "توقّف تشغيل الصوت على هذا الجهاز.",
 };
-const IDLE: PlayerState = { id: null, phase: "idle", error: "", code: "", errorKind: "", errorReason: "", canResume: false };
+const IDLE: PlayerState = { id: null, phase: "idle", error: "", code: "", errorKind: "", errorReason: "", canResume: false, spoke: false };
+
+/** Shown when BASHT's voice stops in the middle of a reply and the rest stays text (the live session keeps going). */
+export const REST_TEXT_NOTE = "توقّف صوت باشت في منتصف الرد؛ باقي الرد مكتوب في المحادثة.";
+/**
+ * B8-2: a failure of a LATER chunk (audio already played) that cannot be continued with a tap — a rate limit, a network drop, a
+ * timeout, a decode error — leaves the rest of that reply as text; the live session carries on and listens again. Not these:
+ * a lapsed sign-in (the app's sign-in redirect applies) and the engine saying its voice is unavailable (the honest notice ends
+ * the session as before). A failure of the FIRST chunk is never "the rest": nothing was spoken, so the session ends as before.
+ */
+export const restStaysText = (s: Pick<PlayerState, "phase" | "spoke" | "canResume" | "errorKind">): boolean =>
+  s.phase === "error" && s.spoke && !s.canResume && s.errorKind !== "unauthorized" && s.errorKind !== "unavailable";
 
 type Job = {
   id: string; chunks: string[]; ctl: AbortController; index: number; url: string; onPhase?: (p: PlayerPhase) => void;
+  /** a chunk of this job played through to its end */
+  spoke?: boolean;
   /** a streamed job: more chunks may still be appended (until `end()`); a plain job is fixed */
   open?: boolean;
   /** resolves the loop waiting for the next chunk of an open job */
@@ -315,6 +330,7 @@ export function createVoicePlayer(deps: PlayerDeps) {
         j.hook = null;
         if (my !== gen) return "stopped";
         voiceAvailability.set("speak", "yes"); // the voice is proven only once its audio really played through, not when the blob arrived
+        j.spoke = true;
         url.revoke(u); urls = urls.filter((x) => x !== u);
         if (i + 1 < j.chunks.length || j.open) { prefetch(); set({ phase: "preparing" }); }
       }
@@ -337,7 +353,7 @@ export function createVoicePlayer(deps: PlayerDeps) {
       const message = f.kind === "unavailable"
         ? (f.reason ? `صوت باشت غير متاح الآن. ${voiceReasonText(f.reason)}` : PLAYER_ERRORS.voice_unavailable)
         : PLAYER_ERRORS[f.code] ?? bashtErrorText(f.code);
-      set({ id: j.id, phase: "error", error: message, code: f.code, errorKind: f.kind, errorReason: f.reason ?? "", canResume: resumable });
+      set({ id: j.id, phase: "error", error: message, code: f.code, errorKind: f.kind, errorReason: f.reason ?? "", canResume: resumable, spoke: !!j.spoke });
       return "error";
     }
   };
@@ -450,6 +466,23 @@ function classify(e: unknown): { kind: PlayerErrorKind; code: string; reason?: V
 }
 
 export type VoicePlayer = ReturnType<typeof createVoicePlayer>;
+
+/**
+ * The lock-screen / control-centre «play» (MediaSession) continues a blocked or interrupted reply. A live session must be the one to
+ * continue it — its loop is waiting for its OWN resume (`resumePlayback`), so resuming the player behind its back would leave the
+ * loop stuck on «blocked» for good. The live screen registers its route; with none, the player is resumed directly.
+ * A route returns true when it took the press.
+ */
+let resumeRoute: (() => boolean) | null = null;
+export function setVoiceResumeRoute(f: () => boolean): () => void {
+  resumeRoute = f;
+  return () => { if (resumeRoute === f) resumeRoute = null; };
+}
+export function routeMediaResume(direct: () => void): void {
+  try { if (resumeRoute?.()) return; } catch { /* fall through to the player */ }
+  direct();
+}
+
 let shared: VoicePlayer | null = null;
 /** The ONE player of the app (one playback at a time, everywhere). Leaving the page stops it. */
 export function voicePlayer(): VoicePlayer {
@@ -458,7 +491,7 @@ export function voicePlayer(): VoicePlayer {
   const ms = createMediaSessionBinder(browserMediaSession, browserMediaMetadata, {
     stop: () => self?.stop(),
     canResume: () => !!self?.getSnapshot().canResume,
-    resume: () => { void self?.resume(); },
+    resume: () => routeMediaResume(() => { void self?.resume(); }),
   });
   shared = createVoicePlayer({
     speak: (t, s) => bashtClient.speak(t, s),
@@ -728,10 +761,17 @@ export type LiveDeps = {
    * B8-2 barge-in: while BASHT speaks, watches for the owner's voice. Resolves with a stop function, or null when it could not
    * start (the loop then works as before). Read at each reply; `bargeEnabled` is the switch.
    */
-  bargeIn?: (onBarge: () => void, live: () => boolean) => Promise<(() => void) | null> | (() => void) | null;
+  bargeIn?: (onBarge: () => void, live: () => boolean) => Promise<BargeHandle | null> | BargeHandle | null;
   bargeEnabled?: () => boolean;
   /** barge-in could not start this time (no microphone / context): say so once */
   onBargeOff?: () => void;
+  /**
+   * B8-2: BASHT's voice failed on a LATER chunk with something a tap cannot fix (a rate limit, a network drop): true = the rest of
+   * the reply stays text and the session goes on (read right after the player reported "error"). Absent → the session ends.
+   */
+  restStaysText?: () => boolean;
+  /** a short notice for the screen while the session goes on (the rest of a reply stays text) */
+  onNotice?: (msg: string) => void;
   /** speaks the reply; `onPlayer` reports the player's real phases (preparing / playing) */
   play: (text: string, onPlayer: (p: PlayerPhase) => void) => Promise<PlayResult>;
   stopPlay: () => void;
@@ -757,6 +797,8 @@ export type LiveDeps = {
   isHidden?: () => boolean;
   wait?: (ms: number) => Promise<void>;
 };
+/** A barge-in monitor's stop function; `recalibrate` re-measures BASHT's own echo at the start of each chunk. */
+export type BargeHandle = (() => void) & { recalibrate?: () => void };
 /** How long an earcon lasts (two short notes). */
 export const EARCON_MS = 350;
 export const MANUAL_LIMIT_TEXT = "انتهى الحد (60 ثانية) دون الضغط على «أنهِ دورك»، فأنهيت الجلسة ولم يُرسل شيء.";
@@ -786,10 +828,13 @@ export function createLiveSession(d: LiveDeps) {
   /** B8-2: the session generation whose `ask` is in flight (-1: none) — an interrupt then waits for the reply instead of dropping it */
   let askGen = -1;
   /** B8-2 barge-in: the running monitor's stop function (a placeholder while it is starting), its token, and the last-turn flags */
-  let stopBarge: (() => void) | null = null, bargeTok = 0, bargedLast = false, bargeOffSaid = false;
+  let stopBarge: BargeHandle | null = null, bargeTok = 0, bargedLast = false, bargeOffSaid = false;
   const wait = d.wait ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const to = (p: LivePhase, step: LiveStep = "") => { phase = p; d.onPhase(p, step); };
-  /** stops everything of the current session (no onEnd: used by start() inside the owner's gesture) */
+  /**
+   * Releases the barge-in monitor and invalidates its token: a monitor still opening is stopped the moment it finishes, and a
+   * callback of an old monitor can never interrupt a later turn. Idempotent (the stop function runs once).
+   */
   const disarmBarge = () => { bargeTok++; const f = stopBarge; stopBarge = null; try { f?.(); } catch { /* best effort */ } };
   /** Stop BASHT (speaking or fetching its voice) and listen again — the button, the interrupt and a barge-in all come here. */
   const doInterrupt = () => {
@@ -806,12 +851,16 @@ export function createLiveSession(d: LiveDeps) {
   };
   const end = (msg = "") => { const was = phase !== "idle"; halt(); if (msg) d.onError(msg); if (was || msg) d.onEnd?.(); };
 
-  /** Starts watching for the owner's voice while BASHT speaks (once per reply; null from the monitor = it could not start, say so once). */
+  /**
+   * Starts watching for the owner's voice while BASHT speaks (once per reply; null from the monitor = it could not start, say so once).
+   * `mine` is the monitor's whole authority: the token (this very arming), the session, and the switch — turning barge-in off
+   * silences a running monitor and a monitor that is still opening.
+   */
   const armBarge = (live: () => boolean) => {
     if (stopBarge || !d.bargeIn || !d.bargeEnabled?.()) return;
     const tok = ++bargeTok;
     stopBarge = () => {}; // "starting": a second «playing» does not start a second monitor
-    const mine = () => tok === bargeTok && live();
+    const mine = () => tok === bargeTok && live() && !!d.bargeEnabled?.();
     void Promise.resolve()
       .then(() => d.bargeIn!(() => { if (!mine()) return; bargedLast = true; doInterrupt(); }, mine))
       .then((stop) => {
@@ -828,6 +877,7 @@ export function createLiveSession(d: LiveDeps) {
     let quiet = 0;
     let settled: Promise<void> = Promise.resolve();
     while (live()) {
+      disarmBarge(); // no monitor of an earlier reply is ever alive while the microphone is open for a turn
       await settled; // the previous turn's route switch is over before the next one asks for the microphone
       if (!live()) return;
       if (micMuted || hidden) {
@@ -883,7 +933,12 @@ export function createLiveSession(d: LiveDeps) {
       to("thinking", "waiting");
       const onPlayer = (p: PlayerPhase) => {
         if (!live()) return;
-        if (p === "playing") { to("speaking"); armBarge(live); }
+        if (p === "playing") {
+          to("speaking");
+          // B8-2: barge-in only once the reply is complete. While it is still being written the loop is waiting for the ask, so an
+          // interruption could not listen yet — it stays a plain stop (the button) until the final text is in.
+          if (askGen !== my) { armBarge(live); stopBarge?.recalibrate?.(); } // a new chunk: BASHT's echo is measured again
+        }
         else if (p === "preparing" && phase !== "thinking") to("thinking", "voice");
       };
       // B8-2: with a streaming ask and a stream speaker the first sentence is spoken while the rest of the reply is still arriving
@@ -912,7 +967,7 @@ export function createLiveSession(d: LiveDeps) {
       if (askGen === my) askGen = -1;
       if (!live()) return;
       d.onReply?.(reply);
-      if (speakerMuted || skipVoice || hidden) { sp.v?.abort(); continue; } // muted / skipped / backgrounded: the reply stays text, no voice is requested
+      if (speakerMuted || skipVoice || hidden) { disarmBarge(); sp.v?.abort(); continue; } // muted / skipped / backgrounded: the reply stays text, no voice is requested
       let diverged = false;
       if (chunker) {
         const fin = chunker.finish(reply);
@@ -921,9 +976,10 @@ export function createLiveSession(d: LiveDeps) {
         if (diverged) { sp.v?.abort(); sp.v = null; queue.length = 0; } else queue.push(...fin.chunks);
       }
       if (phase === "thinking") to("thinking", "voice");
+      else if (phase === "speaking") armBarge(live); // the reply is complete and BASHT is already audible: the owner may talk over the rest
       await settled;
       if (!live()) return;
-      if (speakerMuted || skipVoice || hidden) { sp.v?.abort(); continue; } // muted, skipped or backgrounded while the route was settling: still no voice is requested (the reply is shown as text)
+      if (speakerMuted || skipVoice || hidden) { disarmBarge(); sp.v?.abort(); continue; } // muted, skipped or backgrounded while the route was settling: still no voice is requested (the reply is shown as text)
       let played: PlayResult;
       if (chunker && !diverged) {
         ready = true; pump();
@@ -944,7 +1000,12 @@ export function createLiveSession(d: LiveDeps) {
       }
       onPlayerNow = null;
       if (!live()) return;
-      if (played === "error") return fail(d.playError() || "تعذّر تشغيل صوت باشت.");
+      if (played === "error") {
+        const msg = d.playError();
+        // a LATER chunk failed with something a tap cannot fix (rate limit, network): the rest stays text, the session goes on
+        if (d.restStaysText?.()) { d.stopPlay(); d.onNotice?.(msg ? `${REST_TEXT_NOTE} ${msg}` : REST_TEXT_NOTE); continue; }
+        return fail(msg || "تعذّر تشغيل صوت باشت.");
+      }
       // "stopped": the owner interrupted BASHT — listen again
     }
   }
@@ -971,6 +1032,7 @@ export function createLiveSession(d: LiveDeps) {
     setSpeakerMuted(m: boolean) {
       speakerMuted = m;
       if (!m) return;
+      disarmBarge(); // nothing is audible any more: the monitor's microphone is released now, not at the end of the turn
       if (phase === "speaking" || phase === "thinking") d.stopPlay();
       if (phase === "blocked" && resumeReq) { const r = resumeReq; resumeReq = null; d.stopPlay(); r(Promise.resolve("stopped")); } // no tap-to-play left waiting
     },
@@ -981,18 +1043,25 @@ export function createLiveSession(d: LiveDeps) {
     setHidden(h: boolean) {
       hidden = h;
       if (h) {
+        disarmBarge();
         if (phase === "listening" || phase === "starting") { muteCancel = true; d.cancelRecord(); }
         if (phase === "speaking" || phase === "thinking") d.stopPlay();
         if (phase === "blocked" && resumeReq) { const r = resumeReq; resumeReq = null; d.stopPlay(); r(Promise.resolve("stopped")); }
       } else { const w = wake; wake = null; w?.(); }
     },
-    /** Continues a blocked reply with the same audio. Call synchronously inside the owner's tap. */
-    resumePlayback() {
-      if (phase !== "blocked" || !resumeReq || !d.resume || !onPlayerNow) return;
+    /**
+     * Continues a blocked reply with the same audio. Call synchronously inside the owner's tap (the button, or the lock screen's
+     * «play» through `routeMediaResume`). Returns true when it continued something.
+     */
+    resumePlayback(): boolean {
+      if (phase !== "blocked" || !resumeReq || !d.resume || !onPlayerNow) return false;
       const r = resumeReq; resumeReq = null;
       to("thinking", "voice");
       r(d.resume(onPlayerNow));
+      return true;
     },
+    /** Barge-in was switched off (or the screen wants the monitor gone): release it now, even one that is still opening. */
+    disarmBarge() { disarmBarge(); },
     phase: () => phase,
     /** true only while the microphone is being requested (a permission prompt may be showing) — not the whole "starting" phase */
     awaitingMic: () => awaitingMic,

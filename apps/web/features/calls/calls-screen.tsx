@@ -13,7 +13,7 @@ import { claimVoiceSession, enterVoiceSession, leaveVoiceSession, type VoiceToke
 import { bashtClient, BashtError } from "@/lib/basht-client";
 import {
   BACKGROUND_TEXT, browserSettle, recorderSupported, clock, createLiveSession, watchBackground, MAX_NOTE_MS, prepareCapture, primeAudioInput, releaseAudioInput, useInputLevel,
-  usePlayerProgress, useVoiceAvailability, useVoiceRecorder, voiceAvailability, voicePlayer, type LivePhase, type LiveStep,
+  restStaysText, setVoiceResumeRoute, usePlayerProgress, useVoiceAvailability, useVoiceRecorder, voiceAvailability, voicePlayer, type LivePhase, type LiveStep,
 } from "@/lib/basht-voice";
 import { isDurableVoiceFailure, speakGate, useVoiceStatus } from "@/lib/voice-status";
 import { releaseVoicePress, takeVoiceAutostart, voiceAutostartDeadline, voiceAutostartPending } from "@/lib/voice-launch";
@@ -119,6 +119,8 @@ function LiveSession({ live, rec, autostart, onClose, note }: { live: LiveVoice;
   const fx = useStore(voiceFxStore);
   const barge = useStore(voiceBargeStore);
   const [bargeOff, setBargeOff] = useState(false);
+  /** BASHT's voice stopped in the middle of a reply (rate limit, network): the rest is text; the session goes on */
+  const [voiceNote, setVoiceNote] = useState("");
   // the latest props/state, read by the session at each step (the session object itself lives as long as the screen)
   const latest = useRef({ live, rec, fx });
   latest.current = { live, rec, fx };
@@ -141,8 +143,12 @@ function LiveSession({ live, rec, autostart, onClose, note }: { live: LiveVoice;
     fastStart: () => fastStartEnabled() && !!latest.current.live.askStream,
     // B8-2: barge-in (default off): talking over BASHT stops it. Fail-safe: no microphone / context → no monitor, the button remains
     bargeEnabled: bargeInEnabled,
-    bargeIn: (onBarge, live) => startBargeMonitor(browserBargeEnv(audioContext), onBarge, {}, live).then((m) => (m ? m.stop : null)),
+    bargeIn: (onBarge, live) => startBargeMonitor(browserBargeEnv(audioContext), onBarge, {}, live)
+      .then((m) => (m ? Object.assign(() => m.stop(), { recalibrate: () => m.recalibrate() }) : null)),
     onBargeOff: () => setBargeOff(true),
+    // a later chunk failed with something a tap cannot fix: the rest stays text (401 and «voice unavailable» still end the session)
+    restStaysText: () => restStaysText(voicePlayer().getSnapshot()),
+    onNotice: setVoiceNote,
     play: (text, onPlayer) => voicePlayer().play("live", text, { onPhase: onPlayer }),
     stopPlay: () => voicePlayer().stop(),
     canResume: () => voicePlayer().getSnapshot().canResume,
@@ -153,7 +159,7 @@ function LiveSession({ live, rec, autostart, onClose, note }: { live: LiveVoice;
     // manual turn: keep the tap-started context. Barge-in on: stay in the record-capable session and keep the context running (the monitor needs both)
     afterCapture: (live, turnInfo) => { const b = bargeInEnabled(); return browserSettle(() => owner.current, live, turnInfo.handsFree && !b, !b); },
     onPhase: (p, s) => { setPhase(p); setStep(s); },
-    onHeard: (t) => { if (t) setTurns((ts) => [...ts, { you: t }].slice(-20)); },
+    onHeard: (t) => { if (t) { setVoiceNote(""); setTurns((ts) => [...ts, { you: t }].slice(-20)); } },
     onReply: (t) => setTurns((ts) => (ts.length ? [...ts.slice(0, -1), { ...ts[ts.length - 1], basht: t }] : ts)),
     onError: setError,
     onEnd: release,
@@ -162,6 +168,8 @@ function LiveSession({ live, rec, autostart, onClose, note }: { live: LiveVoice;
   });
   // closing the screen ends the session: no mic, no voice, nothing sent afterwards
   useEffect(() => () => { session.current?.end(); release(); }, []);
+  // the lock screen's «play» continues a blocked reply THROUGH this session (its loop waits for its own resume), never behind its back
+  useEffect(() => setVoiceResumeRoute(() => { const x = session.current; if (!x || x.phase() === "idle") return false; x.resumePlayback(); return true; }), []);
   // backgrounding: the partial turn is discarded and BASHT stops at once; the session ends if it stays hidden 3 s (or on pagehide).
   // A hidden event is ignored only while the microphone permission prompt can be open (getUserMedia pending).
   useEffect(() => watchBackground({
@@ -184,7 +192,7 @@ function LiveSession({ live, rec, autostart, onClose, note }: { live: LiveVoice;
   /** Inside the tap: the record-capable session, the playback unlock and the level probe (iOS allows them only here). */
   const start = () => {
     owner.current = enterVoiceSession("play-and-record"); voicePlayer().unlock(); primeAudioInput();
-    setError(""); setBargeOff(false); setMicMuted(false); s.setMicMuted(false); s.setSpeakerMuted(spkMuted);
+    setError(""); setBargeOff(false); setVoiceNote(""); setMicMuted(false); s.setMicMuted(false); s.setSpeakerMuted(spkMuted);
     s.start();
   };
   const end = () => { s.end(); onClose(); };
@@ -209,7 +217,7 @@ function LiveSession({ live, rec, autostart, onClose, note }: { live: LiveVoice;
       <VoiceTop title="محادثة صوتية مع باشت" onClose={end} closeLabel={active ? "إنهاء المحادثة الصوتية وإغلاقها" : "إغلاق"}
         extra={<>
           {bargeInOffered() && (
-            <button type="button" className="icon-btn vs-fx" onClick={() => { setBargeOff(false); voiceBargeStore.set(!barge); }} aria-pressed={barge}
+            <button type="button" className="icon-btn vs-fx" onClick={() => { setBargeOff(false); voiceBargeStore.set(!barge); if (barge) s.disarmBarge(); }} aria-pressed={barge}
               aria-label={barge ? "إيقاف مقاطعة باشت بالصوت" : "تشغيل مقاطعة باشت بالصوت (يُفضّل استخدام سماعة رأس)"} title="مقاطعة بالصوت (تجريبي)"><Icon name="activity" size={20} /></button>
           )}
           <button type="button" className="icon-btn vs-fx" onClick={() => voiceFxStore.set(!fx)} aria-pressed={fx} aria-label={fx ? "إيقاف المؤثرات الصوتية" : "تشغيل المؤثرات الصوتية عند بدء الاستماع وانتهائه"} title="مؤثرات صوتية"><Icon name="wave" size={20} /></button>
@@ -224,12 +232,13 @@ function LiveSession({ live, rec, autostart, onClose, note }: { live: LiveVoice;
           )}
           {micMuted && phase !== "idle" && phase !== "muted" && <span className="vs-flag"><Icon name="mic-off" size={14} />الميكروفون مكتوم بعد هذا الدور</span>}
           {barge && bargeInOffered() && phase !== "idle" && (
-            <span className="vs-flag"><Icon name="activity" size={14} />{bargeOff ? "تعذّرت المقاطعة بالصوت هذه المرة؛ استخدم زر الإيقاف." : "المقاطعة بالصوت مفعّلة: يُفضّل استخدام سماعة رأس."}</span>
+            <span className="vs-flag"><Icon name="activity" size={14} />{bargeOff ? "تعذّرت المقاطعة بالصوت هذه المرة؛ استخدم زر الإيقاف." : "المقاطعة بالصوت مفعّلة بعد اكتمال كتابة الرد (قبل ذلك استخدم زر الإيقاف)؛ يُفضّل استخدام سماعة رأس."}</span>
           )}
           {spkMuted && <span className="vs-flag"><Icon name="volume-off" size={14} />صوت باشت مكتوم: ردوده تظهر كتابةً فقط</span>}
         </div>
       </div>
       {note && <p className="vs-note-line" role="note">{note}</p>}
+      {voiceNote && phase !== "idle" && <p className="vs-note-line" role="note">{voiceNote}</p>}
       <div className="vs-controls">
         <button type="button" className="vs-side" onClick={toggleMic} disabled={!active} aria-pressed={micMuted}
           aria-label={micMuted ? "ألغِ كتم الميكروفون" : "اكتم الميكروفون"}><Icon name={micMuted ? "mic-off" : "mic"} size={22} /><span>{micMuted ? "مكتوم" : "الميكروفون"}</span></button>
