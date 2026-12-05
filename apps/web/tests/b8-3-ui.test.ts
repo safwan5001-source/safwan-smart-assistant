@@ -119,6 +119,21 @@ describe("B8-3: the entry point exists only while the capability is true", () =>
     expect(screen).toMatch(/addEventListener\("pagehide", away\)/);
     expect(screen).toContain('end("user", { keepalive: true })');
   });
+  it("voice_call true + the old transcription/TTS voice unavailable: the call entry is still offered (dictation panel); capability false/absent: in neither panel", () => {
+    // no `live` = engineVoice false = the dictation fallback panel
+    const withCall = renderToStaticMarkup(createElement(VoicePanel, { onUse: noop, onCall: noop }));
+    expect(withCall).toContain("إملاء المتصفح");        // it IS the fallback panel
+    expect(withCall).toContain("مكالمة فورية");
+    expect(withCall).toContain("vs-call");
+    const without = renderToStaticMarkup(createElement(VoicePanel, { onUse: noop }));
+    expect(without).toContain("إملاء المتصفح");
+    expect(without).not.toContain("مكالمة فورية"); expect(without).not.toContain("vs-call");
+    // both panels render the button only from the same prop, and chat-screen gives the prop only for an explicit voice_call === true
+    const panel = src("features/calls/calls-screen.tsx");
+    expect(panel.match(/\{onCall && /g)).toHaveLength(2);
+    expect(panel).toMatch(/<DictationPanel [^>]*onCall=\{onCall\}/);
+    expect(src("lib/engine-status.ts")).toMatch(/voiceCall: s\?\.capabilities\?\.voice_call === true/);
+  });
   it("the call page is its own route and the middleware gate covers it like every page", () => {
     expect(src("app/chat/call/page.tsx")).toContain("CallScreen");
     expect(src("middleware.ts")).not.toMatch(/chat\/call/); // not exempted: the owner login gate applies

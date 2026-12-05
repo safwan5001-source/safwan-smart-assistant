@@ -63,7 +63,7 @@ export default function VoicePanel({ onUse, live, autostart = false, onClose, on
   useEffect(() => () => { releaseVoicePress(); releaseAudioInput(); }, []);
   if (view === "live") return <LiveSession live={live!} rec={rec} autostart={autostart} onClose={close} note={gate.note} onCall={onCall} />;
   if (view === "connecting") return <Connecting onClose={close} />;
-  return <DictationPanel onUse={onUse} reason={reason} onClose={close} />;
+  return <DictationPanel onUse={onUse} reason={reason} onClose={close} onCall={onCall} />;
 }
 
 /** Which voice screen to show: the live loop, a short wait for BASHT (only while a fresh press is pending), or dictation. */
@@ -315,7 +315,7 @@ function VoiceTop({ title, onClose, closeLabel, badge, extra }: { title: string;
 }
 
 /** Browser dictation (the fallback): NOT BASHT's voice. The transcript goes into the composer for review. */
-function DictationPanel({ onUse, reason, onClose }: { onUse: (text: string) => void; reason: string; onClose: () => void }) {
+function DictationPanel({ onUse, reason, onClose, onCall }: { onUse: (text: string) => void; reason: string; onClose: () => void; onCall?: () => void }) {
   const d = useDictation();
   const [text, setText] = useState("");
   const fx = useStore(voiceFxStore);
@@ -354,6 +354,8 @@ function DictationPanel({ onUse, reason, onClose }: { onUse: (text: string) => v
         </span>
         <button type="button" className="vs-side" onClick={() => voiceFxStore.set(!fx)} aria-pressed={fx} aria-label={fx ? "إيقاف المؤثرات الصوتية" : "تشغيل المؤثرات الصوتية"}><Icon name="wave" size={22} /><span>المؤثرات</span></button>
       </div>
+      {/* B8-3: the realtime call needs only the microphone and the provider (not the transcription / speech endpoints), so it is offered here too — still only when `onCall` is given (capability voice_call === true) */}
+      {onCall && <div className="vs-row"><button type="button" className="btn vs-call" onClick={onCall}><Icon name="phone" size={18} />مكالمة فورية (تجريبية)</button></div>}
       <section className="vs-dictation" aria-labelledby="tr-h">
         <div className="section-head"><h3 id="tr-h"><Icon name="doc" size={18} />النص</h3><Badge tone={d.supported ? "ok" : "warn"}>{d.supported ? "الإملاء مدعوم" : "غير مدعوم"}</Badge></div>
         <div className="transcript" aria-live="polite" aria-label="نص الكلام">{text || <span className="muted">سيظهر نص كلامك هنا.</span>}</div>
