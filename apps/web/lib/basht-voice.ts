@@ -482,6 +482,19 @@ export function routeMediaResume(direct: () => void): void {
   try { if (resumeRoute?.()) return; } catch { /* fall through to the player */ }
   direct();
 }
+/**
+ * The lock-screen «pause»/«stop» on a BLOCKED live reply: stopping only the player would leave the live loop waiting for a tap that can
+ * never resume anything (the player is idle now). The live screen registers a route that releases that wait; the player is always stopped.
+ */
+let stopRoute: (() => void) | null = null;
+export function setVoiceStopRoute(f: () => void): () => void {
+  stopRoute = f;
+  return () => { if (stopRoute === f) stopRoute = null; };
+}
+export function routeMediaStop(direct: () => void): void {
+  try { stopRoute?.(); } catch { /* the player is stopped regardless */ }
+  direct();
+}
 
 let shared: VoicePlayer | null = null;
 /** The ONE player of the app (one playback at a time, everywhere). Leaving the page stops it. */
@@ -489,7 +502,7 @@ export function voicePlayer(): VoicePlayer {
   if (shared) return shared;
   let self: VoicePlayer | null = null;
   const ms = createMediaSessionBinder(browserMediaSession, browserMediaMetadata, {
-    stop: () => self?.stop(),
+    stop: () => routeMediaStop(() => self?.stop()),
     canResume: () => !!self?.getSnapshot().canResume,
     resume: () => routeMediaResume(() => { void self?.resume(); }),
   });
@@ -1059,6 +1072,10 @@ export function createLiveSession(d: LiveDeps) {
       to("thinking", "voice");
       r(d.resume(onPlayerNow));
       return true;
+    },
+    /** The lock screen stopped a BLOCKED reply: its tap-to-play wait is released and the loop listens again (no-op in any other phase). */
+    stopBlocked() {
+      if (phase === "blocked" && resumeReq) { const r = resumeReq; resumeReq = null; d.stopPlay(); r(Promise.resolve("stopped")); }
     },
     /** Barge-in was switched off (or the screen wants the monitor gone): release it now, even one that is still opening. */
     disarmBarge() { disarmBarge(); },

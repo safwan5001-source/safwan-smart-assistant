@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BashtError } from "@/lib/basht-client";
 import {
-  createLiveSession, createVoicePlayer, REST_TEXT_NOTE, restStaysText, routeMediaResume, setVoiceResumeRoute, voiceAvailability, type LiveDeps, type LivePhase, type LiveStep, type PlayerPhase, type PlayResult, type RecordResult, type StreamSpeaker,
+  createLiveSession, createVoicePlayer, REST_TEXT_NOTE, restStaysText, routeMediaResume, routeMediaStop, setVoiceResumeRoute, setVoiceStopRoute, voiceAvailability, type LiveDeps, type LivePhase, type LiveStep, type PlayerPhase, type PlayResult, type RecordResult, type StreamSpeaker,
 } from "@/lib/basht-voice";
 import { createMediaSessionBinder } from "@/lib/media-session";
 import { deferred, FakeEl, flush } from "./voice-fakes";
@@ -542,6 +542,30 @@ describe("live loop: barge-in (client-side voice detection)", () => {
     again.resolve("done"); await flush(); await flush();
     expect(t.records).toHaveLength(2); // the loop is not stuck on «blocked»: it listens again
     off();
+  });
+
+  it("a blocked live reply stopped from the lock screen releases the loop's wait (it listens again) and stops the player", async () => {
+    const resume = vi.fn();
+    const t = liveRig({ canResume: () => true, resume });
+    const direct = vi.fn();
+    const off = setVoiceStopRoute(() => t.s.stopBlocked());
+    const handlers = new Map<string, (() => void) | null>();
+    const ms = createMediaSessionBinder(() => ({ metadata: null, playbackState: "none", setActionHandler: (a, h) => { handlers.set(a, h); } }), () => ({}),
+      { stop: () => routeMediaStop(direct), canResume: () => true, resume: () => {} });
+    ms.update("playing");
+    t.s.start(); await toAsk(t);
+    t.asks[0].onPartial(A + " " + B.slice(0, 12)); await flush();
+    t.asks[0].d.resolve(A + " " + B); await flush();
+    t.speakers[0].d.resolve("error"); await flush(); await flush();
+    expect(t.last().phase).toBe("blocked");
+    handlers.get("stop")!(); await flush(); await flush();
+    expect(direct).toHaveBeenCalledTimes(1); // the player is stopped as before
+    expect(resume).not.toHaveBeenCalled();
+    expect(t.records).toHaveLength(2); // the loop is not stuck on «blocked»: it listens again
+    expect(t.last().phase).not.toBe("blocked");
+    t.s.stopBlocked(); // idempotent / no-op outside «blocked»
+    off();
+    routeMediaStop(direct); expect(direct).toHaveBeenCalledTimes(2); // no route: the player alone
   });
 
   it("turning barge-in OFF while BASHT speaks tears the monitor down; its callback and its own liveness check are dead", async () => {

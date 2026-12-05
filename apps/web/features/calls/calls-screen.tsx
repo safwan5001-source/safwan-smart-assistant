@@ -13,7 +13,7 @@ import { claimVoiceSession, enterVoiceSession, leaveVoiceSession, type VoiceToke
 import { bashtClient, BashtError } from "@/lib/basht-client";
 import {
   BACKGROUND_TEXT, browserSettle, recorderSupported, clock, createLiveSession, watchBackground, MAX_NOTE_MS, prepareCapture, primeAudioInput, releaseAudioInput, useInputLevel,
-  restStaysText, setVoiceResumeRoute, usePlayerProgress, useVoiceAvailability, useVoiceRecorder, voiceAvailability, voicePlayer, type LivePhase, type LiveStep,
+  restStaysText, setVoiceResumeRoute, setVoiceStopRoute, usePlayerProgress, useVoiceAvailability, useVoiceRecorder, voiceAvailability, voicePlayer, type LivePhase, type LiveStep,
 } from "@/lib/basht-voice";
 import { isDurableVoiceFailure, speakGate, useVoiceStatus } from "@/lib/voice-status";
 import { releaseVoicePress, takeVoiceAutostart, voiceAutostartDeadline, voiceAutostartPending } from "@/lib/voice-launch";
@@ -170,6 +170,8 @@ function LiveSession({ live, rec, autostart, onClose, note }: { live: LiveVoice;
   useEffect(() => () => { session.current?.end(); release(); }, []);
   // the lock screen's «play» continues a blocked reply THROUGH this session (its loop waits for its own resume), never behind its back
   useEffect(() => setVoiceResumeRoute(() => { const x = session.current; if (!x || x.phase() === "idle") return false; x.resumePlayback(); return true; }), []);
+  // the lock screen's «pause/stop» on a blocked reply releases the loop's wait (it listens again instead of waiting for a tap that cannot resume)
+  useEffect(() => setVoiceStopRoute(() => { session.current?.stopBlocked(); }), []);
   // backgrounding: the partial turn is discarded and BASHT stops at once; the session ends if it stays hidden 3 s (or on pagehide).
   // A hidden event is ignored only while the microphone permission prompt can be open (getUserMedia pending).
   useEffect(() => watchBackground({
