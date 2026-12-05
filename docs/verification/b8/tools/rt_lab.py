@@ -68,7 +68,7 @@ async def session(tag, audio_path, barge_after=None, vad="server_vad", lang=None
                 await asyncio.sleep(0.05)
             await asyncio.sleep(barge_after)
             barge_sent = time.time()
-            data = pcm24(f"{D}/samples/S5_clean.wav")
+            data = pcm24(f"{D}/samples/S5_clean.wav") + silence  # trailing silence so server VAD closes the interrupting turn
             for i in range(0, len(data), chunk):
                 await ws.send(json.dumps({"type": "input_audio_buffer.append", "audio": base64.b64encode(data[i:i + chunk]).decode()}))
                 await asyncio.sleep(0.1)
