@@ -84,6 +84,7 @@ async function open(gw, key) {
   const mark = gw.events.length;
   const created = await gw.rpc("talk.session.create", { sessionKey: key, mode: "realtime", transport: "gateway-relay", brain: "agent-consult", provider: "openai", model: MODEL, voice: VOICE, language: "ar", ttlMs: 600000 });
   const S = { gw, mark, counted: 0, sid: created.sessionId || created.relaySessionId, rid: created.relaySessionId, key, info: { model: created.model, voice: created.voice, brain: created.brain, transport: created.transport } };
+  OPEN.add(S);
   for (let i = 0; i < 120 && !S.ready; i++) {
     const e = tev(S);
     if (e.some((x) => x.payload?.type === "ready")) S.ready = true;
@@ -92,19 +93,21 @@ async function open(gw, key) {
   }
   return S;
 }
-const closeS = async (S) => { try { await S.gw.rpc("talk.session.close", { sessionId: S.sid, disposition: "abort" }, 8000); } catch { /* gone */ } };
+const OPEN = new Set();                                    // every session opened and not yet closed: closed on any failure path
+const closeS = async (S) => { OPEN.delete(S); try { await S.gw.rpc("talk.session.close", { sessionId: S.sid, disposition: "abort" }, 8000); } catch { /* gone */ } };
 async function append(S, buf) { if (est() > CAP) throw new Error("cost cap reached"); await S.gw.rpc("talk.session.appendAudio", { sessionId: S.sid, audioBase64: buf.toString("base64") }, 10000); cost.in_s += 0.1; }
 async function speak(S, pcm, tailMs = 1500) {            // speak at real-time pace, then ~1.5 s of silence so the provider VAD closes the turn
   const t0 = now(); for (let o = 0; o < pcm.length; o += 4800) { await append(S, pcm.subarray(o, o + 4800)); account(S); await sleep(100); }
   const t1 = now(); const sil = Buffer.alloc(4800); for (let o = 0; o < tailMs; o += 100) { await append(S, sil); await sleep(100); }
   return { t0, t1, t2: now() };
 }
-async function until(S, pred, ms) { const t = now(); while (now() - t < ms) { account(S); if (pred(tev(S))) return true; await sleep(50); } return false; }
+async function until(S, pred, ms) { const t = now(); while (now() - t < ms) { account(S); if (est() > CAP) { await closeS(S); throw new Error("cost cap reached while receiving; session aborted"); } if (pred(tev(S))) return true; await sleep(50); } return false; }
 const ACT = new Set(["audio", "transcript", "toolCall", "toolResult", "toolProgress", "responseStarted", "audioDone", "clear"]);
 async function settle(S, t0, o) {                          // wait until the answer (including a delegated consult) has finished talking
   const start = now();
   while (now() - start < o.maxMs) {
     account(S);
+    if (est() > CAP) { await closeS(S); throw new Error("cost cap reached while receiving; session aborted"); }
     const e = tev(S).filter((x) => x.t >= t0 && ACT.has(x.payload?.type));
     const last = e.length ? e[e.length - 1].t : start;
     const called = e.some((x) => x.payload.type === "toolCall"), audio = e.some((x) => x.payload.type === "audio");
@@ -185,6 +188,7 @@ for (const s of SCEN) {
     else if (s === "link") result.scenarios.push(await turnScenario(gw, "link", KEY_A, [T.identity, T.company], { maxMs: 90000, idleMs: 5000, toolIdleMs: 30000, noAudioMs: 25000 }));
     else if (s === "approval") result.scenarios.push(await turnScenario(gw, "approval", KEY_A, [T.tool], { maxMs: 120000, idleMs: 5000, toolIdleMs: 45000, noAudioMs: 25000 }));
   } catch (e) { result.scenarios.push({ scenario: s, error: cut(e.message || e, 200) }); }
+  for (const S of [...OPEN]) await closeS(S);              // never leave a session open after an error
   persist(); await sleep(1500);
 }
 gw.close(); persist();

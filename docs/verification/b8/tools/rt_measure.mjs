@@ -90,11 +90,16 @@ async function openWs(model) {
   };
 }
 
-async function oneSession({ tag, model, c, barge }) {
+async function oneSession(args) {                                           // always close the socket, even when synthesis or any step throws
+  const h = {};
+  try { return await oneSessionImpl(args, h); }
+  finally { if (h.w) h.w.close(); }
+}
+async function oneSessionImpl({ tag, model, c, barge }, h) {
   let sentS = 0, recvS = 0;                                                // audio seconds sent / received: in-flight cost accounting
   const res = { tag, model, voice: VOICE, case: c.id, dialect: c.dialect, ref: c.text };
   const t0 = now();
-  const w = await openWs(model);
+  const w = await openWs(model); h.w = w;
   res.connect_ms = Math.round(now() - t0);
   const sessionCfg = { type: "realtime", model, instructions: PERSONA, audio: {
     input: { format: { type: "audio/pcm", rate: 24000 }, transcription: { model: "gpt-4o-transcribe" },
