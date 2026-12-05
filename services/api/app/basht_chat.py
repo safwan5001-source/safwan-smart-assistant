@@ -616,7 +616,8 @@ FILE_FEATURES = ("files.v1", "files.office.v1", "files.ocr.v1")
 def _engine_features() -> tuple[str, ...]:
     from .config import get_settings
     s = get_settings()
-    return ENGINE_FEATURES + (THREAD_FEATURES if s.basht_threads else ()) + (FILE_FEATURES if s.files_on else ())
+    return (ENGINE_FEATURES + (THREAD_FEATURES if s.basht_threads else ()) + (FILE_FEATURES if s.files_on else ())
+            + (("voice.call.v1",) if s.basht_voice_call else ()))  # B8-3: the call's feature id, passed on ONLY while BASHT_VOICE_CALL is on
 ATTACHMENT_KEYS = ("maxImages", "maxImageBytes", "maxTotalImageBytes", "maxFileBytes", "maxInlineBytes")
 LINK_STATES = ("off", "connecting", "up", "down")
 SIGNING_MODES = ("off", "optional", "required")
@@ -705,6 +706,12 @@ def _engine_status_view(j: Any) -> dict[str, Any]:
             if isinstance(rg, dict) and (rg.get("configured") is None or isinstance(rg.get("configured"), bool)) and "configured" in rg:
                 tv["resumeGuard"] = {"configured": rg["configured"]}
             out["threads"] = tv
+    st = get_settings()
+    if st.basht_voice_call:
+        # B8-3 (flag on only; off: exactly the old view, no key at all): `voice_call` is true ONLY when the flag is on AND the engine advertises
+        # voice.call.v1. Independent of BASHT_THREADS: the call needs neither conversations nor files.
+        from .basht_voice_call import capability as _voice_call_capability
+        out.setdefault("capabilities", {})["voice_call"] = _voice_call_capability(st, have)
     return out
 
 

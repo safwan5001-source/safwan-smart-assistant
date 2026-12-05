@@ -28,7 +28,9 @@ export const threadsSupported = (s: { reachable: boolean; features: readonly str
  */
 export const CAPABILITY_KEYS = ["search_v2", "sync_v1", "read_state", "history_around",
   // B7 (documents): BASHT_FILES on AND the engine offers files.v1 / its safe extractor (files.office.v1) / OCR (files.ocr.v1)
-  "files_v1", "files_office", "files_ocr"] as const;
+  "files_v1", "files_office", "files_ocr",
+  // B8-3 (the realtime voice call): BASHT_VOICE_CALL on at the API AND the engine advertises voice.call.v1; absent/false = the call is not offered
+  "voice_call"] as const;
 export type CapabilityKey = (typeof CAPABILITY_KEYS)[number];
 export type Capabilities = Partial<Record<CapabilityKey, true>>;
 /** The B6 switches as booleans (all false while the status is unknown or older). `historyAround` (E2): the engine reads a window around one message (a search hit opens in one request). */
@@ -39,6 +41,8 @@ export type AttachmentKey = (typeof ATTACHMENT_KEYS)[number];
 /** B7: the files switches as booleans (all false while the status is unknown or older). */
 export const b7Caps = (s: { capabilities?: Capabilities } | null | undefined) =>
   ({ filesV1: s?.capabilities?.files_v1 === true, filesOffice: s?.capabilities?.files_office === true, filesOcr: s?.capabilities?.files_ocr === true });
+/** B8-3: the realtime voice call switch as a boolean (false while the status is unknown, older, or the flag is off: the app offers nothing then). */
+export const b8Caps = (s: { capabilities?: Capabilities } | null | undefined) => ({ voiceCall: s?.capabilities?.voice_call === true });
 /** B7: the engine's file limits (`attachments.files`) and the library's usage (`files.usage`), each bounded; absent = unknown. */
 export type FileLimitsWire = { maxFiles?: number; maxFileBytes?: number; maxTotalBytes?: number };
 export type FilesUsage = { count: number; bytes: number };

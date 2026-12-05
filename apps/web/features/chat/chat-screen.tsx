@@ -38,7 +38,7 @@ import { APP_SESSION_KEY, useBashtConversation, useBashtThread } from "./use-bas
 import ThreadList, { ArchivedBanner, BusyElsewhere, PendingSendBubble, ResumedTag, THREAD_TEXT } from "./thread-list";
 import { useThreadList } from "./use-thread-list";
 import { useEngineStatus } from "@/lib/engine-status-store";
-import { b6Caps, b7Caps, threadsSupported } from "@/lib/engine-status";
+import { b6Caps, b7Caps, b8Caps, threadsSupported } from "@/lib/engine-status";
 import { useBashtSync } from "./use-basht-sync";
 import { isReadonlySource } from "@/lib/search-open";
 import { openChatsSearch } from "@/lib/search-event";
@@ -1082,6 +1082,8 @@ export default function ChatScreen() {
 
       <Modal open={voice} onClose={closeVoice} label="محادثة صوتية مع باشت" variant="voice">
         <VoicePanel live={liveVoice} autostart={voiceAuto} onClose={closeVoice}
+          // a FULL document load (not router.push): only a document request to /chat/call gets its page-scoped CSP (connect-src api.openai.com)
+          onCall={voiceOn && b8Caps(engineSnap.status).voiceCall ? () => { closeVoice(); window.location.assign("/chat/call"); } : undefined}
           onUse={(t) => { closeVoice(); setView({ kind: "main" }); drafts().append(convKeyRef.current, t); requestAnimationFrame(() => input.current?.focus()); }} />
       </Modal>
 

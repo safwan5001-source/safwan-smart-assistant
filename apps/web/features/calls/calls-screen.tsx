@@ -36,7 +36,9 @@ export const TURN_NOTE = "محادثة صوتية بالتناوب — ليست 
  * - Without it (no engine voice, no recording in this browser): browser dictation (clearly labelled: not BASHT's voice), whose
  *   text goes into the composer for review.
  */
-export default function VoicePanel({ onUse, live, autostart = false, onClose }: { onUse: (text: string) => void; live?: LiveVoice; autostart?: boolean; onClose?: () => void }) {
+export default function VoicePanel({ onUse, live, autostart = false, onClose, onCall }: { onUse: (text: string) => void; live?: LiveVoice; autostart?: boolean; onClose?: () => void;
+  /** B8-3: opens the realtime voice call. Given ONLY while the engine status says `voice_call` is on; absent = no entry point at all. */
+  onCall?: () => void }) {
   const avail = useVoiceAvailability();
   const rec = useVoiceRecorder();
   const status = useVoiceStatus(false); // fetched by the conversation; read here
@@ -59,9 +61,9 @@ export default function VoicePanel({ onUse, live, autostart = false, onClose }: 
   }, [view]);
   // leaving the voice screen (any variant) gives back an unclaimed press and drops the probe's context
   useEffect(() => () => { releaseVoicePress(); releaseAudioInput(); }, []);
-  if (view === "live") return <LiveSession live={live!} rec={rec} autostart={autostart} onClose={close} note={gate.note} />;
+  if (view === "live") return <LiveSession live={live!} rec={rec} autostart={autostart} onClose={close} note={gate.note} onCall={onCall} />;
   if (view === "connecting") return <Connecting onClose={close} />;
-  return <DictationPanel onUse={onUse} reason={reason} onClose={close} />;
+  return <DictationPanel onUse={onUse} reason={reason} onClose={close} onCall={onCall} />;
 }
 
 /** Which voice screen to show: the live loop, a short wait for BASHT (only while a fresh press is pending), or dictation. */
@@ -108,7 +110,7 @@ export const liveText = (p: LivePhase, s: LiveStep) =>
 /** The voice face shows the microphone only (never an agent state). */
 const orbOf = (p: LivePhase, failed: boolean): VoiceState => (failed ? "error" : p === "listening" ? "listening" : "ready");
 
-function LiveSession({ live, rec, autostart, onClose, note }: { live: LiveVoice; rec: ReturnType<typeof useVoiceRecorder>; autostart: boolean; onClose: () => void; note: string }) {
+function LiveSession({ live, rec, autostart, onClose, note, onCall }: { live: LiveVoice; rec: ReturnType<typeof useVoiceRecorder>; autostart: boolean; onClose: () => void; note: string; onCall?: () => void }) {
   const [phase, setPhase] = useState<LivePhase>("idle");
   const [step, setStep] = useState<LiveStep>("");
   const [turns, setTurns] = useState<Turn[]>([]);
@@ -254,6 +256,7 @@ function LiveSession({ live, rec, autostart, onClose, note }: { live: LiveVoice;
           aria-label={spkMuted ? "شغّل صوت باشت" : "اكتم صوت باشت (تبقى الردود كتابةً)"}><Icon name={spkMuted ? "volume-off" : "volume"} size={22} /><span>{spkMuted ? "مكتوم" : "الصوت"}</span></button>
       </div>
       <div className="vs-row">
+        {onCall && !active && <button type="button" className="btn vs-call" onClick={onCall}><Icon name="phone" size={18} />مكالمة فورية (تجريبية)</button>}
         <button type="button" className="btn vs-end" onClick={end}><Icon name="close" size={18} />{active ? "إنهاء المحادثة" : "إغلاق"}</button>
         <button type="button" className="btn btn-ghost vs-tr" onClick={() => setShowTurns((v) => !v)} aria-expanded={showTurns} aria-controls="vs-turns" disabled={!turns.length}>
           <Icon name="doc" size={18} />النص{turns.length ? <bdi className="num"> ({turns.length})</bdi> : null}
@@ -312,7 +315,7 @@ function VoiceTop({ title, onClose, closeLabel, badge, extra }: { title: string;
 }
 
 /** Browser dictation (the fallback): NOT BASHT's voice. The transcript goes into the composer for review. */
-function DictationPanel({ onUse, reason, onClose }: { onUse: (text: string) => void; reason: string; onClose: () => void }) {
+function DictationPanel({ onUse, reason, onClose, onCall }: { onUse: (text: string) => void; reason: string; onClose: () => void; onCall?: () => void }) {
   const d = useDictation();
   const [text, setText] = useState("");
   const fx = useStore(voiceFxStore);
@@ -351,6 +354,8 @@ function DictationPanel({ onUse, reason, onClose }: { onUse: (text: string) => v
         </span>
         <button type="button" className="vs-side" onClick={() => voiceFxStore.set(!fx)} aria-pressed={fx} aria-label={fx ? "إيقاف المؤثرات الصوتية" : "تشغيل المؤثرات الصوتية"}><Icon name="wave" size={22} /><span>المؤثرات</span></button>
       </div>
+      {/* B8-3: the realtime call needs only the microphone and the provider (not the transcription / speech endpoints), so it is offered here too — still only when `onCall` is given (capability voice_call === true) */}
+      {onCall && <div className="vs-row"><button type="button" className="btn vs-call" onClick={onCall}><Icon name="phone" size={18} />مكالمة فورية (تجريبية)</button></div>}
       <section className="vs-dictation" aria-labelledby="tr-h">
         <div className="section-head"><h3 id="tr-h"><Icon name="doc" size={18} />النص</h3><Badge tone={d.supported ? "ok" : "warn"}>{d.supported ? "الإملاء مدعوم" : "غير مدعوم"}</Badge></div>
         <div className="transcript" aria-live="polite" aria-label="نص الكلام">{text || <span className="muted">سيظهر نص كلامك هنا.</span>}</div>

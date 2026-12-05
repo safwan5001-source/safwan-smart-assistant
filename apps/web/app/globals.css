@@ -979,6 +979,18 @@ dialog[open].voice-dialog .vs { animation: vs-in var(--t-slow) var(--ease); }
   .vs-wave[data-phase="speaking"] .vs-bars i { animation: none !important; }
 }
 
+/* ── B8-3: the realtime voice call (features/call): the voice screen's look, full screen on its own route, plus a quiet transcript strip ── */
+.call-page { position: fixed; inset: 0; z-index: 60; inline-size: 100%; max-inline-size: 560px; margin-inline: auto; }
+@media (min-width: 900px) { .call-page { inset-block: 4dvh; block-size: 92dvh; border-radius: var(--radius-xl); border: 1px solid var(--border); box-shadow: var(--shadow-lg); } }
+.call-timer { font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--ai); }
+.call-max { color: var(--muted); font-weight: 600; }
+.call-strip { display: grid; gap: 6px; padding: 10px 12px; border-radius: var(--radius-lg); background: var(--surface); border: 1px solid var(--border); text-align: start; font-size: 14px; line-height: 1.65; max-block-size: 24dvh; overflow-y: auto; }
+.call-strip li[data-final="false"] { color: var(--muted); }
+.call-strip li[data-role="user"] strong { color: var(--ai-ink); }
+.call-strip li[data-role="assistant"] strong { color: var(--accent); }
+.vs[data-call="ended"] .vs-ring, .vs[data-call="idle"] .vs-ring { border-color: var(--border-strong); }
+.vs[data-phase="speaking"] .vs-ring.r2 { border-style: solid; }
+
 /* ── B4 (P2-B4-4): independent conversations — the list, its menu, the banners and the unsettled-message bubbles ────────────── */
 .thread-list { gap: 10px; }
 .thread-list-head { display: flex; align-items: center; gap: 8px; padding-inline: 4px; }
@@ -1027,3 +1039,4 @@ dialog[open].voice-dialog .vs { animation: vs-in var(--t-slow) var(--ease); }
 /* review m5: every action of the B4 pieces is a 44 px target */
 .thread-busy .icon-btn.sm, .thread-msg .icon-btn.sm { width: 44px; height: 44px; }
 .thread-busy .btn-link, .thread-intro .btn, .thread-banner .btn, .thread-rows .thread-item > .btn { min-height: 44px; min-width: 44px; }
+.vs-call { min-block-size: 48px; border-color: var(--accent-border); color: var(--accent); }
