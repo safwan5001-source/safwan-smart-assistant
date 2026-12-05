@@ -19,7 +19,7 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
 
 /** Must equal services/api/app/basht_voice_call.py VOICE_CALL_REASONS (a test compares). */
 export const VOICE_CALL_REASONS = ["disabled", "unconfigured", "provider_error", "timeout", "link_down", "busy", "per_minute", "daily_limit", "budget",
-  "session_unknown", "session_expired", "tool_failed", "engine_error", "bad_request"] as const;
+  "session_unknown", "session_expired", "tool_failed", "engine_error", "bad_request", "guards_missing", "guard_failed"] as const;
 /** Refusals the browser may see as they are (never upstream text). Value: the HTTP status the browser gets. */
 export const VOICE_CALL_CODES: Record<string, number> = { voice_call_unavailable: 400, busy: 409, session_ended: 409, limit_reached: 409, rate_limited: 429, bad_request: 400, too_large: 413 };
 export const TOOL_NAME = "openclaw_agent_consult";

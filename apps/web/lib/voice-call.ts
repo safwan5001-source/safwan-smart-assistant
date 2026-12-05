@@ -53,6 +53,8 @@ export const CALL_REASON_TEXT: Record<string, string> = {
   tool_failed: "تعذّر على باشت إكمال هذا الطلب أثناء المكالمة.",
   engine_error: "تعذّر على محرك باشت إتمام المكالمة الآن.",
   bad_request: "طلب غير صالح.",
+  guards_missing: "ضمانات أمان المكالمة غير مكتملة الإعداد في المحرك، فلا تبدأ المكالمة.",
+  guard_failed: "تعذّر تفعيل حماية المكالمة، فلم تبدأ. أعد المحاولة لاحقًا.",
 };
 export const CALL_ERROR_TEXT: Record<string, string> = {
   voice_call_unavailable: "المكالمة الفورية غير متاحة الآن.",

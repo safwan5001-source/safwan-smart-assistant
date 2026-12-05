@@ -11,6 +11,7 @@ import nextConfig from "../next.config";
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: () => {}, replace: () => {} }), usePathname: () => "/chat/call", useSearchParams: () => new URLSearchParams() }));
 import { CallBody, CallPanel, FALLBACK_URL, type CallBodyProps } from "@/features/call/call-screen";
 import VoicePanel from "@/features/calls/calls-screen";
+import AppShell, { isCallPage } from "@/components/app-shell";
 import { CALL_NOTE, INITIAL_VIEW, callFailure, type CallView } from "@/lib/voice-call";
 import { b8Caps, parseEngineStatus, engineStatusWire } from "@/lib/engine-status";
 
@@ -105,7 +106,8 @@ describe("B8-3: the entry point exists only while the capability is true", () =>
     const chat = src("features/chat/chat-screen.tsx");
     expect(chat).toMatch(/onCall=\{voiceOn && b8Caps\(engineSnap\.status\)\.voiceCall \? \(\) => \{ closeVoice\(\); window\.location\.assign\("\/chat\/call"\); \} : undefined\}/);
     // nothing else links to the call page
-    for (const f of ["components/app-shell.tsx", "lib/nav.ts", "features/dashboard/dashboard-screen.tsx", "features/settings/settings-screen.tsx", "lib/commands.ts"]) expect(src(f), f).not.toContain("/chat/call");
+    expect(src("components/app-shell.tsx").replace(/\/\*\* `\/chat\/call`[^\n]*\n/, "").replace(/export const isCallPage[^\n]*\n/, "")).not.toContain("/chat/call"); // only the chrome-off guard names the route, never a link
+    for (const f of ["lib/nav.ts", "features/dashboard/dashboard-screen.tsx", "features/settings/settings-screen.tsx", "lib/commands.ts"]) expect(src(f), f).not.toContain("/chat/call");
   });
   it("the entry and every exit of the call page are FULL document navigations (the page-scoped CSP follows the document, not the client router)", () => {
     const chat = src("features/chat/chat-screen.tsx");
@@ -133,6 +135,20 @@ describe("B8-3: the entry point exists only while the capability is true", () =>
     expect(panel.match(/\{onCall && /g)).toHaveLength(2);
     expect(panel).toMatch(/<DictationPanel [^>]*onCall=\{onCall\}/);
     expect(src("lib/engine-status.ts")).toMatch(/voiceCall: s\?\.capabilities\?\.voice_call === true/);
+  });
+  it("on /chat/call the app shell renders NO chrome (every shell link is a soft navigation that would keep the call page's CSP)", () => {
+    const html = renderToStaticMarkup(createElement(AppShell, null, createElement("main", { id: "child" }, "call-body")));
+    expect(html).toContain("call-body");
+    expect(html).not.toMatch(/<nav|<a |href=|class="shell|class="tabbar|brand/);
+    expect(isCallPage("/chat/call")).toBe(true); expect(isCallPage("/chat/call/x")).toBe(true);
+    for (const p of ["/chat", "/chat/calls", "/chat/callx", "/", "/calls", null, undefined]) expect(isCallPage(p), String(p)).toBe(false);
+    const shell = src("components/app-shell.tsx");
+    expect(shell.indexOf("isCallPage(pathname)")).toBeGreaterThan(0);
+    expect(shell.indexOf("isCallPage(pathname)")).toBeLessThan(shell.indexOf("<Shell pathname")); // decided before the chrome exists
+  });
+  it("the call page's own exits stay full navigations", () => {
+    const screen = src("features/call/call-screen.tsx");
+    expect(screen).not.toMatch(/next\/link|useRouter|router\./);
   });
   it("the call page is its own route and the middleware gate covers it like every page", () => {
     expect(src("app/chat/call/page.tsx")).toContain("CallScreen");

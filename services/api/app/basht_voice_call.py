@@ -50,7 +50,7 @@ MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,63}$")
 VOICE_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 # Why a call could not start or continue, from a fixed list (anything else is dropped; engine text is never passed on). Additive to `code`.
 VOICE_CALL_REASONS = ("disabled", "unconfigured", "provider_error", "timeout", "link_down", "busy", "per_minute", "daily_limit", "budget",
-                      "session_unknown", "session_expired", "tool_failed", "engine_error", "bad_request")
+                      "session_unknown", "session_expired", "tool_failed", "engine_error", "bad_request", "guards_missing", "guard_failed")
 
 # ── limits ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 START_PER_MINUTE = 5
@@ -77,6 +77,9 @@ ENGINE_REASONS = {
     "no_voice_link": "unconfigured", "signing_required": "unconfigured", "scopes_too_broad": "unconfigured", "scopes_not_granted": "unconfigured",
     "link_down": "link_down", "provider_error": "provider_error", "provider_mismatch": "provider_error", "timeout": "timeout",
     "daily_budget_exhausted": "daily_limit", "refused": "tool_failed", "no_run": "tool_failed", "error": "tool_failed", "aborted": "tool_failed",
+    # the engine's activation guards (docs/B8-3-VOICE-CALL.md): not configured / not provable (a standing setup problem) vs a failed attempt
+    "resume_guard_missing": "guards_missing", "taint_unavailable": "guards_missing", "owner_allow_from": "guards_missing", "config_unreadable": "guards_missing",
+    "taint_failed": "guard_failed",
     "bad_session_id": "bad_request", "bad_tool_call_id": "bad_request", "unexpected_field": "bad_request",
 }
 SECRET_RE = re.compile(r"^[\x21-\x7e]{16,%d}$" % MAX_SECRET_CHARS)  # printable, no whitespace

@@ -90,8 +90,8 @@ with the capability false there is no way to reach the call page except typing t
 
 | Suite | Result |
 |---|---|
-| API `uv run --frozen pytest -q` | see the PR (skips = PostgreSQL-only tests); `test_basht_voice_call.py` has 103 tests |
-| Web `vitest run` | all pass; B8-3: `b8-3-bff` 15, `b8-3-call` 47, `b8-3-ui` 18 |
+| API `uv run --frozen pytest -q` | see the PR (skips = PostgreSQL-only tests); `test_basht_voice_call.py` has 109 tests |
+| Web `vitest run` | all pass; B8-3 files: `b8-3-bff`, `b8-3-call`, `b8-3-ui` (counts in the PR) |
 | Web `tsc --noEmit` | clean |
 | Web `eslint` | 0 errors (3 pre-existing warnings in other files) |
 | Web `pnpm build` | OK |
@@ -136,3 +136,20 @@ from the engine (re-validated). The engine's `daily_budget_exhausted` is a 429 a
 4. **OpenAI project spend cap** set on the project that owns the realtime key (the engine's daily budget limits seconds, not money).
 5. **B8-1 approvals end-to-end test**: a consult that needs an approval answers by pointing to the text card; nothing is approved by voice.
 6. **iPhone test list** (see §8).
+
+### 9.1 Deploy-time checks and known limitations (reviewer notes)
+
+- **`maxDuration = 120` ships with the merge** (`app/api/basht/[...path]/route.ts`). It must be checked on a **preview deploy for BOTH** the web
+  function (start waits 50 s, a consult `tool` up to 105 s) **and the Python backend service** (API `start` 45 s, `tool` 100 s): if either platform
+  limit is lower, the call's start or a long consult is cut by the platform and the engine slot is held until its deadline.
+- The engine's tool timeout (`BASHT_VOICE_CALL_TOOL_TIMEOUT_SEC`) can be configured **up to 300 s**, while the API and BFF cut a tool call at
+  100 s / 105 s (the page then tells the provider the truth: it could not reach BASHT). The default of 60 s is fine; do not raise it without raising these.
+- **Chrome off on `/chat/call`**: the app shell (tabs, brand, settings: all soft links) is not rendered on the call page, and the page's own exits are
+  full document loads, so its call-page CSP never outlives the call document. Not covered by an automated browser test here (it needs a signed-in session
+  and a live engine status): part of item 1 above.
+- **Known limitation, orphan on early unload**: a page that is closed or reloaded while `start` is still pending never learns the session id, so the
+  engine slot is held until `maxDurationSec` (the daily budget is charged for it). The engine contract has **no "end the active call without an id"**
+  route and none was invented. Mitigations: the single concurrent slot, the maximum duration, the daily budget; a follow-up on the engine side
+  (an id-less end, or an end by owner) would close it.
+- Engine activation-guard reasons (`resume_guard_missing`, `taint_unavailable`, `owner_allow_from`, `config_unreadable`, `taint_failed`) are shown as
+  the fixed reasons `guards_missing` / `guard_failed`; the engine's text is never relayed.

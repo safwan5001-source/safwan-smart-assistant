@@ -18,10 +18,17 @@ import { launchVoice as launch, TAB_VOICE_HINT } from "@/lib/voice-launch";
 import { OPEN_SEARCH_EVENT } from "@/lib/search-event";
 export { OPEN_SEARCH_EVENT };
 
+/** `/chat/call` (and anything under it). Exported for the test. */
+export const isCallPage = (pathname: string | null | undefined) => pathname === "/chat/call" || !!pathname?.startsWith("/chat/call/");
+
 export default function AppShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   // the login page is the app's front door: no navigation, no app chrome, nothing of the app before sign-in
   if (pathname === LOGIN_PATH) return <>{children}</>;
+  // B8-3: the realtime call page has a page-scoped CSP (connect-src api.openai.com) that lives as long as its DOCUMENT. Every link of the app chrome is a
+  // soft navigation that would keep that document (and its CSP) on another page, so on this route there is no chrome: the page is full screen and its
+  // exits are full document loads (features/call/call-screen.tsx).
+  if (isCallPage(pathname)) return <OwnerGateProvider>{children}</OwnerGateProvider>;
   return <OwnerGateProvider><Shell pathname={pathname}>{children}</Shell></OwnerGateProvider>;
 }
 

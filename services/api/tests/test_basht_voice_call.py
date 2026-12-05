@@ -461,3 +461,18 @@ def test_the_engine_status_lookup_never_runs_on_the_event_loop(client, eng, on, 
     monkeypatch.setattr(bc, "_engine_status_raw", spy)
     assert post(client, "start", {}).status_code == 200
     assert seen == {"on_loop": False}
+
+
+@pytest.mark.parametrize("status,error,reason,want_status,want_code,want_reason", [
+    (404, "voice_call_unavailable", "resume_guard_missing", 400, "voice_call_unavailable", "guards_missing"),
+    (404, "voice_call_unavailable", "taint_unavailable", 400, "voice_call_unavailable", "guards_missing"),
+    (404, "voice_call_unavailable", "owner_allow_from", 400, "voice_call_unavailable", "guards_missing"),
+    (404, "voice_call_unavailable", "config_unreadable", 400, "voice_call_unavailable", "guards_missing"),
+    (503, "voice_unavailable", "taint_failed", 502, "basht_unavailable", "guard_failed"),
+    (429, "daily_budget_exhausted", "daily_budget_exhausted", 409, "limit_reached", "daily_limit"),
+])
+def test_the_engines_activation_guard_reasons_map_to_fixed_user_facing_ones(client, eng, on, status, error, reason, want_status, want_code, want_reason):
+    eng.replies[vc.PATH_START] = _err(status, error=error, reason=reason, message="engine free text sk-LEAK")
+    r = post(client, "start", {})
+    assert r.status_code == want_status and r.json()["detail"] == {"code": want_code, "reason": want_reason} and "sk-LEAK" not in r.text
+    assert want_reason in vc.VOICE_CALL_REASONS
