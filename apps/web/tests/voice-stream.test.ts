@@ -568,6 +568,25 @@ describe("live loop: barge-in (client-side voice detection)", () => {
     routeMediaStop(direct); expect(direct).toHaveBeenCalledTimes(2); // no route: the player alone
   });
 
+  it("muting the microphone while BASHT speaks releases the barge-in monitor and kills its callbacks; muted during thinking, no monitor opens", async () => {
+    const r = bargeRig();
+    await speakDone(r.t);
+    expect(r.bargeIn).toHaveBeenCalledTimes(1);
+    r.t.s.setMicMuted(true);
+    expect(r.stops[0]).toHaveBeenCalledTimes(1); // the microphone stream is released at once
+    expect(r.lives[0]()).toBe(false);
+    const before = stopCalls(r.t);
+    r.fire(); await flush();
+    expect(stopCalls(r.t)).toBe(before); // a late callback cannot interrupt playback
+    // muted before playback starts: «playing» never opens a monitor
+    const r2 = bargeRig();
+    r2.t.s.start(); await toAsk(r2.t);
+    r2.t.s.setMicMuted(true);
+    r2.t.asks[0].onPartial(A + " " + B.slice(0, 12)); await flush();
+    r2.t.speakers[0].onPlayer("playing"); await flush();
+    expect(r2.bargeIn).not.toHaveBeenCalled();
+  });
+
   it("turning barge-in OFF while BASHT speaks tears the monitor down; its callback and its own liveness check are dead", async () => {
     let on = true;
     const r = bargeRig({ bargeEnabled: () => on });

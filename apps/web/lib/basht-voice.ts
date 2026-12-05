@@ -870,10 +870,10 @@ export function createLiveSession(d: LiveDeps) {
    * silences a running monitor and a monitor that is still opening.
    */
   const armBarge = (live: () => boolean) => {
-    if (stopBarge || !d.bargeIn || !d.bargeEnabled?.()) return;
+    if (stopBarge || !d.bargeIn || !d.bargeEnabled?.() || micMuted || hidden) return; // a muted microphone is never opened by a monitor
     const tok = ++bargeTok;
     stopBarge = () => {}; // "starting": a second «playing» does not start a second monitor
-    const mine = () => tok === bargeTok && live() && !!d.bargeEnabled?.();
+    const mine = () => tok === bargeTok && live() && !!d.bargeEnabled?.() && !micMuted && !hidden;
     void Promise.resolve()
       .then(() => d.bargeIn!(() => { if (!mine()) return; bargedLast = true; doInterrupt(); }, mine))
       .then((stop) => {
@@ -1038,6 +1038,7 @@ export function createLiveSession(d: LiveDeps) {
     /** Mute the microphone: a turn being recorded is discarded and the loop waits; unmuting (a tap) listens again. */
     setMicMuted(m: boolean) {
       micMuted = m;
+      if (m) disarmBarge(); // muted means muted: the barge-in monitor's microphone is released now and its callbacks are dead
       if (m && (phase === "listening" || phase === "starting")) { muteCancel = true; d.cancelRecord(); }
       if (!m) { const w = wake; wake = null; w?.(); }
     },
